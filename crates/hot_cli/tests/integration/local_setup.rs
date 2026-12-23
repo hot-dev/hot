@@ -205,3 +205,196 @@ fn webhooks_without_local_says_where_to_look() {
     assert!(error.contains("--local"), "{error}");
     assert!(error.contains("Webhooks page in Hot App"), "{error}");
 }
+
+/// The keys `hot check` calls missing, from its JSON output.
+fn missing_keys(workspace: &Workspace, args: &[&str]) -> Vec<String> {
+    let out = workspace.hot(&[&["check", "--check.format", "json-min"], args].concat());
+    let diagnostics: Vec<serde_json::Value> =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out}"));
+    diagnostics
+        .iter()
+        .filter(|d| d["code"] == "missing-context")
+        .map(|d| {
+            let message = d["message"].as_str().unwrap();
+            message.split('\'').nth(1).unwrap().to_string()
+        })
+        .collect()
+}
+
+/// Every file under `dir`, with its content.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(snapshot(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+#[test]
+fn check_counts_variables_set_in_the_local_database() {
+    let workspace = Workspace::new();
+    // The database has no record of either project yet.
+    assert_eq!(missing_keys(&workspace, &[]), ["alpha.token"]);
+    let strict = |format: &str| {
+        workspace
+            .command(hot_binary())
+            .args(["check", "--check.deny-warnings", "--check.format", format])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(strict("pretty").status.code(), Some(1));
+
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"private-value\""]);
+    assert!(missing_keys(&workspace, &[]).is_empty());
+    for format in ["pretty", "simple", "json"] {
+        let output = strict(format);
+        let out = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{format}: {out}");
+        assert!(!out.contains("private-value"), "{format}: {out}");
+    }
+    // Another project's variable doesn't count.
+    assert_eq!(missing_keys(&workspace, &["-p", "beta"]), ["beta.token"]);
+
+    // A removed variable is missing again.
+    workspace.hot(&["ctx", "delete", "--local", "alpha.token"]);
+    assert_eq!(missing_keys(&workspace, &[]), ["alpha.token"]);
+}
+
+#[test]
+fn check_leaves_the_database_as_it_is() {
+    let workspace = Workspace::new();
+    let db = workspace.home.join("db");
+    let before = snapshot(&db);
+    assert!(!before.is_empty(), "no database in {}", db.display());
+    assert_eq!(missing_keys(&workspace, &[]), ["alpha.token"]);
+    let after = snapshot(&db);
+    for (path, content) in &before {
+        // SQLite's readers share their locks through this scratch file.
+        if !path.to_string_lossy().ends_with("-shm") {
+            assert!(after.get(path) == Some(content), "{}", path.display());
+        }
+    }
+}
+
+/// A checkout with no database, an empty one, or a server that isn't there
+/// still gets its check, with nothing but the warning.
+#[test]
+fn check_works_without_a_usable_database() {
+    let workspace = Workspace::new();
+    let missing = workspace.dir.path().join("none/hot.db");
+    let empty = workspace.dir.path().join("empty.db");
+    write(&empty, "");
+    for uri in [
+        format!("sqlite:{}", missing.display()),
+        format!("sqlite:{}", empty.display()),
+        "postgres://nobody@127.0.0.1:1/none".to_string(),
+        "mysql://localhost/none".to_string(),
+        String::new(),
+    ] {
+        let output = workspace
+            .command(hot_binary())
+            .args(["check", "--check.format", "simple"])
+            .env("HOT_DB_URI", &uri)
+            .output()
+            .unwrap();
+        let out = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{uri}: {out}");
+        assert!(out.contains("[missing-context]"), "{uri}: {out}");
+        assert_eq!(out.lines().count(), 1, "{uri}: {out}");
+    }
+    assert!(!missing.parent().unwrap().exists());
+    assert_eq!(std::fs::read(&empty).unwrap(), b"");
+}
+
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+impl Workspace {
+    /// Runs a command that doesn't end by itself until its output has `text`,
+    /// and returns the output up to then.
+    fn output_until(&self, args: &[&str], text: &str) -> String {
+        let log = self.dir.path().join("running.log");
+        let file = std::fs::File::create(&log).unwrap();
+        let _running = Running(
+            self.command(hot_binary())
+                .args(args)
+                .stdout(file.try_clone().unwrap())
+                .stderr(file)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let out = std::fs::read_to_string(&log).unwrap_or_default();
+            if out.contains(text) {
+                return out;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{args:?} never printed {text:?}: {out}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn watch_counts_variables_from_the_database_and_the_context_file() {
+    let workspace = Workspace::new();
+    let watch = || workspace.output_until(&["watch", "--check.format", "json-min"], "Watching ");
+    assert!(watch().contains("alpha.token"));
+    write(
+        &workspace.dir.path().join("hot/ctx.hot"),
+        "::hot::ctx/set({\"alpha.token\": \"from-file\"})\n",
+    );
+    assert!(!watch().contains("alpha.token"));
+    std::fs::remove_file(workspace.dir.path().join("hot/ctx.hot")).unwrap();
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"stored\""]);
+    assert!(!watch().contains("alpha.token"));
+}
+
+#[test]
+fn dev_warns_only_about_variables_that_are_not_set() {
+    let workspace = Workspace::new();
+    let dev = || {
+        let port = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port().to_string()
+        };
+        workspace.output_until(
+            &["dev", "--api.port", &port(), "--app.port", &port()],
+            "Setting up live build",
+        )
+    };
+    let before = dev();
+    assert!(
+        before.contains("1 required context variable is not set"),
+        "{before}"
+    );
+    assert!(before.contains("- alpha.token"), "{before}");
+    assert!(!before.contains("validation failed"), "{before}");
+    workspace.paste(set_command(&before));
+    let after = dev();
+    assert!(!after.contains("alpha.token"), "{after}");
+    assert!(!after.contains("context variable"), "{after}");
+
+    // A real source error is still one.
+    write(
+        &workspace.dir.path().join("alpha/src/alpha/broken.hot"),
+        "::alpha::broken ns\n\nbroken fn (): Int { no-such-fn(1) }\n",
+    );
+    let broken = workspace.output_until(&["dev"], "Continuing in local dev mode");
+    assert!(broken.contains("Source validation failed"), "{broken}");
+    assert!(broken.contains("no-such-fn"), "{broken}");
+}

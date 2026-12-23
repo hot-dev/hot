@@ -308,6 +308,11 @@ fail the check by default. Pass `--check.deny-warnings` (or set
 hot check --check.deny-warnings
 ```
 
+A [required context variable](/docs/language/meta#context-requirements) that
+isn't set is a `missing-context` warning. `hot check` looks for it in
+`hot/ctx.hot` and any `--ctx` file, then in the database in `hot.db.uri`. It
+only reads that database, and works without one.
+
 In a package directory (a `pkg.hot` and no `hot.hot`), pass the package's
 source directory: `hot check src`.
 

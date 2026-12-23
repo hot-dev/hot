@@ -2851,9 +2851,14 @@ async fn check_ctx_requirements_parsed(
         .await
         .map_err(|e| format!("Failed to get project: {}", e))?;
 
-    let available_keys =
-        load_available_ctx_keys(db, &project.env_id, project_id, org_id, encryption.as_ref())
-            .await?;
+    let available_keys = load_available_ctx_keys(
+        db,
+        &project.env_id,
+        Some(project_id),
+        org_id,
+        encryption.as_ref(),
+    )
+    .await?;
 
     // Check for missing requirements
     let missing: Vec<&CtxRequirementEntry> = ctx_requirements
@@ -2915,14 +2920,15 @@ pub async fn check_deploy_requirements(
 }
 
 /// Load the set of available ctx variable keys for a project, drawing from
-/// env-level and project-level context (project wins on conflict). When
+/// env-level and project-level context (project wins on conflict). A project
+/// with no record yet (`project_id` is `None`) has the env-level keys. When
 /// `encryption` is provided we additionally verify that each value can be
 /// decrypted before counting it as "set" — this catches the case where a key
 /// was written under a different encryption key than the one in use now.
 pub async fn load_available_ctx_keys(
     db: &DatabasePool,
     env_id: &uuid::Uuid,
-    project_id: &uuid::Uuid,
+    project_id: Option<&uuid::Uuid>,
     org_id: &uuid::Uuid,
     encryption: Option<&crate::context_encryption::ContextEncryption>,
 ) -> Result<AHashSet<String>, String> {
@@ -2945,9 +2951,12 @@ pub async fn load_available_ctx_keys(
         }
     }
 
-    let project_context_vars = crate::db::Context::get_by_project(db, project_id)
-        .await
-        .map_err(|e| format!("Failed to load project-level context variables: {}", e))?;
+    let project_context_vars = match project_id {
+        Some(project_id) => crate::db::Context::get_by_project(db, project_id)
+            .await
+            .map_err(|e| format!("Failed to load project-level context variables: {}", e))?,
+        None => Vec::new(),
+    };
 
     for cv in &project_context_vars {
         if !cv.active {
@@ -2970,6 +2979,45 @@ pub async fn load_available_ctx_keys(
     );
 
     Ok(available_keys)
+}
+
+/// How long a check waits for a database server before it goes on without it.
+const CTX_KEY_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The context keys the configured database holds for `project_name`, for a
+/// check that wants to know what is set. It never creates or changes the
+/// database.
+pub async fn ctx_keys_in_database(
+    conf: &crate::val::Val,
+    project_name: &str,
+) -> Result<AHashSet<String>, String> {
+    use tracing::instrument::WithSubscriber;
+    let lookup = async {
+        let db = crate::db::open_db_for_reading(conf)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (_, env_id, org_id) = crate::profile::resolve_cli_identity(&db, conf).await?;
+        let db = db.with_scope(crate::db::DatabaseScope::Environment { org_id, env_id });
+        let project = crate::db::Project::get_project_by_env_and_name(&db, &env_id, project_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        let encryption =
+            crate::context_encryption::ContextEncryption::from_env_or_existing_dev_key();
+        load_available_ctx_keys(
+            &db,
+            &env_id,
+            project.as_ref().map(|project| &project.project_id),
+            &org_id,
+            encryption.ok().as_ref(),
+        )
+        .await
+    };
+    // A check works without a database, so what opening one logs when it
+    // fails stays out of the check's output.
+    tokio::time::timeout(CTX_KEY_LOOKUP_TIMEOUT, lookup)
+        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+        .await
+        .unwrap_or_else(|_| Err("the database did not answer in time".to_string()))
 }
 
 /// Where the reader of a missing-context message can set the variables.

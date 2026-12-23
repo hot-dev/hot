@@ -1680,6 +1680,20 @@ impl CompilerErrors {
         !self.warnings.is_empty()
     }
 
+    /// True when a required context variable was found to have no value.
+    pub fn has_missing_context(&self) -> bool {
+        self.warnings
+            .iter()
+            .any(|w| matches!(w, CompilerError::MissingContext { .. }))
+    }
+
+    /// Drops the `missing-context` warnings for variables that turn out to
+    /// have a value.
+    pub fn drop_missing_context(&mut self, is_set: impl Fn(&str) -> bool) {
+        self.warnings
+            .retain(|w| !matches!(w, CompilerError::MissingContext { key, .. } if is_set(key)));
+    }
+
     pub fn warnings_len(&self) -> usize {
         self.warnings.len()
     }

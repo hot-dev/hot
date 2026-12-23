@@ -1,6 +1,7 @@
 use crate::db::{BootstrapOperation, Build, DatabasePool, DatabaseScope, Env, Org, Project, User};
 use crate::val;
 use crate::val::Val;
+use uuid::Uuid;
 
 /// Resolve the `set.profile` selector. An invalid selector must never
 /// silently select another scope.
@@ -51,6 +52,100 @@ pub fn selected_profile_identifiers(conf: &Val) -> Result<Option<ProfileIdentifi
         read("org", "slug")?,
         read("env", "name")?,
     )))
+}
+
+/// Resolve `(user_email, org_slug, env_name)` to `(user_id, env_id, org_id)`
+/// by checking the user exists, is a member of the org, and the env is active.
+pub async fn resolve_profile_to_uuids(
+    db: &DatabasePool,
+    user_email: &str,
+    org_slug: &str,
+    env_name: &str,
+) -> Result<(Uuid, Uuid, Uuid), String> {
+    let scoped = db.with_scope(DatabaseScope::Bootstrap(BootstrapOperation::Membership));
+    let db = &scoped;
+
+    let user = match User::get_user_by_email(db, user_email).await {
+        Ok(user) => user,
+        Err(_) => {
+            return Err(format!(
+                "Profile error: User with email '{}' not found or not active. Run `hot init` \
+                 to create the local identity; on PostgreSQL, pass the schema owner's \
+                 --db.migration-uri",
+                user_email
+            ));
+        }
+    };
+
+    let org = match Org::get_org_by_slug(db, org_slug).await {
+        Ok(org) => org,
+        Err(_) => {
+            return Err(format!(
+                "Profile error: Organization with slug '{}' not found",
+                org_slug
+            ));
+        }
+    };
+
+    Org::resolve_user_access(db, &org.org_id, &user.user_id)
+        .await
+        .map_err(|e| format!("Profile access lookup failed: {e}"))?
+        .filter(|access| access.runtime_allowed)
+        .ok_or_else(|| {
+            format!("Profile user '{user_email}' cannot access active organization '{org_slug}'")
+        })?;
+
+    let env = match Env::get_env_by_org_and_name(db, &org.org_id, env_name).await {
+        Ok(env) => env,
+        Err(_) => {
+            return Err(format!(
+                "Profile error: Environment '{}' not found in organization '{}'",
+                env_name, org_slug
+            ));
+        }
+    };
+
+    if !env.active {
+        return Err(format!(
+            "Profile error: Environment '{}' in organization '{}' is not active",
+            env_name, org_slug
+        ));
+    }
+
+    Ok((user.user_id, env.env_id, org.org_id))
+}
+
+/// Direct-database commands are trusted host operations, but still bind every
+/// query to the selected profile. A shared database must never pick its first
+/// organization or environment when no profile was supplied.
+pub async fn resolve_cli_identity(
+    db: &DatabasePool,
+    conf: &Val,
+) -> Result<(Uuid, Uuid, Uuid), String> {
+    if let Some((user, org, env)) = selected_profile_identifiers(conf)? {
+        return resolve_profile_to_uuids(db, &user, &org, &env).await;
+    }
+    if conf.get("profile").is_some() {
+        return Err("Configured profile must include user.email, org.slug, and env.name; refusing to select a default identity".into());
+    }
+    let metadata = db.with_scope(DatabaseScope::Bootstrap(BootstrapOperation::Membership));
+    let orgs = Org::get_all_orgs(&metadata, Some(2), Some(0))
+        .await
+        .map_err(|e| e.to_string())?;
+    if orgs.len() != 1 {
+        return Err("Configure a profile with user.email, org.slug, and env.name for this database; the organization is ambiguous or missing".into());
+    }
+    let org = &orgs[0];
+    let envs = Env::get_envs_by_org(&metadata, &org.org_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if envs.len() != 1 {
+        return Err("Configure profile env.name; the selected organization's environment is ambiguous or missing".into());
+    }
+    let user = User::get_default_user(&metadata)
+        .await
+        .map_err(|e| e.to_string())?;
+    resolve_profile_to_uuids(&metadata, &user.email, &org.slug, &envs[0].name).await
 }
 
 pub fn get_resolved_conf(conf: Val) -> Val {

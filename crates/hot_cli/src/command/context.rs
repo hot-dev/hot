@@ -1,5 +1,6 @@
 //! `hot context` — manage encrypted per-project context variables (local-only).
 
+use hot::lang::errors::CompilerErrors;
 use hot::val::Val;
 
 use crate::cli::{ContextAction, GlobalOptions};
@@ -284,35 +285,14 @@ async fn run_context_required(
 
     let encryption = ContextEncryption::from_env_or_existing_dev_key().ok();
 
-    let available_keys = if let Some(project) = &project {
-        hot::build::load_available_ctx_keys(
-            db,
-            &env.env_id,
-            &project.project_id,
-            org_id,
-            encryption.as_ref(),
-        )
-        .await?
-    } else {
-        // No project record yet — only env-level ctx vars exist.
-        let env_ctx = hot::db::Context::get_by_env(db, &env.env_id)
-            .await
-            .map_err(|e| format!("Failed to load env-level context variables: {}", e))?;
-        let mut keys = ahash::AHashSet::new();
-        for cv in &env_ctx {
-            if !cv.active {
-                continue;
-            }
-            if let Some(enc) = &encryption {
-                if cv.get_decrypted_value(enc, org_id).is_ok() {
-                    keys.insert(cv.key.clone());
-                }
-            } else {
-                keys.insert(cv.key.clone());
-            }
-        }
-        keys
-    };
+    let available_keys = hot::build::load_available_ctx_keys(
+        db,
+        &env.env_id,
+        project.as_ref().map(|project| &project.project_id),
+        org_id,
+        encryption.as_ref(),
+    )
+    .await?;
 
     if entries.is_empty() {
         println!(
@@ -368,4 +348,23 @@ async fn run_context_required(
     }
 
     Ok(())
+}
+
+/// Drops the `missing-context` warnings for keys that are set in the
+/// configured database, where `hot context set --local` and Hot App put them.
+/// The database is opened only when there is such a warning. When it can't be
+/// read (there is none, it has no schema yet, its server doesn't answer) the
+/// warnings stay.
+pub(crate) async fn drop_warnings_for_keys_in_database(
+    warnings: &mut CompilerErrors,
+    conf: &Val,
+    project_name: &str,
+) {
+    if !warnings.has_missing_context() {
+        return;
+    }
+    match hot::build::ctx_keys_in_database(conf, project_name).await {
+        Ok(keys) => warnings.drop_missing_context(|key| keys.contains(key)),
+        Err(e) => tracing::debug!("Context variables in the database were not checked: {}", e),
+    }
 }

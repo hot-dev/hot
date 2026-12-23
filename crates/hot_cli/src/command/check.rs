@@ -14,6 +14,7 @@ use hot::secret_scan::SecretMatch;
 use hot::val::Val;
 
 use crate::cli::GlobalOptions;
+use crate::command::context::drop_warnings_for_keys_in_database;
 use crate::command::deploy::scan_cli_inputs;
 use crate::conf::{get_merged_src_paths, get_merged_test_paths};
 
@@ -265,7 +266,7 @@ fn shape_match_diagnostic(hit: &SecretMatch, files: &[(String, PathBuf)]) -> Dia
 
 /// Run one check and print its report. Returns the exit code (0 or 1); an
 /// `Err` means the check could not run (exit 2).
-pub(crate) fn run_check_once(
+pub(crate) async fn run_check_once(
     options: &CheckOptions<'_>,
     context_storage: Option<&ahash::AHashMap<String, Val>>,
     extra_path: Option<&str>,
@@ -297,6 +298,7 @@ pub(crate) fn run_check_once(
             color,
             Some(&mut warnings),
         );
+        drop_warnings_for_keys_in_database(&mut warnings, conf, &inputs.project_name).await;
         let (hits, _) = run_scan()?;
         let had_warnings = warnings.has_warnings();
         let failed = match result {
@@ -326,18 +328,20 @@ pub(crate) fn run_check_once(
     }
 
     // Structured paths (simple and JSON) share the diagnostics pipeline.
-    // Missing context variables are reported as `missing-context` warnings
-    // (fatal with `--check.deny-warnings`).
+    // Context variables set neither in a context file nor in the database are
+    // reported as `missing-context` warnings (fatal with
+    // `--check.deny-warnings`).
     let available_ctx_keys: ahash::AHashSet<String> = context_storage
         .map(|cs| cs.keys().cloned().collect())
         .unwrap_or_default();
-    let errors = hot::lang::engine::Engine::check_sources_pipeline_diagnostics_with_ctx(
+    let mut errors = hot::lang::engine::Engine::check_sources_pipeline_diagnostics_with_ctx(
         &inputs.src_paths,
         &inputs.test_paths,
         Some(conf),
         Some(&inputs.project_name),
         Some(&available_ctx_keys),
     );
+    drop_warnings_for_keys_in_database(&mut errors, conf, &inputs.project_name).await;
     let (hits, files) = run_scan()?;
     let fail =
         !errors.is_empty() || !hits.is_empty() || (options.deny_warnings && errors.has_warnings());
@@ -377,6 +381,7 @@ pub(crate) fn run_check_once(
 /// under the watched paths. Runs until interrupted.
 pub(crate) async fn run_check_watch(
     options: &CheckOptions<'_>,
+    context_storage: Option<&ahash::AHashMap<String, Val>>,
     debounce_ms: u64,
 ) -> Result<i32, String> {
     use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -388,15 +393,15 @@ pub(crate) async fn run_check_watch(
 
     // A run that cannot start (for example a project with no .hot files yet)
     // is reported and watching continues.
-    let run = || {
-        if let Err(e) = run_check_once(options, None, None) {
+    let run = async || {
+        if let Err(e) = run_check_once(options, context_storage, None).await {
             if options.format.is_json() {
                 println!("[]");
             }
             eprintln!("Check failed: {}", e);
         }
     };
-    run();
+    run().await;
 
     let (tx, rx) = channel();
     let mut watcher: RecommendedWatcher =
@@ -443,7 +448,7 @@ pub(crate) async fn run_check_watch(
                 Ok(ev) => Some(ev),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     last_event = None;
-                    run();
+                    run().await;
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),

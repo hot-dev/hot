@@ -33,9 +33,9 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use text::Document;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tower_lsp_server::jsonrpc::{Error as JsonRpcError, Result as JsonRpcResult};
@@ -74,6 +74,9 @@ pub struct EvalResult {
 /// How long to wait after an edit before checking, so a burst of edits
 /// runs one check.
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// How often the project's database may be asked which context keys it sets.
+const DATABASE_KEYS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Run a future, turning a panic inside it into an error message.
 async fn catch_panic<T>(fut: impl Future<Output = T>) -> Result<T, String> {
@@ -168,11 +171,24 @@ struct Published {
     messages: Vec<String>,
 }
 
+/// The context keys the project's database sets, as last seen.
+#[derive(Default)]
+struct DatabaseKeys {
+    /// `None` until the database was asked.
+    keys: Option<Arc<AHashSet<String>>>,
+    asked: Option<Instant>,
+    /// Whether a lookup is waiting or running.
+    pending: bool,
+}
+
 struct State {
     client: Client,
     /// Open documents.
     docs: RwLock<AHashMap<Uri, Arc<Document>>>,
     workspace: RwLock<Arc<Workspace>>,
+    database_keys: Mutex<DatabaseKeys>,
+    /// Whether the last check reported `missing-context` warnings.
+    reports_missing_context: AtomicBool,
     snapshot: RwLock<Arc<Snapshot>>,
     published: tokio::sync::Mutex<Published>,
     /// Bumped by every change; a scheduled check runs only if no later
@@ -210,6 +226,8 @@ impl Backend {
                 client,
                 docs: RwLock::new(AHashMap::new()),
                 workspace: RwLock::new(Arc::new(Workspace::empty(&cwd))),
+                database_keys: Mutex::new(DatabaseKeys::default()),
+                reports_missing_context: AtomicBool::new(false),
                 snapshot: RwLock::new(Arc::new(Snapshot::empty())),
                 published: tokio::sync::Mutex::new(Published::default()),
                 generation: AtomicU64::new(0),
@@ -310,21 +328,106 @@ impl State {
             if state.generation.load(Ordering::SeqCst) != generation {
                 return;
             }
-            let input = analysis::Input {
-                workspace: read(&state.workspace).clone(),
-                open: read(&state.docs)
+            let input = state.analysis_input(
+                read(&state.docs)
                     .iter()
                     .filter(|(uri, _)| is_hot(uri))
                     .filter_map(|(uri, doc)| Some((uri_path(uri)?, doc.text.clone())))
                     .collect(),
-            };
+            );
             match tokio::task::spawn_blocking(move || analysis::run(input)).await {
-                Ok(output) => state.apply(output, generation).await,
+                Ok(output) => {
+                    state
+                        .reports_missing_context
+                        .store(output.reports_missing_context, Ordering::SeqCst);
+                    if output.needs_database_keys {
+                        state.refresh_database_keys();
+                    }
+                    state.apply(output, generation).await
+                }
                 Err(e) => {
                     let message = format!("hot-lsp: check failed: {e}");
                     tracing::error!("{message}");
                     state.client.log_message(MessageType::ERROR, message).await;
                 }
+            }
+        });
+    }
+
+    /// What a check of the project runs on, with `open` as its open files.
+    fn analysis_input(&self, open: Vec<(PathBuf, String)>) -> analysis::Input {
+        let workspace = read(&self.workspace).clone();
+        let database_keys = if workspace.project_name.is_some() {
+            self.database_keys().keys.clone()
+        } else {
+            // Files outside a project have no database to ask.
+            Some(Arc::default())
+        };
+        analysis::Input {
+            workspace,
+            open,
+            database_keys,
+        }
+    }
+
+    fn database_keys(&self) -> std::sync::MutexGuard<'_, DatabaseKeys> {
+        self.database_keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ask the project's database, in the background, which context keys it
+    /// sets, and check again if the answer changed. While a key is reported as
+    /// missing this repeats, so the warning goes away once the key is set.
+    fn refresh_database_keys(self: &Arc<Self>) {
+        let delay = {
+            let mut keys = self.database_keys();
+            if keys.pending {
+                return;
+            }
+            keys.pending = true;
+            keys.asked.map_or(Duration::ZERO, |asked| {
+                DATABASE_KEYS_INTERVAL.saturating_sub(asked.elapsed())
+            })
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let workspace = read(&state.workspace).clone();
+            let answer = match &workspace.project_name {
+                Some(project) => {
+                    hot::build::ctx_keys_in_database(&workspace.db_conf, project).await
+                }
+                None => Ok(AHashSet::new()),
+            };
+            let answered = answer.is_ok();
+            let changed = {
+                let mut keys = state.database_keys();
+                keys.pending = false;
+                if !Arc::ptr_eq(&workspace, &read(&state.workspace)) {
+                    // Another project's answer: the next check asks again.
+                    true
+                } else {
+                    keys.asked = Some(Instant::now());
+                    let next = match answer {
+                        Ok(found) => Some(found),
+                        Err(e) => {
+                            tracing::debug!("Context keys in the database were not read: {e}");
+                            // Keep what is known; with no database, nothing is set.
+                            keys.keys.is_none().then(AHashSet::new)
+                        }
+                    };
+                    match next {
+                        Some(next) if keys.keys.as_deref() != Some(&next) => {
+                            keys.keys = Some(Arc::new(next));
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if changed {
+                state.schedule_analysis(Duration::ZERO);
+            } else if answered && state.reports_missing_context.load(Ordering::SeqCst) {
+                state.refresh_database_keys();
             }
         });
     }
@@ -438,6 +541,11 @@ impl State {
                         .await;
                 }
                 *write(&self.workspace) = Arc::new(workspace);
+                {
+                    let mut keys = self.database_keys();
+                    keys.keys = None;
+                    keys.asked = None;
+                }
                 *self.repl_session.lock().await = None;
             }
             Err(e) => {
@@ -1231,10 +1339,7 @@ impl Backend {
             .filter(|(path, _)| !after.iter().any(|(changed, _)| changed == path))
             .collect();
         open.extend(after);
-        let input = analysis::Input {
-            workspace: self.workspace(),
-            open,
-        };
+        let input = self.state.analysis_input(open);
         let output = tokio::task::spawn_blocking(move || analysis::run(input))
             .await
             .map_err(|e| format!("Checking the rename failed: {e}"))?;

@@ -3587,6 +3587,7 @@ dependencies = [
  "tower-lsp-server",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

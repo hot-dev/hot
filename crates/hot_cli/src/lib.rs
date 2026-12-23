@@ -1746,7 +1746,7 @@ async fn async_main(providers: CliProviders) {
                     std::process::exit(2);
                 }
             };
-            match run_check_once(&options, context_storage.as_ref(), path.as_deref()) {
+            match run_check_once(&options, context_storage.as_ref(), path.as_deref()).await {
                 Ok(exit_code) => std::process::exit(exit_code),
                 Err(e) => {
                     eprintln!("Check failed: {}", e);
@@ -1773,7 +1773,9 @@ async fn async_main(providers: CliProviders) {
                 deny_warnings,
                 allow_secret_shape,
             ) {
-                Ok(options) => run_check_watch(&options, effective_debounce).await,
+                Ok(options) => {
+                    run_check_watch(&options, context_storage.as_ref(), effective_debounce).await
+                }
                 Err(e) => Err(e),
             };
             match result {

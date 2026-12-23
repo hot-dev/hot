@@ -86,6 +86,10 @@ just the open ones, and an edit to one file updates the diagnostics of the
 files that use it. Problems with `hot.hot` itself, or project errors that
 belong to no source file, appear on `hot.hot`.
 
+A context variable is missing when it is set neither in `hot/ctx.hot` nor in the
+project's local database. After `hot ctx set --local`, its warning goes away
+within a few seconds.
+
 Errors appear as red squiggles in the editor and in the Problems panel (Cmd+Shift+M).
 
 #### IntelliSense
