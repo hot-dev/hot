@@ -732,6 +732,17 @@ pub(crate) enum Command {
         #[arg(long)]
         local: bool,
     },
+    /// List webhook URLs in the current environment (needs --local)
+    #[command(display_order = 42)]
+    Webhooks {
+        #[command(flatten)]
+        global: GlobalOptions,
+        #[command(flatten)]
+        show_conf: ShowConfOptions,
+        /// Query local database directly instead of API
+        #[arg(long)]
+        local: bool,
+    },
     /// Manage project dependencies
     #[command(display_order = 43)]
     Deps {

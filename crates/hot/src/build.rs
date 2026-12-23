@@ -2757,12 +2757,13 @@ async fn check_box_requirements_parsed(
 ///   teams that want the hard guarantee.
 ///
 /// Either way, the warning/error message includes the package function that
-/// declared each key (e.g. `::slack::api/request`) and the exact `hot ctx
-/// set` invocation, so users don't have to grep their dependencies to learn
+/// declared each key (e.g. `::slack::api/request`) and where to set it (see
+/// [`CtxSetIn`]), so users don't have to grep their dependencies to learn
 /// what to do.
 ///
 /// Checks both env-level and project-level context variables (project
 /// overrides env).
+#[allow(clippy::too_many_arguments)]
 pub async fn validate_ctx_requirements_for_deploy(
     db: &DatabasePool,
     build_id: &uuid::Uuid,
@@ -2771,6 +2772,7 @@ pub async fn validate_ctx_requirements_for_deploy(
     env_id: &uuid::Uuid,
     storage: &dyn crate::storage::BuildStorage,
     strict: bool,
+    set_in: CtxSetIn,
 ) -> Result<(), String> {
     tracing::debug!(
         "validate_ctx_requirements_for_deploy: build_id={} strict={}",
@@ -2799,7 +2801,7 @@ pub async fn validate_ctx_requirements_for_deploy(
         .retrieve_build(build_id, org_id, env_id)
         .await
         .map_err(|e| format!("Failed to read build file: {}", e))?;
-    check_ctx_requirements(db, &build_data, project_id, org_id, strict).await
+    check_ctx_requirements(db, &build_data, project_id, org_id, strict, set_in).await
 }
 
 /// Check a bundle's required context variables against the ones set for its
@@ -2811,10 +2813,11 @@ pub async fn check_ctx_requirements(
     project_id: &uuid::Uuid,
     org_id: &uuid::Uuid,
     strict: bool,
+    set_in: CtxSetIn,
 ) -> Result<(), String> {
     // Extract ctx_requirements (with declaring-namespace info when available)
     let ctx_requirements = extract_ctx_requirements_detailed_from_build(build_data)?;
-    check_ctx_requirements_parsed(db, &ctx_requirements, project_id, org_id, strict).await
+    check_ctx_requirements_parsed(db, &ctx_requirements, project_id, org_id, strict, set_in).await
 }
 
 async fn check_ctx_requirements_parsed(
@@ -2823,6 +2826,7 @@ async fn check_ctx_requirements_parsed(
     project_id: &uuid::Uuid,
     org_id: &uuid::Uuid,
     strict: bool,
+    set_in: CtxSetIn,
 ) -> Result<(), String> {
     tracing::info!("Build has {} ctx_requirements", ctx_requirements.len());
 
@@ -2865,7 +2869,7 @@ async fn check_ctx_requirements_parsed(
         return Ok(());
     }
 
-    let message = format_missing_ctx_message(&missing, strict);
+    let message = format_missing_ctx_message(&missing, strict, set_in, &project.name);
 
     if strict {
         Err(message)
@@ -2880,7 +2884,9 @@ async fn check_ctx_requirements_parsed(
 }
 
 /// The checks a bundle passes before it deploys, in the order `hot deploy`
-/// runs them: context variables, Box requirements, then schedules.
+/// runs them: context variables, Box requirements, then schedules. Its
+/// callers answer someone who may not have this database (an API client, or
+/// the admins a failed redeploy emails), so unset variables point at Hot App.
 /// Opens the ZIP archive and parses `manifest.hot` once on the blocking pool
 /// instead of decompressing the bundle three times on Tokio async workers.
 pub async fn check_deploy_requirements(
@@ -2902,7 +2908,8 @@ pub async fn check_deploy_requirements(
     .await
     .map_err(|e| format!("Failed to validate build manifest: {e}"))??;
 
-    check_ctx_requirements_parsed(db, &ctx_reqs, project_id, org_id, strict).await?;
+    check_ctx_requirements_parsed(db, &ctx_reqs, project_id, org_id, strict, CtxSetIn::HotApp)
+        .await?;
     check_box_requirements_parsed(db, box_reqs, org_id).await?;
     check_schedule_requirements_parsed(db, &scheduled_fns, org_id, project_id, conf).await
 }
@@ -2965,10 +2972,33 @@ pub async fn load_available_ctx_keys(
     Ok(available_keys)
 }
 
+/// Where the reader of a missing-context message can set the variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtxSetIn {
+    /// The database the CLI is using, through `hot ctx set --local`.
+    LocalDatabase,
+    /// Hot App. The API can't set context variables, so the CLI can't either
+    /// when it deploys through the API.
+    HotApp,
+}
+
+/// The command that sets `key` in the local database. It runs as pasted: the
+/// value is a Hot expression, so the placeholder has the quotes a string
+/// needs inside the shell's own.
+pub fn ctx_set_command(key: &str, project: Option<&str>) -> String {
+    let project = project.map(|p| format!("-p {p} ")).unwrap_or_default();
+    format!("hot ctx set --local {project}{key} '\"<value>\"'")
+}
+
 /// Format the structured "missing required ctx vars" message used for both
 /// the strict-mode error and the warn-mode stderr line. Same shape either
 /// way so users learn one format.
-pub fn format_missing_ctx_message(missing: &[&CtxRequirementEntry], strict: bool) -> String {
+pub fn format_missing_ctx_message(
+    missing: &[&CtxRequirementEntry],
+    strict: bool,
+    set_in: CtxSetIn,
+    project: &str,
+) -> String {
     let mut out = String::new();
     if strict {
         out.push_str(&format!(
@@ -2990,7 +3020,15 @@ pub fn format_missing_ctx_message(missing: &[&CtxRequirementEntry], strict: bool
                 out.push_str(&format!("  - {}\n", entry.key));
             }
         }
-        out.push_str(&format!("    hot ctx set {} <value>\n", entry.key));
+        if set_in == CtxSetIn::LocalDatabase {
+            let command = ctx_set_command(&entry.key, Some(project));
+            out.push_str(&format!("    {command}\n"));
+        }
+    }
+    if set_in == CtxSetIn::HotApp {
+        out.push_str(&format!(
+            "\nSet them for project '{project}' under Context Variables in Hot App.\n"
+        ));
     }
     out
 }
@@ -3528,7 +3566,7 @@ hot.pkg.demo {
         let a = make_entry("slack.api.key", Some("::slack::api/request"));
         let b = make_entry("openai.api.key", Some("::openai::chat/completions"));
         let missing = vec![&a, &b];
-        let out = format_missing_ctx_message(&missing, false);
+        let out = format_missing_ctx_message(&missing, false, CtxSetIn::LocalDatabase, "my-app");
 
         // Warn header + advice
         assert!(out.contains("warning:"));
@@ -3536,21 +3574,49 @@ hot.pkg.demo {
         // Per-key info
         assert!(out.contains("slack.api.key"));
         assert!(out.contains("(required by ::slack::api/request)"));
-        assert!(out.contains("hot ctx set slack.api.key <value>"));
+        assert!(out.contains(r#"hot ctx set --local -p my-app slack.api.key '"<value>"'"#));
         assert!(out.contains("openai.api.key"));
         assert!(out.contains("(required by ::openai::chat/completions)"));
-        assert!(out.contains("hot ctx set openai.api.key <value>"));
+        assert!(out.contains(r#"hot ctx set --local -p my-app openai.api.key '"<value>"'"#));
+        assert!(!out.contains("Hot App"));
+    }
+
+    #[test]
+    fn test_format_missing_ctx_message_through_the_api_points_at_hot_app() {
+        let a = make_entry("slack.api.key", Some("::slack::api/request"));
+        let missing = vec![&a];
+        for strict in [false, true] {
+            let out = format_missing_ctx_message(&missing, strict, CtxSetIn::HotApp, "my-app");
+            assert!(out.contains("- slack.api.key   (required by ::slack::api/request)"));
+            assert!(out.contains("project 'my-app' under Context Variables in Hot App"));
+            // The CLI can't set variables through the API.
+            assert!(!out.contains("hot ctx set"), "{out}");
+        }
+    }
+
+    /// The hint's value must be the Hot string it looks like once a shell has
+    /// taken its own quotes off.
+    #[test]
+    fn test_ctx_set_command_value_is_a_hot_string() {
+        let command = ctx_set_command("slack.api.key", None);
+        let (start, value) = command.split_once(" '").unwrap();
+        assert_eq!(start, "hot ctx set --local slack.api.key");
+        let value = value.strip_suffix('\'').unwrap();
+        assert_eq!(
+            crate::db::Context::validate_hot_value(value).unwrap(),
+            crate::val::Val::from("<value>")
+        );
     }
 
     #[test]
     fn test_format_missing_ctx_message_strict_uses_blocked_header() {
         let a = make_entry("foo.bar", Some("::pkg/fn"));
         let missing = vec![&a];
-        let out = format_missing_ctx_message(&missing, true);
+        let out = format_missing_ctx_message(&missing, true, CtxSetIn::LocalDatabase, "my-app");
         assert!(out.starts_with("Deploy blocked:"));
         assert!(out.contains("foo.bar"));
         assert!(out.contains("(required by ::pkg/fn)"));
-        assert!(out.contains("hot ctx set foo.bar <value>"));
+        assert!(out.contains(r#"hot ctx set --local -p my-app foo.bar '"<value>"'"#));
         // Strict mode does not advertise the --strict flag (already there).
         assert!(!out.contains("--strict"));
     }
@@ -3560,9 +3626,9 @@ hot.pkg.demo {
         // Older bundles may not record the declaring namespace.
         let a = make_entry("legacy.key", None);
         let missing = vec![&a];
-        let out = format_missing_ctx_message(&missing, false);
+        let out = format_missing_ctx_message(&missing, false, CtxSetIn::LocalDatabase, "my-app");
         assert!(out.contains("- legacy.key\n"));
-        assert!(out.contains("hot ctx set legacy.key <value>"));
+        assert!(out.contains(r#"hot ctx set --local -p my-app legacy.key '"<value>"'"#));
         assert!(!out.contains("(required by"));
     }
 

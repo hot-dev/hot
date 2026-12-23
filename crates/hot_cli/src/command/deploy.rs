@@ -1100,6 +1100,7 @@ async fn deploy_via_database(build_uuid: Uuid, conf: &Val, strict: bool) -> Resu
             &env_id,
             storage.as_ref(),
             strict,
+            hot::build::CtxSetIn::LocalDatabase,
         )
         .await?;
 

@@ -38,6 +38,7 @@ use crate::command::repl::run_repl;
 use crate::command::run::run_run;
 use crate::command::scheduler::run_scheduler;
 use crate::command::test::run_test;
+use crate::command::webhooks::run_webhooks;
 use crate::command::worker::{run_task_worker, run_worker};
 use crate::conf::{
     ExtractedOptions, apply_command_specific_defaults, apply_configuration_options, apply_env_vars,
@@ -1644,6 +1645,12 @@ async fn async_main(providers: CliProviders) {
             ..
         }) => {
             if let Err(e) = run_projects(limit, offset, &conf, local).await {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Some(Command::Webhooks { global, local, .. }) => {
+            if let Err(e) = run_webhooks(global.project.as_deref(), &conf, local).await {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
