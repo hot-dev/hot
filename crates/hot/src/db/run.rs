@@ -5,7 +5,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::search::{IdSearch, pg_placeholders, sqlite_placeholders};
+use super::search::IdSearch;
 use super::sqlite::{since_binds, since_clause};
 
 pub(crate) mod quota;
@@ -188,6 +188,40 @@ impl<'a> RunScope<'a> {
             project_id,
             ..Self::default()
         }
+    }
+}
+
+/// SQL that keeps the runs in one of the named statuses.
+///
+/// It compares the run's own `status_id`, which the run indexes cover. A
+/// condition on the joined `run_status.status` reads every run in the
+/// environment to find a few. The IDs are part of the SQL rather than bound,
+/// so a reused PostgreSQL plan still knows how rare the status is.
+///
+/// A name that isn't a status matches no runs.
+fn status_filter(statuses: &[&str]) -> String {
+    let ids = statuses
+        .iter()
+        .filter_map(|name| name.parse::<RunStatus>().ok())
+        .map(|status| status.as_id());
+    id_filter("r.status_id", ids)
+}
+
+/// SQL that keeps the runs of one of the named types. See [`status_filter`].
+fn run_type_filter(run_types: &[&str]) -> String {
+    let ids = run_types
+        .iter()
+        .filter_map(|name| name.parse::<RunType>().ok())
+        .map(|run_type| run_type.as_id());
+    id_filter("r.run_type_id", ids)
+}
+
+fn id_filter(column: &str, ids: impl Iterator<Item = i16>) -> String {
+    let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
+    if ids.is_empty() {
+        "1 = 0".to_string()
+    } else {
+        format!("{column} IN ({})", ids.join(", "))
     }
 }
 
@@ -750,49 +784,31 @@ impl Run {
     ) -> Result<i64, RunError> {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                let status_placeholders = (1..=statuses.len())
-                    .map(|i| format!("${}", i + 3))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
                 let query = format!(
-                    "SELECT COUNT(*) FROM run r JOIN run_status rs ON r.status_id = rs.status_id WHERE r.run_type_id = $1 AND r.env_id = $2 AND r.start_time >= $3 AND rs.status IN ({})",
-                    status_placeholders
+                    "SELECT COUNT(*) FROM run r WHERE r.run_type_id = $1 AND r.env_id = $2 AND r.start_time >= $3 AND {}",
+                    status_filter(statuses)
                 );
 
-                let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query.as_str()))
+                let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(run_type.as_id())
                     .bind(env_id)
-                    .bind(start_time);
-
-                for status in statuses {
-                    q = q.bind(*status);
-                }
-
-                let count = q.fetch_one(pg_pool).await?;
+                    .bind(start_time)
+                    .fetch_one(pg_pool)
+                    .await?;
                 Ok(count)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let status_placeholders = (0..statuses.len())
-                    .map(|_| "?")
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
                 let query = format!(
-                    "SELECT COUNT(*) FROM run r JOIN run_status rs ON r.status_id = rs.status_id WHERE r.run_type_id = ? AND r.env_id = ? AND r.start_time >= ? AND rs.status IN ({})",
-                    status_placeholders
+                    "SELECT COUNT(*) FROM run r WHERE r.run_type_id = ? AND r.env_id = ? AND r.start_time >= ? AND {}",
+                    status_filter(statuses)
                 );
 
-                let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query.as_str()))
+                let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(run_type.as_id())
                     .bind(env_id)
-                    .bind(start_time);
-
-                for status in statuses {
-                    q = q.bind(*status);
-                }
-
-                let count = q.fetch_one(sqlite_pool).await?;
+                    .bind(start_time)
+                    .fetch_one(sqlite_pool)
+                    .await?;
                 Ok(count)
             }
         }
@@ -1009,38 +1025,12 @@ impl Run {
                     param_count += 4;
                 }
 
-                // Add status filter
-                let status_filter = if let Some(statuses) = statuses {
-                    if !statuses.is_empty() {
-                        let placeholders = pg_placeholders(param_count, statuses.len());
-                        param_count += statuses.len();
-                        Some(format!("rs.status IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = status_filter {
-                    where_clauses.push(filter);
+                // Add status and run type filters
+                if let Some(statuses) = statuses.filter(|names| !names.is_empty()) {
+                    where_clauses.push(status_filter(statuses));
                 }
-
-                // Add run type filter
-                let run_type_filter = if let Some(run_types) = run_types {
-                    if !run_types.is_empty() {
-                        let placeholders = pg_placeholders(param_count, run_types.len());
-                        param_count += run_types.len();
-                        Some(format!("rt.run_type IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = run_type_filter {
-                    where_clauses.push(filter);
+                if let Some(run_types) = run_types.filter(|names| !names.is_empty()) {
+                    where_clauses.push(run_type_filter(run_types));
                 }
 
                 let where_clause = where_clauses.join(" AND ");
@@ -1102,20 +1092,6 @@ impl Run {
                     q = q.bind(search.text_pattern()); // result
                 }
 
-                // Bind status parameters
-                if let Some(statuses) = statuses {
-                    for status in statuses {
-                        q = q.bind(*status);
-                    }
-                }
-
-                // Bind run type parameters
-                if let Some(run_types) = run_types {
-                    for run_type in run_types {
-                        q = q.bind(*run_type);
-                    }
-                }
-
                 // Bind limit and offset
                 q = q.bind(limit).bind(offset);
 
@@ -1169,36 +1145,12 @@ impl Run {
                     );
                 }
 
-                // Add status filter
-                let status_filter = if let Some(statuses) = statuses {
-                    if !statuses.is_empty() {
-                        let placeholders = sqlite_placeholders(statuses.len());
-                        Some(format!("rs.status IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = status_filter {
-                    where_clauses.push(filter);
+                // Add status and run type filters
+                if let Some(statuses) = statuses.filter(|names| !names.is_empty()) {
+                    where_clauses.push(status_filter(statuses));
                 }
-
-                // Add run type filter
-                let run_type_filter = if let Some(run_types) = run_types {
-                    if !run_types.is_empty() {
-                        let placeholders = sqlite_placeholders(run_types.len());
-                        Some(format!("rt.run_type IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = run_type_filter {
-                    where_clauses.push(filter);
+                if let Some(run_types) = run_types.filter(|names| !names.is_empty()) {
+                    where_clauses.push(run_type_filter(run_types));
                 }
 
                 let where_clause = where_clauses.join(" AND ");
@@ -1258,20 +1210,6 @@ impl Run {
                     q = q.bind(search.text_pattern()); // result
                 }
 
-                // Bind status parameters
-                if let Some(statuses) = statuses {
-                    for status in statuses {
-                        q = q.bind(*status);
-                    }
-                }
-
-                // Bind run type parameters
-                if let Some(run_types) = run_types {
-                    for run_type in run_types {
-                        q = q.bind(*run_type);
-                    }
-                }
-
                 // Bind limit and offset
                 q = q.bind(limit).bind(offset);
 
@@ -1296,6 +1234,13 @@ impl Run {
         // Only the function filter reads a run's event.
         let event_join = if scope.function.is_some() {
             " LEFT JOIN event e ON r.event_id = e.event_id"
+        } else {
+            ""
+        };
+        // Only the search reads a run type's name.
+        let id_search = IdSearch::parse(search_term);
+        let run_type_join = if id_search.is_some() {
+            " JOIN run_type rt ON r.run_type_id = rt.run_type_id"
         } else {
             ""
         };
@@ -1328,8 +1273,6 @@ impl Run {
                     param_count += 1;
                 }
 
-                let id_search = IdSearch::parse(search_term);
-
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
                 {
@@ -1338,7 +1281,6 @@ impl Run {
                         "(r.run_id = ${} OR r.stream_id = ${} OR p.name ILIKE ${} OR rt.run_type ILIKE ${})",
                         param_count, param_count + 1, param_count + 2, param_count + 3
                     ));
-                    param_count += 4;
                 } else if let Some(search) = &id_search
                     && search.is_short_id()
                 {
@@ -1348,7 +1290,6 @@ impl Run {
                         "(CAST(r.run_id AS TEXT) ILIKE ${} OR CAST(r.stream_id AS TEXT) ILIKE ${} OR p.name ILIKE ${} OR rt.run_type ILIKE ${})",
                         base, base + 1, base + 2, base + 3
                     ));
-                    param_count += 4;
                 } else if id_search.is_some() {
                     // Pattern matching for non-UUID searches
                     let base = param_count;
@@ -1357,46 +1298,20 @@ impl Run {
                         base,
                         base + 1
                     ));
-                    param_count += 2;
                 }
 
-                // Add status filter
-                let status_filter = if let Some(statuses) = statuses {
-                    if !statuses.is_empty() {
-                        let placeholders = pg_placeholders(param_count, statuses.len());
-                        param_count += statuses.len();
-                        Some(format!("rs.status IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = status_filter {
-                    where_clauses.push(filter);
+                // Add status and run type filters
+                if let Some(statuses) = statuses.filter(|names| !names.is_empty()) {
+                    where_clauses.push(status_filter(statuses));
                 }
-
-                // Add run type filter
-                let run_type_filter = if let Some(run_types) = run_types {
-                    if !run_types.is_empty() {
-                        let placeholders = pg_placeholders(param_count, run_types.len());
-                        Some(format!("rt.run_type IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = run_type_filter {
-                    where_clauses.push(filter);
+                if let Some(run_types) = run_types.filter(|names| !names.is_empty()) {
+                    where_clauses.push(run_type_filter(run_types));
                 }
 
                 let where_clause = where_clauses.join(" AND ");
 
                 let query = format!(
-                    "SELECT COUNT(*) FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id{event_join} WHERE {}",
+                    "SELECT COUNT(*) FROM run r{run_type_join} LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id{event_join} WHERE {}",
                     where_clause
                 );
 
@@ -1442,20 +1357,6 @@ impl Run {
                     q = q.bind(search.text_pattern()); // run_type
                 }
 
-                // Bind status parameters
-                if let Some(statuses) = statuses {
-                    for status in statuses {
-                        q = q.bind(*status);
-                    }
-                }
-
-                // Bind run type parameters
-                if let Some(run_types) = run_types {
-                    for run_type in run_types {
-                        q = q.bind(*run_type);
-                    }
-                }
-
                 let count = q.fetch_one(pg_pool).await?;
                 Ok(count)
             }
@@ -1479,8 +1380,6 @@ impl Run {
                     where_clauses.push(since_clause("r.start_time"));
                 }
 
-                let id_search = IdSearch::parse(search_term);
-
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
                 {
@@ -1502,42 +1401,18 @@ impl Run {
                     where_clauses.push("(p.name LIKE ? OR rt.run_type LIKE ?)".to_string());
                 }
 
-                // Add status filter
-                let status_filter = if let Some(statuses) = statuses {
-                    if !statuses.is_empty() {
-                        let placeholders = sqlite_placeholders(statuses.len());
-                        Some(format!("rs.status IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = status_filter {
-                    where_clauses.push(filter);
+                // Add status and run type filters
+                if let Some(statuses) = statuses.filter(|names| !names.is_empty()) {
+                    where_clauses.push(status_filter(statuses));
                 }
-
-                // Add run type filter
-                let run_type_filter = if let Some(run_types) = run_types {
-                    if !run_types.is_empty() {
-                        let placeholders = sqlite_placeholders(run_types.len());
-                        Some(format!("rt.run_type IN ({})", placeholders))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(filter) = run_type_filter {
-                    where_clauses.push(filter);
+                if let Some(run_types) = run_types.filter(|names| !names.is_empty()) {
+                    where_clauses.push(run_type_filter(run_types));
                 }
 
                 let where_clause = where_clauses.join(" AND ");
 
                 let query = format!(
-                    "SELECT COUNT(*) FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id{event_join} WHERE {}",
+                    "SELECT COUNT(*) FROM run r{run_type_join} LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id{event_join} WHERE {}",
                     where_clause
                 );
 
@@ -1581,20 +1456,6 @@ impl Run {
                     // Bind for LIKE pattern matching
                     q = q.bind(search.text_pattern()); // project name
                     q = q.bind(search.text_pattern()); // run_type
-                }
-
-                // Bind status parameters
-                if let Some(statuses) = statuses {
-                    for status in statuses {
-                        q = q.bind(*status);
-                    }
-                }
-
-                // Bind run type parameters
-                if let Some(run_types) = run_types {
-                    for run_type in run_types {
-                        q = q.bind(*run_type);
-                    }
                 }
 
                 let count = q.fetch_one(sqlite_pool).await?;
@@ -3715,22 +3576,6 @@ impl Run {
                     ("", String::new())
                 };
 
-                let run_type_placeholders = (0..run_types.len())
-                    .map(|_| {
-                        param_count += 1;
-                        format!("${}", param_count)
-                    })
-                    .collect::<Vec<String>>()
-                    .join(", ");
-
-                let status_placeholders = (0..statuses.len())
-                    .map(|_| {
-                        param_count += 1;
-                        format!("${}", param_count)
-                    })
-                    .collect::<Vec<String>>()
-                    .join(", ");
-
                 let time_clause = if time_range_cutoff.is_some() {
                     "AND r.start_time >= $2 "
                 } else {
@@ -3745,9 +3590,8 @@ impl Run {
                         COUNT(*) as count
                     FROM run r
                     JOIN run_type rt ON r.run_type_id = rt.run_type_id
-                    JOIN run_status rs ON r.status_id = rs.status_id
                     {}
-                    WHERE r.env_id = $1 {}{}AND rt.run_type IN ({}) AND rs.status IN ({})
+                    WHERE r.env_id = $1 {}{}AND {} AND {}
                     GROUP BY time_period, rt.run_type
                     ORDER BY time_period ASC, rt.run_type ASC
                     "#,
@@ -3755,8 +3599,8 @@ impl Run {
                     build_join,
                     time_clause,
                     project_clause,
-                    run_type_placeholders,
-                    status_placeholders
+                    run_type_filter(run_types),
+                    status_filter(statuses)
                 );
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
@@ -3767,14 +3611,6 @@ impl Run {
 
                 if let Some(project_id) = project_id {
                     q = q.bind(project_id);
-                }
-
-                for run_type in run_types {
-                    q = q.bind(*run_type);
-                }
-
-                for status in statuses {
-                    q = q.bind(*status);
                 }
 
                 let rows = q.fetch_all(pg_pool).await?;
@@ -3815,16 +3651,6 @@ impl Run {
                     ("", "")
                 };
 
-                let run_type_placeholders = (0..run_types.len())
-                    .map(|_| "?")
-                    .collect::<Vec<&str>>()
-                    .join(", ");
-
-                let status_placeholders = (0..statuses.len())
-                    .map(|_| "?")
-                    .collect::<Vec<&str>>()
-                    .join(", ");
-
                 let query = format!(
                     r#"
                     SELECT
@@ -3833,9 +3659,8 @@ impl Run {
                         COUNT(*) as count
                     FROM run r
                     JOIN run_type rt ON r.run_type_id = rt.run_type_id
-                    JOIN run_status rs ON r.status_id = rs.status_id
                     {}
-                    WHERE r.env_id = ? AND {} {} AND rt.run_type IN ({}) AND rs.status IN ({})
+                    WHERE r.env_id = ? AND {} {} AND {} AND {}
                     GROUP BY time_period, rt.run_type
                     ORDER BY time_period ASC, rt.run_type ASC
                     "#,
@@ -3843,8 +3668,8 @@ impl Run {
                     build_join,
                     time_filter,
                     project_clause,
-                    run_type_placeholders,
-                    status_placeholders
+                    run_type_filter(run_types),
+                    status_filter(statuses)
                 );
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
@@ -3855,14 +3680,6 @@ impl Run {
 
                 if let Some(project_id) = project_id {
                     q = q.bind(project_id);
-                }
-
-                for run_type in run_types {
-                    q = q.bind(*run_type);
-                }
-
-                for status in statuses {
-                    q = q.bind(*status);
                 }
 
                 let rows = q.fetch_all(sqlite_pool).await?;
@@ -3920,22 +3737,6 @@ impl Run {
                     ("", String::new())
                 };
 
-                let status_placeholders = (0..statuses.len())
-                    .map(|_| {
-                        param_count += 1;
-                        format!("${}", param_count)
-                    })
-                    .collect::<Vec<String>>()
-                    .join(", ");
-
-                let run_type_placeholders = (0..run_types.len())
-                    .map(|_| {
-                        param_count += 1;
-                        format!("${}", param_count)
-                    })
-                    .collect::<Vec<String>>()
-                    .join(", ");
-
                 let time_clause = if time_range_cutoff.is_some() {
                     "AND r.start_time >= $2 "
                 } else {
@@ -3950,9 +3751,8 @@ impl Run {
                         COUNT(*) as count
                     FROM run r
                     JOIN run_status rs ON r.status_id = rs.status_id
-                    JOIN run_type rt ON r.run_type_id = rt.run_type_id
                     {}
-                    WHERE r.env_id = $1 {}{}AND rs.status IN ({}) AND rt.run_type IN ({})
+                    WHERE r.env_id = $1 {}{}AND {} AND {}
                     GROUP BY time_period, rs.status
                     ORDER BY time_period ASC, rs.status ASC
                     "#,
@@ -3960,8 +3760,8 @@ impl Run {
                     build_join,
                     time_clause,
                     project_clause,
-                    status_placeholders,
-                    run_type_placeholders
+                    status_filter(statuses),
+                    run_type_filter(run_types)
                 );
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
@@ -3972,14 +3772,6 @@ impl Run {
 
                 if let Some(project_id) = project_id {
                     q = q.bind(project_id);
-                }
-
-                for status in statuses {
-                    q = q.bind(*status);
-                }
-
-                for run_type in run_types {
-                    q = q.bind(*run_type);
                 }
 
                 let rows = q.fetch_all(pg_pool).await?;
@@ -4020,16 +3812,6 @@ impl Run {
                     ("", "")
                 };
 
-                let status_placeholders = (0..statuses.len())
-                    .map(|_| "?")
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
-                let run_type_placeholders = (0..run_types.len())
-                    .map(|_| "?")
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
                 let query = format!(
                     r#"
                     SELECT
@@ -4038,9 +3820,8 @@ impl Run {
                         COUNT(*) as count
                     FROM run r
                     JOIN run_status rs ON r.status_id = rs.status_id
-                    JOIN run_type rt ON r.run_type_id = rt.run_type_id
                     {}
-                    WHERE r.env_id = ? AND {} {} AND rs.status IN ({}) AND rt.run_type IN ({})
+                    WHERE r.env_id = ? AND {} {} AND {} AND {}
                     GROUP BY time_period, rs.status
                     ORDER BY time_period ASC, rs.status ASC
                     "#,
@@ -4048,8 +3829,8 @@ impl Run {
                     build_join,
                     time_filter,
                     project_clause,
-                    status_placeholders,
-                    run_type_placeholders
+                    status_filter(statuses),
+                    run_type_filter(run_types)
                 );
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
@@ -4060,14 +3841,6 @@ impl Run {
 
                 if let Some(project_id) = project_id {
                     q = q.bind(project_id);
-                }
-
-                for status in statuses {
-                    q = q.bind(*status);
-                }
-
-                for run_type in run_types {
-                    q = q.bind(*run_type);
                 }
 
                 let rows = q.fetch_all(sqlite_pool).await?;
@@ -4998,5 +4771,168 @@ mod tests {
                 .sum::<i64>(),
             1
         );
+    }
+
+    #[test]
+    fn name_filters_compare_the_runs_own_ids() {
+        assert_eq!(status_filter(&["failed"]), "r.status_id IN (3)");
+        assert_eq!(
+            status_filter(&["bogus", "failed", "cancelled"]),
+            "r.status_id IN (3, 4)"
+        );
+        assert_eq!(
+            run_type_filter(&["event", "repl"]),
+            "r.run_type_id IN (2, 6)"
+        );
+        for unknown in [&["bogus"][..], &["Failed"], &[""], &[]] {
+            assert_eq!(status_filter(unknown), "1 = 0");
+            assert_eq!(run_type_filter(unknown), "1 = 0");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_filters_by_name_keep_the_matching_runs() {
+        let db = crate::db::test_db().await;
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            panic!("the test database is SQLite");
+        };
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        // The filters use the IDs in the code, so they must be the database's.
+        let stored: Vec<(i16, String)> = sqlx::query_as("SELECT status_id, status FROM run_status")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 5);
+        for (id, name) in stored {
+            assert_eq!(name.parse::<RunStatus>().unwrap().as_id(), id);
+        }
+        let stored: Vec<(i16, String)> =
+            sqlx::query_as("SELECT run_type_id, run_type FROM run_type")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.len(), 7);
+        for (id, name) in stored {
+            assert_eq!(name.parse::<RunType>().unwrap().as_id(), id);
+        }
+
+        sqlx::query("DELETE FROM run").execute(pool).await.unwrap();
+        for (run_type, status) in [
+            (RunType::Event, RunStatus::Failed),
+            (RunType::Event, RunStatus::Succeeded),
+            (RunType::Schedule, RunStatus::Failed),
+            (RunType::Repl, RunStatus::PendingRetry),
+            (RunType::Task, RunStatus::Failed),
+        ] {
+            let id = Uuid::now_v7();
+            Run::insert_run(
+                &db,
+                &id,
+                &data.env_id,
+                &data.stream_id,
+                Some(&data.build_id),
+                run_type.as_id(),
+                None,
+                &data.user_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE run SET status_id = ? WHERE run_id = ?")
+                .bind(status.as_id())
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        // Each case: the statuses, the types, and the runs they keep. Listings
+        // leave out task runs.
+        type Names = Option<&'static [&'static str]>;
+        let cases: [(Names, Names, usize); 10] = [
+            (None, None, 4),
+            (Some(&[]), Some(&[]), 4),
+            (Some(&["failed"]), None, 2),
+            (Some(&["failed", "pending_retry"]), None, 3),
+            (Some(&["cancelled"]), None, 0),
+            (None, Some(&["event"]), 2),
+            (None, Some(&["task"]), 0),
+            (Some(&["failed"]), Some(&["event", "repl"]), 1),
+            (Some(&["bogus"]), None, 0),
+            (Some(&["bogus", "failed"]), Some(&["bogus", "schedule"]), 1),
+        ];
+        for (statuses, types, kept) in cases {
+            for search in [None, Some("e")] {
+                let scope = RunScope::default();
+                let runs = Run::get_filtered_runs_by_env(
+                    &db,
+                    &data.env_id,
+                    statuses,
+                    types,
+                    None,
+                    scope,
+                    search,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let count = Run::get_filtered_count_by_env(
+                    &db,
+                    &data.env_id,
+                    statuses,
+                    types,
+                    None,
+                    scope,
+                    search,
+                )
+                .await
+                .unwrap();
+                let case = format!("{statuses:?} {types:?} {search:?}");
+                assert_eq!(runs.len(), kept, "{case}");
+                assert_eq!(count, kept as i64, "{case}");
+            }
+        }
+
+        let by_type = Run::get_run_type_chart_data_with_cross_filters(
+            &db,
+            &data.env_id,
+            None,
+            None,
+            "month",
+            &["event", "schedule", "bogus"],
+            &["failed"],
+        )
+        .await
+        .unwrap();
+        let sum = |data: &AHashMap<String, AHashMap<String, i64>>, name: &str| {
+            data.values().filter_map(|b| b.get(name)).sum::<i64>()
+        };
+        assert_eq!((sum(&by_type, "event"), sum(&by_type, "schedule")), (1, 1));
+        let by_status = Run::get_run_status_chart_data_with_cross_filters(
+            &db,
+            &data.env_id,
+            None,
+            None,
+            "month",
+            &["failed", "succeeded"],
+            &["event"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (sum(&by_status, "failed"), sum(&by_status, "succeeded")),
+            (1, 1)
+        );
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let failed_events = Run::get_count_by_type_time_env_and_statuses(
+            &db,
+            &RunType::Event,
+            &data.env_id,
+            since,
+            &["failed", "bogus"],
+        );
+        assert_eq!(failed_events.await.unwrap(), 1);
     }
 }
