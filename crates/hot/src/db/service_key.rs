@@ -679,7 +679,7 @@ impl ServiceKey {
             FROM service_key
             WHERE env_id = ?
               AND revoked_at IS NULL
-              AND (expires_at IS NULL OR expires_at > datetime('now'))
+              AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
             "#,

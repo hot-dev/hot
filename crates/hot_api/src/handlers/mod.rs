@@ -103,6 +103,7 @@ pub(crate) fn conf_timeout_secs(conf: &hot::val::Val, key: &str, default_secs: i
 
 use axum::{Json, http::StatusCode};
 use hot::db::{DatabasePool, api_key::ApiKey, project::Project};
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
@@ -140,6 +141,54 @@ pub fn require_permission(
         StatusCode::FORBIDDEN,
         Json(ApiErrorResponse::new("forbidden", message)),
     ))
+}
+
+/// The answer when an environment's scope could not be resolved: 403 when it is
+/// not admitting requests, and the failure's own status when the database could
+/// not say, which a client should retry.
+pub(crate) fn environment_unavailable(status: StatusCode) -> (StatusCode, Json<ApiErrorResponse>) {
+    let body = if status == StatusCode::FORBIDDEN {
+        ApiErrorResponse::new("forbidden", "Environment is not admitting requests")
+    } else {
+        ApiErrorResponse::for_status(status)
+    };
+    (status, Json(body))
+}
+
+/// How often a run or task subscription looks for a new snapshot.
+const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The longest wait between looks while the database is failing.
+const SNAPSHOT_POLL_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Poll until `read` returns a snapshot newer than the last one sent. `None`
+/// when the row is gone, which `is_gone` recognizes.
+///
+/// Any other failed read is tried again, less often while it lasts. Ending the
+/// stream would look like the run or task had finished, and `guard_stream`
+/// likewise keeps subscribers through an outage.
+pub(crate) async fn next_snapshot<T, E, F>(
+    kind: &'static str,
+    id: Uuid,
+    mut read: impl FnMut() -> F,
+    is_gone: impl Fn(&E) -> bool,
+) -> Option<T>
+where
+    F: Future<Output = Result<Option<T>, E>>,
+    E: std::fmt::Display,
+{
+    let mut wait = SNAPSHOT_POLL_INTERVAL;
+    loop {
+        tokio::time::sleep(wait).await;
+        match read().await {
+            Ok(Some(snapshot)) => return Some(snapshot),
+            Ok(None) => wait = SNAPSHOT_POLL_INTERVAL,
+            Err(error) if is_gone(&error) => return None,
+            Err(error) => {
+                tracing::warn!(kind, %id, %error, "subscription poll failed; trying again");
+                wait = (wait * 2).min(SNAPSHOT_POLL_MAX_BACKOFF);
+            }
+        }
+    }
 }
 
 fn project_error_response(
@@ -323,6 +372,28 @@ pub(crate) async fn resolve_stream_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_poll_outlasts_a_failing_database_but_not_a_deleted_row() {
+        let id = Uuid::now_v7();
+        let mut answers = vec![Err("unavailable"), Ok(None), Ok(Some(7))].into_iter();
+        let mut read = || std::future::ready(answers.next().unwrap());
+        let is_gone = |error: &&str| *error == "gone";
+        assert_eq!(next_snapshot("run", id, &mut read, is_gone).await, Some(7));
+        let gone = || std::future::ready(Err::<Option<i32>, _>("gone"));
+        assert_eq!(next_snapshot("run", id, gone, is_gone).await, None);
+    }
+
+    #[test]
+    fn a_scope_that_could_not_be_read_is_not_forbidden() {
+        for (status, code) in [
+            (StatusCode::FORBIDDEN, "forbidden"),
+            (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
+        ] {
+            let (answered, Json(body)) = environment_unavailable(status);
+            assert_eq!((answered, body.error.code.as_str()), (status, code));
+        }
+    }
 
     #[test]
     fn configured_timeouts_keep_long_values_and_floor_at_one_second() {

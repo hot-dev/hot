@@ -1749,15 +1749,7 @@ impl McpRouteSource {
         }?;
         crate::auth::runtime_database_scope(db, ctx.env.env_id)
             .await
-            .map_err(|status| {
-                (
-                    status,
-                    Json(ApiErrorResponse::new(
-                        "forbidden",
-                        "Environment is not admitting requests",
-                    )),
-                )
-            })?;
+            .map_err(super::environment_unavailable)?;
         Ok(ctx)
     }
 }

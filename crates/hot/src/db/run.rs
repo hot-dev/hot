@@ -6,6 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::search::{IdSearch, pg_placeholders, sqlite_placeholders};
+use super::sqlite::{since_binds, since_clause};
 
 pub(crate) mod quota;
 pub use quota::ADMISSION_RETENTION_DAYS;
@@ -91,6 +92,39 @@ impl FromStr for RunStatus {
             "cancelled" => Ok(RunStatus::Cancelled),
             "pending_retry" => Ok(RunStatus::PendingRetry),
             _ => Err(RunStatusParseError(s.to_string())),
+        }
+    }
+}
+
+/// How many runs an environment has in each status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunStatusCounts {
+    pub total: i64,
+    pub running: i64,
+    pub succeeded: i64,
+    pub failed: i64,
+    pub cancelled: i64,
+    pub pending_retry: i64,
+}
+
+/// The parts of a run row that change as it progresses. Every write of a run's
+/// `result` also changes one of these, so a poller compares versions and reads
+/// the full row, which can hold a large result, only when they differ.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct RunVersion {
+    pub status_id: i16,
+    pub stop_time: Option<DateTime<Utc>>,
+    pub retry_attempt: i16,
+    pub next_retry_at: Option<DateTime<Utc>>,
+}
+
+impl From<&Run> for RunVersion {
+    fn from(run: &Run) -> Self {
+        Self {
+            status_id: run.status_id,
+            stop_time: run.stop_time,
+            retry_attempt: run.retry_attempt,
+            next_retry_at: run.next_retry_at,
         }
     }
 }
@@ -442,6 +476,32 @@ impl Run {
         }
     }
 
+    /// The run's current [`RunVersion`].
+    pub async fn get_version(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+    ) -> Result<RunVersion, RunError> {
+        let version = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as(
+                    "SELECT status_id, stop_time, retry_attempt, next_retry_at FROM run WHERE run_id = $1",
+                )
+                .bind(run_id)
+                .fetch_optional(pg_pool)
+                .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                sqlx::query_as(
+                    "SELECT status_id, stop_time, retry_attempt, next_retry_at FROM run WHERE run_id = ?",
+                )
+                .bind(run_id)
+                .fetch_optional(sqlite_pool)
+                .await?
+            }
+        };
+        version.ok_or(RunError::NotFound)
+    }
+
     /// Get count of runs
     pub async fn get_count(db: &crate::db::DatabasePool) -> Result<i64, RunError> {
         match db {
@@ -517,64 +577,43 @@ impl Run {
         }
     }
 
-    /// Get all status counts for an environment in a single query.
-    /// Returns (total, running, succeeded, failed, cancelled).
+    /// Count an environment's runs by status in one query, leaving out task
+    /// runs as every other run count does.
     pub async fn get_all_status_counts_by_env(
         db: &crate::db::DatabasePool,
         env_id: &Uuid,
-    ) -> Result<(i64, i64, i64, i64, i64), RunError> {
-        match db {
+    ) -> Result<RunStatusCounts, RunError> {
+        let rows: Vec<(i16, i64)> = match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                let rows: Vec<(i16, i64)> = sqlx::query_as(
+                sqlx::query_as(
                     "SELECT status_id, COUNT(*) FROM run WHERE env_id = $1 AND run_type_id != 7 GROUP BY status_id",
                 )
                 .bind(env_id)
                 .fetch_all(pg_pool)
-                .await?;
-
-                let mut running = 0i64;
-                let mut succeeded = 0i64;
-                let mut failed = 0i64;
-                let mut cancelled = 0i64;
-                let mut total = 0i64;
-                for (status_id, count) in &rows {
-                    total += count;
-                    match RunStatus::from_id(*status_id) {
-                        Some(RunStatus::Running) => running = *count,
-                        Some(RunStatus::Succeeded) => succeeded = *count,
-                        Some(RunStatus::Failed) => failed = *count,
-                        Some(RunStatus::Cancelled) => cancelled = *count,
-                        _ => {}
-                    }
-                }
-                Ok((total, running, succeeded, failed, cancelled))
+                .await?
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let rows: Vec<(i16, i64)> = sqlx::query_as(
+                sqlx::query_as(
                     "SELECT status_id, COUNT(*) FROM run WHERE env_id = ? AND run_type_id != 7 GROUP BY status_id",
                 )
                 .bind(env_id)
                 .fetch_all(sqlite_pool)
-                .await?;
-
-                let mut running = 0i64;
-                let mut succeeded = 0i64;
-                let mut failed = 0i64;
-                let mut cancelled = 0i64;
-                let mut total = 0i64;
-                for (status_id, count) in &rows {
-                    total += count;
-                    match RunStatus::from_id(*status_id) {
-                        Some(RunStatus::Running) => running = *count,
-                        Some(RunStatus::Succeeded) => succeeded = *count,
-                        Some(RunStatus::Failed) => failed = *count,
-                        Some(RunStatus::Cancelled) => cancelled = *count,
-                        _ => {}
-                    }
-                }
-                Ok((total, running, succeeded, failed, cancelled))
+                .await?
+            }
+        };
+        let mut counts = RunStatusCounts::default();
+        for (status_id, count) in rows {
+            counts.total += count;
+            match RunStatus::from_id(status_id) {
+                Some(RunStatus::Running) => counts.running = count,
+                Some(RunStatus::Succeeded) => counts.succeeded = count,
+                Some(RunStatus::Failed) => counts.failed = count,
+                Some(RunStatus::Cancelled) => counts.cancelled = count,
+                Some(RunStatus::PendingRetry) => counts.pending_retry = count,
+                None => {}
             }
         }
+        Ok(counts)
     }
 
     /// Get count of runs by status, environment, and time range
@@ -1100,10 +1139,9 @@ impl Run {
                 }
 
                 // Add time range filter (cutoff bound below, after env_id/project_id binds)
-                let time_cutoff_str =
-                    time_range_cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
-                if time_cutoff_str.is_some() {
-                    where_clauses.push("r.start_time >= ?".to_string());
+                let time_cutoff = time_range_cutoff.map(since_binds);
+                if time_cutoff.is_some() {
+                    where_clauses.push(since_clause("r.start_time"));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -1184,9 +1222,9 @@ impl Run {
                     q = q.bind(function);
                 }
 
-                // Bind time range cutoff (matches `r.start_time >= ?` clause above)
-                if let Some(ref c) = time_cutoff_str {
-                    q = q.bind(c);
+                // Bind time range cutoff (matches the `since_clause` above)
+                if let Some([day, instant]) = &time_cutoff {
+                    q = q.bind(day).bind(instant);
                 }
 
                 if let Some(search) = &id_search
@@ -1436,10 +1474,9 @@ impl Run {
                 if scope.function.is_some() {
                     where_clauses.push(format!("{RUN_FUNCTION_SQLITE} = ?"));
                 }
-                let time_cutoff_str =
-                    time_range_cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
-                if time_cutoff_str.is_some() {
-                    where_clauses.push("r.start_time >= ?".to_string());
+                let time_cutoff = time_range_cutoff.map(since_binds);
+                if time_cutoff.is_some() {
+                    where_clauses.push(since_clause("r.start_time"));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -1518,9 +1555,9 @@ impl Run {
                     q = q.bind(function);
                 }
 
-                // Bind time range cutoff (matches `r.start_time >= ?` clause above)
-                if let Some(ref c) = time_cutoff_str {
-                    q = q.bind(c);
+                // Bind time range cutoff (matches the `since_clause` above)
+                if let Some([day, instant]) = &time_cutoff {
+                    q = q.bind(day).bind(instant);
                 }
 
                 if let Some(search) = &id_search
@@ -3318,12 +3355,11 @@ impl Run {
                     _ => ("DATE(r.start_time)", "%Y-%m-%d"), // default to day
                 };
 
-                let time_cutoff_str =
-                    time_range_cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
-                let time_filter = if time_cutoff_str.is_some() {
-                    "r.start_time >= ?"
+                let time_cutoff = time_range_cutoff.map(since_binds);
+                let time_filter = if time_cutoff.is_some() {
+                    since_clause("r.start_time")
                 } else {
-                    "1=1"
+                    "1=1".to_string()
                 };
 
                 let run_type_placeholders = (1..=run_types.len())
@@ -3347,8 +3383,8 @@ impl Run {
                 );
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
-                if let Some(ref c) = time_cutoff_str {
-                    q = q.bind(c);
+                if let Some([day, instant]) = &time_cutoff {
+                    q = q.bind(day).bind(instant);
                 }
                 for run_type in run_types {
                     q = q.bind(*run_type);
@@ -3562,12 +3598,11 @@ impl Run {
                     _ => ("DATE(r.start_time)", "%Y-%m-%d"), // default to day
                 };
 
-                let time_cutoff_str =
-                    time_range_cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
-                let time_filter = if time_cutoff_str.is_some() {
-                    "r.start_time >= ?"
+                let time_cutoff = time_range_cutoff.map(since_binds);
+                let time_filter = if time_cutoff.is_some() {
+                    since_clause("r.start_time")
                 } else {
-                    "1=1"
+                    "1=1".to_string()
                 };
 
                 let status_placeholders = (1..=statuses.len())
@@ -3592,8 +3627,8 @@ impl Run {
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
 
-                if let Some(ref c) = time_cutoff_str {
-                    q = q.bind(c);
+                if let Some([day, instant]) = &time_cutoff {
+                    q = q.bind(day).bind(instant);
                 }
 
                 for status in statuses {
@@ -3765,12 +3800,11 @@ impl Run {
                     _ => ("DATE(r.start_time)", "%Y-%m-%d"), // default to day
                 };
 
-                let time_cutoff_str =
-                    time_range_cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
-                let time_filter = if time_cutoff_str.is_some() {
-                    "r.start_time >= ?"
+                let time_cutoff = time_range_cutoff.map(since_binds);
+                let time_filter = if time_cutoff.is_some() {
+                    since_clause("r.start_time")
                 } else {
-                    "1=1"
+                    "1=1".to_string()
                 };
                 let (build_join, project_clause) = if project_id.is_some() {
                     (
@@ -3815,8 +3849,8 @@ impl Run {
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
 
-                if let Some(ref c) = time_cutoff_str {
-                    q = q.bind(c);
+                if let Some([day, instant]) = &time_cutoff {
+                    q = q.bind(day).bind(instant);
                 }
 
                 if let Some(project_id) = project_id {
@@ -3971,12 +4005,11 @@ impl Run {
                     _ => ("DATE(r.start_time)", "%Y-%m-%d"), // default to day
                 };
 
-                let time_cutoff_str =
-                    time_range_cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
-                let time_filter = if time_cutoff_str.is_some() {
-                    "r.start_time >= ?"
+                let time_cutoff = time_range_cutoff.map(since_binds);
+                let time_filter = if time_cutoff.is_some() {
+                    since_clause("r.start_time")
                 } else {
-                    "1=1"
+                    "1=1".to_string()
                 };
                 let (build_join, project_clause) = if project_id.is_some() {
                     (
@@ -4021,8 +4054,8 @@ impl Run {
 
                 let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
 
-                if let Some(ref c) = time_cutoff_str {
-                    q = q.bind(c);
+                if let Some([day, instant]) = &time_cutoff {
+                    q = q.bind(day).bind(instant);
                 }
 
                 if let Some(project_id) = project_id {
@@ -4406,6 +4439,24 @@ fn retry_deferral(failed_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_run_version_changes_when_its_outcome_does() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let run = Run::get_run(&db, &data.run_id).await.unwrap();
+        let before = RunVersion::from(&run);
+        assert_eq!(Run::get_version(&db, &data.run_id).await.unwrap(), before);
+        Run::fail_run(&db, &data.run_id, "boom").await.unwrap();
+        let after = Run::get_version(&db, &data.run_id).await.unwrap();
+        assert_ne!(after, before);
+        let run = Run::get_run(&db, &data.run_id).await.unwrap();
+        assert_eq!(RunVersion::from(&run), after);
+        assert!(matches!(
+            Run::get_version(&db, &Uuid::now_v7()).await,
+            Err(RunError::NotFound)
+        ));
+    }
 
     #[tokio::test]
     async fn run_row_memo_inserts_a_run_once_and_resets_for_another_run() {

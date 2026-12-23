@@ -18,7 +18,7 @@ use hot::db::{
     api_key::ApiKey,
     run::{Run, RunType},
     stream::{Stream as DbStream, StreamError, StreamSummary},
-    task::Task,
+    task::{Task, TaskVersion},
 };
 use hot::permission::actions;
 use hot::stream::{
@@ -140,33 +140,6 @@ pub enum StreamEvent {
     Keepalive,
 }
 
-#[derive(Clone, PartialEq)]
-struct TaskSnapshotVersion {
-    task_status_id: i16,
-    run_id: Option<Uuid>,
-    start_time: Option<chrono::DateTime<chrono::Utc>>,
-    stop_time: Option<chrono::DateTime<chrono::Utc>>,
-    duration_ms: Option<i64>,
-    result: Option<serde_json::Value>,
-    retry_attempt: i16,
-    next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl From<&Task> for TaskSnapshotVersion {
-    fn from(task: &Task) -> Self {
-        Self {
-            task_status_id: task.task_status_id,
-            run_id: task.run_id,
-            start_time: task.start_time,
-            stop_time: task.stop_time,
-            duration_ms: task.duration_ms,
-            result: task.result.clone(),
-            retry_attempt: task.retry_attempt,
-            next_retry_at: task.next_retry_at,
-        }
-    }
-}
-
 async fn task_update_sse(
     db: &hot::db::DatabasePool,
     blob_store: Option<&Arc<BlobStore>>,
@@ -272,15 +245,7 @@ pub async fn subscribe_to_stream(
     // Create the SSE stream with push from Redis Streams + poll fallback for run status
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
         .await
-        .map_err(|status| {
-            (
-                status,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Environment is not admitting requests",
-                )),
-            )
-        })?;
+        .map_err(super::environment_unavailable)?;
     let stream_auth = auth.clone();
     let guard_permissions = vec![(format!("stream:{}", stream_id), "read".into())];
     let stream_db = db.clone();
@@ -407,7 +372,7 @@ struct StreamSubscription {
     held_data: ahash::AHashMap<Uuid, Vec<SseEvent>>,
     /// When the poll first saw each run's end, while pub/sub is delivering.
     polled_ends: ahash::AHashMap<Uuid, Instant>,
-    task_versions: ahash::AHashMap<Uuid, TaskSnapshotVersion>,
+    task_versions: ahash::AHashMap<Uuid, TaskVersion>,
 }
 
 impl StreamSubscription {
@@ -701,7 +666,7 @@ impl StreamSubscription {
         match Task::get_by_stream(&self.db, &self.stream_id, &self.env_id, Some(100)).await {
             Ok(tasks) => {
                 for task in tasks {
-                    let version = TaskSnapshotVersion::from(&task);
+                    let version = TaskVersion::from(&task);
                     if self.task_versions.get(&task.task_id) == Some(&version) {
                         continue;
                     }
@@ -824,6 +789,13 @@ async fn run_to_response(
 /// Request body for subscribe-with-event endpoint
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct SubscribeWithEventRequest {
+    /// Optional id for this event, which makes the request safe to send again,
+    /// as on `POST /v1/events`. A second request with the same id, `event_type`,
+    /// `event_data` and `stream_id` publishes nothing new: it subscribes to the
+    /// first one's stream and reports the runs already there. `stream:data` sent
+    /// while no one was connected is not repeated.
+    #[serde(default)]
+    pub event_id: Option<Uuid>,
     /// The event type to publish
     pub event_type: String,
     /// The event data payload
@@ -893,11 +865,28 @@ pub async fn subscribe_with_event(
     super::events::require_external_event_type(&req.event_type)?;
     super::events::reject_reserved_external_event_fields(&req.event_type, &req.event_data)?;
 
-    // Step 1: Determine stream_id - use provided or create new
-    let stream_id = req.stream_id.unwrap_or_else(Uuid::now_v7);
+    let event_resource = format!("event:{}", req.event_type);
+    super::require_permission(
+        &auth,
+        &event_resource,
+        actions::CREATE,
+        "Credential does not have create permission for events",
+    )?;
+
+    // Step 1: Determine stream_id - the one a resent event is already on, the
+    // one provided, or a new one
+    let names_stream = req.stream_id.is_some();
+    let mut publish = PublishEventRequest {
+        event_id: req.event_id,
+        event_type: req.event_type,
+        event_data: req.event_data,
+        stream_id: req.stream_id,
+    };
+    let stream_id = super::events::stream_for_publish(&db, &auth, &publish).await?;
+    publish.stream_id = Some(stream_id);
 
     // Step 2: If stream_id was provided, verify it belongs to this principal's environment
-    if req.stream_id.is_some() {
+    if names_stream {
         match lookup_stream_for_env(&db, &stream_id, env_id).await? {
             StreamLookup::Found(_) => {}
             StreamLookup::Missing => {
@@ -913,13 +902,6 @@ pub async fn subscribe_with_event(
         &stream_resource,
         actions::READ,
         "Credential does not have read access to this stream",
-    )?;
-    let event_resource = format!("event:{}", req.event_type);
-    super::require_permission(
-        &auth,
-        &event_resource,
-        actions::CREATE,
-        "Credential does not have create permission for events",
     )?;
     let connection_guard =
         rate_limit::acquire_sse_connection(&db, &conf, &auth, "stream-subscribe-with-event")
@@ -951,15 +933,7 @@ pub async fn subscribe_with_event(
     // is accepted would make the caller retry and publish it twice.
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
         .await
-        .map_err(|status| {
-            (
-                status,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Environment is not admitting requests",
-                )),
-            )
-        })?;
+        .map_err(super::environment_unavailable)?;
     // Step 3: Create the stream record in the database BEFORE subscribing
     // This ensures the stream exists for the subscription and avoids race conditions
     let create_error = |e: StreamError| {
@@ -975,7 +949,7 @@ pub async fn subscribe_with_event(
         .await
         .map_err(create_error)?;
     // PostgreSQL RLS hides another environment's stream from the lookup above.
-    if req.stream_id.is_some()
+    if names_stream
         && !DbStream::belongs_to_env(&db, stream_id, env_id)
             .await
             .map_err(create_error)?
@@ -1017,9 +991,7 @@ pub async fn subscribe_with_event(
         &conf,
         &auth,
         api_key.created_by_user_id,
-        &req.event_type,
-        &req.event_data,
-        stream_id,
+        &publish,
         access_id,
     )
     .await?;

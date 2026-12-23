@@ -28,6 +28,7 @@ use crate::models::*;
 // ============================================================================
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateServiceKeyRequest {
     /// Human-readable name for the key
     pub name: Option<String>,
@@ -62,9 +63,13 @@ pub struct ServiceKeyResponse {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateServiceKeyRequest {
-    /// Updated metadata (replaces existing metadata entirely)
-    pub metadata: Option<serde_json::Value>,
+    /// New metadata, which replaces the existing metadata entirely. Omit it to
+    /// keep the current metadata, or send `null` to clear it.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<serde_json::Value>)]
+    pub metadata: Option<Option<serde_json::Value>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -276,10 +281,7 @@ pub async fn create_service_key(
         StatusCode::CREATED,
         Json(ApiResponse {
             data: response,
-            meta: ResponseMeta {
-                request_id: Uuid::new_v4(),
-                timestamp: chrono::Utc::now(),
-            },
+            meta: ResponseMeta::new(),
         }),
     ))
 }
@@ -335,10 +337,7 @@ pub async fn list_service_keys(
             has_more: params.offset + params.limit < total,
         },
         data,
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 
@@ -382,10 +381,7 @@ pub async fn get_service_key(
 
     Ok(Json(ApiResponse {
         data: response,
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 
@@ -441,29 +437,31 @@ pub async fn update_service_key(
         ));
     }
 
-    // Encrypt new metadata if provided (requires encryption to be configured)
-    let encrypted_metadata = if let Some(ref meta) = body.metadata {
-        let enc = require_encryption()?;
-        Some(
-            ServiceKey::encrypt_metadata(meta, &enc, &org_id).map_err(|e| {
+    // A request without `metadata` leaves it as it is; `null` clears it.
+    if let Some(metadata) = &body.metadata {
+        let encrypted_metadata = match metadata {
+            Some(meta) => {
+                let enc = require_encryption()?;
+                Some(
+                    ServiceKey::encrypt_metadata(meta, &enc, &org_id).map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ApiErrorResponse::internal_error(&e.to_string())),
+                        )
+                    })?,
+                )
+            }
+            None => None,
+        };
+        ServiceKey::update_metadata(&db, &service_key_id, encrypted_metadata.as_deref())
+            .await
+            .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ApiErrorResponse::internal_error(&e.to_string())),
                 )
-            })?,
-        )
-    } else {
-        None
-    };
-
-    ServiceKey::update_metadata(&db, &service_key_id, encrypted_metadata.as_deref())
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
+            })?;
+    }
 
     // Re-fetch to return updated state
     let updated = ServiceKey::get_service_key(&db, &service_key_id)
@@ -480,10 +478,7 @@ pub async fn update_service_key(
 
     Ok(Json(ApiResponse {
         data: response,
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 
@@ -554,10 +549,7 @@ pub async fn revoke_all_service_keys(
 
     Ok(Json(ApiResponse {
         data: RevokeAllServiceKeysResponse { revoked_count },
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 

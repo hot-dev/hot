@@ -9,6 +9,7 @@ mod quota;
 pub use quota::TaskQuotaReservation;
 
 use super::search::{IdSearch, pg_placeholders, sqlite_placeholders};
+use super::sqlite::{since_binds, since_clause};
 
 #[derive(Error, Debug)]
 pub enum TaskError {
@@ -156,6 +157,34 @@ pub struct Task {
     pub container_id: Option<String>,
     #[sqlx(default)]
     pub origin_run_fn: Option<String>,
+}
+
+/// The parts of a task row that change as it progresses. Every write of a
+/// task's `result` also changes one of these, so a poller compares versions and
+/// reads the full row, which can hold a large result, only when they differ.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct TaskVersion {
+    pub task_status_id: i16,
+    pub run_id: Option<Uuid>,
+    pub start_time: Option<DateTime<Utc>>,
+    pub stop_time: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
+    pub retry_attempt: i16,
+    pub next_retry_at: Option<DateTime<Utc>>,
+}
+
+impl From<&Task> for TaskVersion {
+    fn from(task: &Task) -> Self {
+        Self {
+            task_status_id: task.task_status_id,
+            run_id: task.run_id,
+            start_time: task.start_time,
+            stop_time: task.stop_time,
+            duration_ms: task.duration_ms,
+            retry_attempt: task.retry_attempt,
+            next_retry_at: task.next_retry_at,
+        }
+    }
 }
 
 /// Result of atomically terminalizing an infrastructure-interrupted task and
@@ -1911,6 +1940,34 @@ impl Task {
         }
     }
 
+    /// The task's current [`TaskVersion`].
+    pub async fn get_version(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+    ) -> Result<TaskVersion, TaskError> {
+        let version = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as(
+                    "SELECT task_status_id, run_id, start_time, stop_time, duration_ms, \
+                     retry_attempt, next_retry_at FROM task WHERE task_id = $1",
+                )
+                .bind(task_id)
+                .fetch_optional(pg_pool)
+                .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                sqlx::query_as(
+                    "SELECT task_status_id, run_id, start_time, stop_time, duration_ms, \
+                     retry_attempt, next_retry_at FROM task WHERE task_id = ?",
+                )
+                .bind(task_id)
+                .fetch_optional(sqlite_pool)
+                .await?
+            }
+        };
+        version.ok_or(TaskError::NotFound)
+    }
+
     /// Get a task only if it belongs to `env_id`.
     ///
     /// User code reaches tasks by ID, so lookups on its behalf must not depend
@@ -2506,8 +2563,8 @@ impl Task {
                 let mut binds: Vec<String> = Vec::new();
 
                 if let Some(cutoff) = time_range_cutoff {
-                    where_clauses.push("t.created_at >= ?".to_string());
-                    binds.push(cutoff.format("%Y-%m-%d %H:%M:%S").to_string());
+                    where_clauses.push(since_clause("t.created_at"));
+                    binds.extend(since_binds(cutoff));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -2734,8 +2791,8 @@ impl Task {
                 let mut binds: Vec<String> = Vec::new();
 
                 if let Some(cutoff) = time_range_cutoff {
-                    where_clauses.push("t.created_at >= ?".to_string());
-                    binds.push(cutoff.format("%Y-%m-%d %H:%M:%S").to_string());
+                    where_clauses.push(since_clause("t.created_at"));
+                    binds.extend(since_binds(cutoff));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -3422,6 +3479,49 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_task_version_changes_when_its_outcome_does() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let id = Uuid::now_v7();
+        Task::insert(
+            &db,
+            &id,
+            &data.env_id,
+            &data.stream_id,
+            &data.build_id,
+            None,
+            "::demo/work",
+            None,
+            None,
+            "code",
+            60_000,
+            None,
+        )
+        .await
+        .unwrap();
+        let before = TaskVersion::from(&Task::get(&db, &id).await.unwrap());
+        assert_eq!(Task::get_version(&db, &id).await.unwrap(), before);
+        Task::set_run_id(&db, &id, &data.run_id).await.unwrap();
+        let linked = Task::get_version(&db, &id).await.unwrap();
+        assert_ne!(linked, before);
+        assert!(
+            Task::complete(&db, &id, &TaskStatus::Failed, None, None, None)
+                .await
+                .unwrap()
+        );
+        let after = Task::get_version(&db, &id).await.unwrap();
+        assert_ne!(after, linked);
+        assert_eq!(
+            TaskVersion::from(&Task::get(&db, &id).await.unwrap()),
+            after
+        );
+        assert!(matches!(
+            Task::get_version(&db, &Uuid::now_v7()).await,
+            Err(TaskError::NotFound)
+        ));
+    }
     use std::str::FromStr;
 
     fn test_ids() -> (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid) {

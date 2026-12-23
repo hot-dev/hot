@@ -655,7 +655,7 @@ impl AgentStats {
                        JOIN run_status rs ON r.status_id = rs.status_id
                        WHERE r.env_id = ?
                          AND r.agent_type = ?
-                         AND r.start_time >= datetime('now', '-' || ? || ' hours')
+                         AND julianday(r.start_time) >= julianday('now', '-' || ? || ' hours')
                     "#,
                 )
                 .bind(env_id)
@@ -698,7 +698,7 @@ impl AgentStats {
                          SUM(CASE WHEN r.agent_type IS NULL THEN 1 ELSE 0 END) as non_agent_runs
                        FROM run r
                        WHERE r.env_id = ?
-                         AND r.start_time >= datetime('now', '-' || ? || ' hours')
+                         AND julianday(r.start_time) >= julianday('now', '-' || ? || ' hours')
                     "#,
                 )
                 .bind(env_id)
@@ -763,9 +763,11 @@ impl AgentStats {
                 .await?
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                // Cutoff is bound as a formatted string to match SQLite's
-                // stored text timestamps (same pattern as run.rs).
-                let cutoff_str = cutoff.map(|c| c.format("%Y-%m-%d %H:%M:%S").to_string());
+                // The two bounds of `sqlite::since_clause`, as numbered binds.
+                let (day, instant) = cutoff
+                    .map(crate::db::sqlite::since_binds)
+                    .map(|[day, instant]| (day, instant))
+                    .unzip();
                 sqlx::query_as::<_, Row>(
                     r#"SELECT a.agent_id, a.namespace, a.type_name, a.name,
                          COALESCE(stats.total_runs, 0) as total_runs,
@@ -783,7 +785,7 @@ impl AgentStats {
                          JOIN run_status rs ON r.status_id = rs.status_id
                          WHERE r.env_id = ?1
                            AND r.agent_type IS NOT NULL
-                           AND (?2 IS NULL OR r.start_time >= ?2)
+                           AND (?2 IS NULL OR (r.start_time >= ?2 AND julianday(r.start_time) >= julianday(?4)))
                          GROUP BY r.agent_type
                        ) stats ON stats.agent_type = a.namespace || '/' || a.type_name
                        WHERE b.deployed = 1 AND b.runtime_status = 'ready' AND b.active = 1 AND p.active = 1 AND p.env_id = ?1
@@ -791,8 +793,9 @@ impl AgentStats {
                        ORDER BY COALESCE(stats.total_runs, 0) DESC"#,
                 )
                 .bind(env_id)
-                .bind(cutoff_str)
+                .bind(day)
                 .bind(project_id.copied())
+                .bind(instant)
                 .fetch_all(sqlite_pool)
                 .await?
             }

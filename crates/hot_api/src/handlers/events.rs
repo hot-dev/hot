@@ -31,6 +31,8 @@ use hot::blob::BlobStore;
 const API_EVENT_QUEUE_NAME: &str = "hot:event";
 const RESERVED_EVENT_PREFIX: &str = "hot:";
 const EXTERNAL_CALL_EVENT_TYPE: &str = "hot:call";
+/// The longest event type an API caller can publish.
+const MAX_EVENT_TYPE_CHARS: usize = 255;
 
 /// How long a publish that names its event holds the event's enqueue. A resend
 /// takes over only after this, so it has to outlast the slowest
@@ -142,6 +144,15 @@ fn spend_json_weight(value: &serde_json::Value, budget: &mut usize) -> bool {
 pub(super) fn require_external_event_type(
     event_type: &str,
 ) -> Result<(), (StatusCode, Json<ApiErrorResponse>)> {
+    // Characters, as the documented limit counts them.
+    if event_type.trim().is_empty() || event_type.chars().count() > MAX_EVENT_TYPE_CHARS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::bad_request(&format!(
+                "event_type must be between 1 and {MAX_EVENT_TYPE_CHARS} characters, and not only spaces"
+            ))),
+        ));
+    }
     if event_type.starts_with(RESERVED_EVENT_PREFIX) && event_type != EXTERNAL_CALL_EVENT_TYPE {
         return Err((
             StatusCode::FORBIDDEN,
@@ -186,64 +197,58 @@ pub(super) fn reject_reserved_external_event_fields(
     Ok(())
 }
 
-/// Internal function to publish an event - reused by both publish_event and subscribe_with_event
-///
-/// This handles:
-/// 1. Creating the event record in the database
-/// 2. Setting up the execution context
-/// 3. Enqueuing the event for worker processing
-///
-/// The stream must already exist before calling this function.
-// Keep the effective credential separate from historical actor attribution.
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_event_internal(
+/// Publish `req` on the shared event queue, for `POST /v1/events` and
+/// `subscribe-with-event`. With an `event_id`, sending the same request again
+/// gets the first one's answer (see `resume_publish`).
+pub(super) async fn publish_event_internal(
     db: &DatabasePool,
     conf: &Val,
     auth: &AuthContext,
     actor_user_id: Uuid,
-    event_type: &str,
-    event_data: &serde_json::Value,
-    stream_id: Uuid,
+    req: &PublishEventRequest,
     access_id: Option<Uuid>,
-) -> Result<PublishedEvent, (StatusCode, Json<ApiErrorResponse>)> {
+) -> Result<EventResponse, PublishError> {
     let queue = get_event_queue(conf).map_err(internal_error)?;
-
-    publish_event_to_queue(
-        queue.as_ref(),
-        db,
-        auth,
-        actor_user_id,
-        event_type,
-        event_data,
-        stream_id,
-        access_id,
-    )
-    .await
+    publish_request(queue.as_ref(), db, auth, actor_user_id, req, access_id).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn publish_event_to_queue(
-    queue: &dyn Queue<Message>,
+/// The stream a publish of `req` goes to: the stream of the event its
+/// `event_id` already names, else the one it asks for, else a new one.
+///
+/// A subscriber has to know this before it publishes. The new stream derives
+/// from the `event_id`, so that two copies of a request in flight at once still
+/// pick the same one.
+pub(super) async fn stream_for_publish(
     db: &DatabasePool,
     auth: &AuthContext,
-    actor_user_id: Uuid,
-    event_type: &str,
-    event_data: &serde_json::Value,
-    stream_id: Uuid,
-    access_id: Option<Uuid>,
-) -> Result<PublishedEvent, (StatusCode, Json<ApiErrorResponse>)> {
-    let (published, _, _) = publish_event_to_queue_returning_stored(
-        queue,
-        db,
-        auth,
-        actor_user_id,
-        event_type,
-        event_data,
-        stream_id,
-        access_id,
-    )
-    .await?;
-    Ok(published)
+    req: &PublishEventRequest,
+) -> Result<Uuid, PublishError> {
+    let Some(event_id) = req.event_id else {
+        return Ok(req.stream_id.unwrap_or_else(Uuid::now_v7));
+    };
+    require_event_id(event_id)?;
+    match Event::get_event(db, &event_id).await {
+        Ok(event) if event.env_id == auth.env_id() && is_same_publish(&event, req) => {
+            Ok(event.stream_id)
+        }
+        Ok(_) => Err(event_id_conflict()),
+        Err(EventError::NotFound) => Ok(req
+            .stream_id
+            .unwrap_or_else(|| Uuid::new_v5(&auth.env_id(), event_id.as_bytes()))),
+        Err(e) => Err(internal_error(e)),
+    }
+}
+
+fn require_event_id(event_id: Uuid) -> Result<(), PublishError> {
+    if event_id.is_nil() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::bad_request(
+                "event_id must not be the nil UUID",
+            )),
+        ));
+    }
+    Ok(())
 }
 
 // Tokio tasks do not inherit the request's task-local database scope.
@@ -728,7 +733,7 @@ fn number_value(number: &str) -> Option<(bool, String, i64)> {
     Some((negative, significant.to_string(), power))
 }
 
-/// Publish what `POST /v1/events` asked for and return the response record.
+/// Publish what the caller asked for and return the response record.
 async fn publish_request(
     queue: &dyn Queue<Message>,
     db: &DatabasePool,
@@ -738,14 +743,7 @@ async fn publish_request(
     access_id: Option<Uuid>,
 ) -> Result<EventResponse, PublishError> {
     if let Some(event_id) = req.event_id {
-        if event_id.is_nil() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ApiErrorResponse::bad_request(
-                    "event_id must not be the nil UUID",
-                )),
-            ));
-        }
+        require_event_id(event_id)?;
         // Before the stream: a resend that names none must not make one.
         if let Some(existing) = resume_publish(queue, db, auth, req, event_id).await? {
             return Ok(existing);
@@ -862,10 +860,9 @@ pub async fn publish_event(
         "Credential does not have create permission for this event type",
     )?;
 
-    let queue = get_event_queue(&_conf).map_err(internal_error)?;
-    let event = publish_request(
-        queue.as_ref(),
+    let event = publish_event_internal(
         &db,
+        &_conf,
         &auth,
         api_key.created_by_user_id,
         &req,
@@ -1326,7 +1323,7 @@ mod tests {
         data: &hot::db::TestData,
     ) -> Result<PublishedEvent, (StatusCode, Json<ApiErrorResponse>)> {
         let api_key = test_api_key(data);
-        publish_event_to_queue(
+        publish_event_to_queue_returning_stored(
             queue,
             db,
             &AuthContext::ApiKey(api_key.clone()),
@@ -1337,6 +1334,7 @@ mod tests {
             None,
         )
         .await
+        .map(|(published, _, _)| published)
     }
 
     /// The event row is written before the enqueue, and nothing else queues
@@ -1841,9 +1839,12 @@ mod tests {
             &conf,
             &AuthContext::ApiKey(api_key.clone()),
             api_key.created_by_user_id,
-            "order:created",
-            &serde_json::json!({"answer": 42}),
-            Uuid::now_v7(),
+            &PublishEventRequest {
+                event_id: None,
+                event_type: "order:created".into(),
+                event_data: serde_json::json!({"answer": 42}),
+                stream_id: None,
+            },
             None,
         )
         .await

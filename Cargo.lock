@@ -3454,6 +3454,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures",
+ "hex",
  "hot",
  "ipnet",
  "jsonschema",
@@ -3461,6 +3462,7 @@ dependencies = [
  "redis",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
  "tempfile",
  "tokio",
@@ -3472,6 +3474,7 @@ dependencies = [
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",
+ "zip",
 ]
 
 [[package]]

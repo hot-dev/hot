@@ -20,7 +20,7 @@ hot = { workspace = true, features = ["s3-storage"] }
 tower-http = { workspace = true, features = ["trace"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "v5"] }
 chrono = { workspace = true }
 once_cell = { workspace = true }
 futures = { workspace = true }
@@ -41,3 +41,6 @@ tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 async-trait = { workspace = true }
 redis = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }

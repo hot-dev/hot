@@ -5,6 +5,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::search::IdSearch;
+use super::sqlite::{since_binds, since_clause};
 
 #[derive(Error, Debug)]
 pub enum EventError {
@@ -15,13 +16,6 @@ pub enum EventError {
     #[error("Event {0} already exists")]
     AlreadyExists(Uuid),
 }
-
-/// SQLite's `created_at` holds text in two shapes: `YYYY-MM-DD HH:MM:SS` from
-/// the column default and RFC 3339 with a `T` from an explicit bind. Compared
-/// as text, a `T` row sorts after every space-separated time on its day, so
-/// the exact cutoff goes through `julianday`. The date-only bound comes first
-/// because it is correct for both shapes as text and can use an index.
-const SQLITE_CREATED_SINCE: &str = " AND created_at >= ? AND julianday(created_at) >= julianday(?)";
 
 /// Leaves out events that Hot itself sends and that need no handler: a deploy
 /// says a build went live, whether or not anything listens. An app's own event
@@ -484,7 +478,8 @@ impl Event {
                 // project_id filter removed
 
                 if time_range_cutoff.is_some() {
-                    query.push_str(SQLITE_CREATED_SINCE);
+                    query.push_str(" AND ");
+                    query.push_str(&since_clause("created_at"));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -519,9 +514,8 @@ impl Event {
                 // project_id filter removed
 
                 if let Some(cutoff) = time_range_cutoff {
-                    db_query = db_query
-                        .bind(cutoff.format("%Y-%m-%d").to_string())
-                        .bind(cutoff.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
+                    let [day, instant] = since_binds(cutoff);
+                    db_query = db_query.bind(day).bind(instant);
                 }
 
                 if let Some(search) = &id_search
@@ -691,7 +685,8 @@ impl Event {
                 // project_id filter removed
 
                 if time_range_cutoff.is_some() {
-                    query.push_str(SQLITE_CREATED_SINCE);
+                    query.push_str(" AND ");
+                    query.push_str(&since_clause("created_at"));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -721,9 +716,8 @@ impl Event {
                 // project_id filter removed
 
                 if let Some(cutoff) = time_range_cutoff {
-                    db_query = db_query
-                        .bind(cutoff.format("%Y-%m-%d").to_string())
-                        .bind(cutoff.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
+                    let [day, instant] = since_binds(cutoff);
+                    db_query = db_query.bind(day).bind(instant);
                 }
 
                 if let Some(search) = &id_search

@@ -16,6 +16,52 @@ use crate::ApiStateData;
 use crate::auth::AuthContext;
 use crate::models::*;
 
+fn project_response(project: Project) -> ProjectResponse {
+    ProjectResponse {
+        project_id: project.project_id,
+        env_id: project.env_id,
+        name: project.name,
+        active: project.active,
+        created_at: project.created_at,
+        updated_at: project.updated_at,
+    }
+}
+
+fn bad_name(message: &str) -> (StatusCode, Json<ApiErrorResponse>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiErrorResponse::bad_request(message)),
+    )
+}
+
+/// The trimmed name, when it has an acceptable length.
+fn trimmed_name(name: &str) -> Result<&str, (StatusCode, Json<ApiErrorResponse>)> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 255 {
+        return Err(bad_name(
+            "Project name must be between 1 and 255 characters",
+        ));
+    }
+    Ok(name)
+}
+
+/// Refuse a name that a project can't be found or granted by. Only a name being
+/// given to a project is checked, so projects that already have one keep it.
+fn require_addressable_name(name: &str) -> Result<(), (StatusCode, Json<ApiErrorResponse>)> {
+    // `/v1/projects/{project}` reads anything that parses as a UUID as an ID.
+    if Uuid::parse_str(name).is_ok() {
+        return Err(bad_name("Project name must not be a UUID"));
+    }
+    // `context:{project}/{key}` grants split on it.
+    if name.contains('/') {
+        return Err(bad_name("Project name must not contain '/'"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(bad_name("Project name must not contain control characters"));
+    }
+    Ok(())
+}
+
 pub async fn list_projects(
     State((db, _storage, _conf, _stream_pubsub)): State<ApiStateData>,
     Extension(auth): Extension<AuthContext>,
@@ -34,17 +80,8 @@ pub async fn list_projects(
                 )
             })?;
 
-    let project_responses: Vec<ProjectResponse> = projects
-        .into_iter()
-        .map(|p| ProjectResponse {
-            project_id: p.project_id,
-            env_id: p.env_id,
-            name: p.name,
-            active: p.active,
-            created_at: p.created_at,
-            updated_at: p.updated_at,
-        })
-        .collect();
+    let project_responses: Vec<ProjectResponse> =
+        projects.into_iter().map(project_response).collect();
 
     Ok(Json(ApiListResponse::new(
         project_responses,
@@ -66,16 +103,14 @@ pub async fn get_project(
     let project =
         get_and_verify_project_including_inactive(&db, &api_key, &project_id_or_slug).await?;
 
-    Ok(Json(ApiResponse::new(ProjectResponse {
-        project_id: project.project_id,
-        env_id: project.env_id,
-        name: project.name,
-        active: project.active,
-        created_at: project.created_at,
-        updated_at: project.updated_at,
-    })))
+    Ok(Json(ApiResponse::new(project_response(project))))
 }
 
+/// POST /v1/projects. Idempotent by name: 201 for a new project, and 200 with
+/// the project as it stands when the environment already has one by that name.
+///
+/// An inactive project stays inactive. Bringing one back means redeploying its
+/// build, which `/activate` and a deploy do, under their own permissions.
 pub async fn create_project(
     State((db, _storage, _conf, _stream_pubsub)): State<ApiStateData>,
     Extension(auth): Extension<AuthContext>,
@@ -85,19 +120,32 @@ pub async fn create_project(
 {
     super::require_api_key(&auth, "Only API keys can create projects.")?;
 
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 255 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::bad_request(
-                "Project name must be between 1 and 255 characters",
-            )),
-        ));
+    let name = trimmed_name(&req.name)?;
+    let internal = |e: ProjectError| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorResponse::internal_error(&e.to_string())),
+        )
+    };
+    let existing = async || {
+        Project::get_project_by_env_and_name(&db, &api_key.env_id, name)
+            .await
+            .map_err(internal)
+    };
+    let found = |project| {
+        (
+            StatusCode::OK,
+            Json(ApiResponse::new(project_response(project))),
+        )
+    };
+
+    if let Some(project) = existing().await? {
+        return Ok(found(project));
     }
+    require_addressable_name(name)?;
 
     let project_id = Uuid::now_v7();
-
-    let project = Project::insert_or_get_project(
+    if let Err(e) = Project::insert_project(
         &db,
         &project_id,
         &api_key.env_id,
@@ -105,23 +153,23 @@ pub async fn create_project(
         &api_key.created_by_user_id,
     )
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiErrorResponse::internal_error(&e.to_string())),
-        )
-    })?;
+    {
+        // A concurrent create of the same name can win the insert.
+        if let ProjectError::Database(sqlx::Error::Database(db_err)) = &e
+            && db_err.is_unique_violation()
+            && let Some(project) = existing().await?
+        {
+            return Ok(found(project));
+        }
+        return Err(internal(e));
+    }
+    let project = Project::get_project(&db, &project_id)
+        .await
+        .map_err(internal)?;
 
     Ok((
         StatusCode::CREATED,
-        Json(ApiResponse::new(ProjectResponse {
-            project_id: project.project_id,
-            env_id: project.env_id,
-            name: project.name,
-            active: project.active,
-            created_at: project.created_at,
-            updated_at: project.updated_at,
-        })),
+        Json(ApiResponse::new(project_response(project))),
     ))
 }
 
@@ -134,18 +182,13 @@ pub async fn update_project(
 ) -> Result<Json<ApiResponse<ProjectResponse>>, (StatusCode, Json<ApiErrorResponse>)> {
     super::require_api_key(&auth, "Only API keys can update projects.")?;
 
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 255 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::bad_request(
-                "Project name must be between 1 and 255 characters",
-            )),
-        ));
-    }
+    let name = trimmed_name(&req.name)?;
 
     let project =
         get_and_verify_project_including_inactive(&db, &api_key, &project_id_or_slug).await?;
+    if name != project.name {
+        require_addressable_name(name)?;
+    }
 
     // Update the project
     Project::update_name(&db, &project.project_id, name, &api_key.created_by_user_id)
@@ -185,14 +228,7 @@ pub async fn update_project(
             )
         })?;
 
-    Ok(Json(ApiResponse::new(ProjectResponse {
-        project_id: updated_project.project_id,
-        env_id: updated_project.env_id,
-        name: updated_project.name,
-        active: updated_project.active,
-        created_at: updated_project.created_at,
-        updated_at: updated_project.updated_at,
-    })))
+    Ok(Json(ApiResponse::new(project_response(updated_project))))
 }
 
 pub async fn delete_project(
@@ -329,14 +365,7 @@ async fn toggle_project_active(
         })?;
 
     Ok(Json(ApiResponse::new(ProjectActivateResponse {
-        project: ProjectResponse {
-            project_id: updated.project_id,
-            env_id: updated.env_id,
-            name: updated.name,
-            active: updated.active,
-            created_at: updated.created_at,
-            updated_at: updated.updated_at,
-        },
+        project: project_response(updated),
         redeployed_build_id,
     })))
 }

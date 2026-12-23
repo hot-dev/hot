@@ -20,10 +20,11 @@ set -euo pipefail
 ###   1. Sets resources/version.txt, runs sync-version.sh, and runs cargo build
 ###   2. Moves the example operator workflows to vVERSION
 ###   3. Adds new migrations to resources/db/RELEASED_MIGRATIONS
-###   4. Commits "Hot VERSION" and pushes main
-###   5. Waits for the hot workflow to pass on that commit
-###   6. Tags vVERSION and pushes the tag, which starts the Release workflow
-###   7. Waits for the Release workflow and checks the self-host manifest
+###   4. Records the API's OpenAPI document as the released one
+###   5. Commits "Hot VERSION" and pushes main
+###   6. Waits for the hot workflow to pass on that commit
+###   7. Tags vVERSION and pushes the tag, which starts the Release workflow
+###   8. Waits for the Release workflow and checks the self-host manifest
 ###
 ### The tag waits for CI because Release refuses a commit without a green hot
 ### run. If a step fails or is interrupted, fix it and run the same command
@@ -61,6 +62,7 @@ tag="v$version"
 notes=".github/release-notes/$tag.md"
 guide="resources/docs/migrations/index.md"
 released="resources/db/RELEASED_MIGRATIONS"
+openapi="crates/hot_api/tests/fixtures/openapi-released.json"
 example_dir="infra/github/example-operator-repo/.github/workflows"
 # hot_app's build regenerates this tracked file, and it's never committed.
 generated="resources/app/assets/css/styles.css"
@@ -174,7 +176,7 @@ while IFS= read -r line; do
     esac
     if $interrupted; then
         case "$path" in
-            resources/version.txt|Cargo.toml|Cargo.lock|"$released"|"$example_dir"/*|hot/pkg/*) continue ;;
+            resources/version.txt|Cargo.toml|Cargo.lock|"$released"|"$openapi"|"$example_dir"/*|hot/pkg/*) continue ;;
         esac
     fi
     dirty="$dirty
@@ -242,12 +244,16 @@ for backend in ("postgres", "sqlite"):
 released.write_text("\n".join(lines) + "\n")
 PY
 
+# API changes on main are compared with this until the next release.
+step "Recording the released API in $openapi"
+cargo test -p hot_api --lib write_released_openapi_document -- --ignored
+
 step "Running the checks CI would fail on"
 scripts/check-version-sync.sh
 python3 -m unittest discover -s infra/github/tests -p 'test_workflows.py'
 
 # Named paths, so the regenerated stylesheet stays out of the commit.
-git add resources/version.txt Cargo.toml Cargo.lock "$notes" "$guide" "$released" "$example_dir"
+git add resources/version.txt Cargo.toml Cargo.lock "$notes" "$guide" "$released" "$openapi" "$example_dir"
 git add -u hot/pkg
 if ! git diff --cached --quiet; then
     step "Committing"

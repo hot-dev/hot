@@ -488,7 +488,7 @@ impl Session {
             FROM session
             WHERE api_key_id = ?
               AND revoked_at IS NULL
-              AND expires_at > datetime('now')
+              AND julianday(expires_at) > julianday('now')
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
             "#,
@@ -556,7 +556,7 @@ impl Session {
             SELECT COUNT(*) FROM session
             WHERE api_key_id = ?
               AND revoked_at IS NULL
-              AND expires_at > datetime('now')
+              AND julianday(expires_at) > julianday('now')
             "#,
         )
         .bind(api_key_id)
@@ -649,7 +649,7 @@ impl Session {
         let result = sqlx::query(
             r#"
             UPDATE session SET revoked_at = datetime('now')
-            WHERE api_key_id = ? AND revoked_at IS NULL AND expires_at > datetime('now')
+            WHERE api_key_id = ? AND revoked_at IS NULL AND julianday(expires_at) > julianday('now')
             "#,
         )
         .bind(api_key_id)
