@@ -183,7 +183,14 @@ fn
 }
 
 // Common model IDs for convenience
-// Anthropic Claude models
+// Anthropic Claude models. To invoke one, add an inference profile prefix:
+// `us.anthropic.claude-sonnet-5-6`, or `global.` for any region.
+claude-opus-5-6 "anthropic.claude-opus-5-6"
+claude-sonnet-5-6 "anthropic.claude-sonnet-5-6"
+claude-haiku-5-5 "anthropic.claude-haiku-5-5"
+
+// These four are no longer on Bedrock, so calls to them fail. They stay so that
+// code naming them still compiles.
 claude-3-opus "anthropic.claude-3-opus-20240229-v1:0"
 claude-3-sonnet "anthropic.claude-3-sonnet-20240229-v1:0"
 claude-3-haiku "anthropic.claude-3-haiku-20240307-v1:0"

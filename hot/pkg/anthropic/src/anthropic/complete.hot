@@ -58,7 +58,8 @@ meta {
     doc: """
     POST /v1/complete - Create a text completion (legacy).
 
-    > **Note:** This is the legacy completions API. For new projects, use
+    > **Note:** This is the legacy completions API. Anthropic has retired Claude
+    > 2.1 and the older models it was built for, so use
     > `::anthropic::messages/post` instead.
 
     Generates a text completion for the given prompt.

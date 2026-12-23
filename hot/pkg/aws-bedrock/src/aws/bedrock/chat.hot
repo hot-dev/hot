@@ -33,22 +33,40 @@ ContentBlock ::aws::bedrock::converse/ContentBlock
 // Convenience Functions
 // ============================================================================
 
+reply-text
+meta {
+    no-doc: true,
+    doc: """
+    Internal: the text of a Converse reply. Models that think put a reasoning
+    block first, so this joins the text blocks instead of reading the first one.
+    """
+}
+fn (response: ConverseResponse): Str {
+    blocks or(get-in(response, ["output", "message", "content"]), [])
+    map(blocks, (b) { or(get(b, "text"), "") }) |> join("")
+}
+
 chat
 meta {
     doc: """
     Simple chat with a Bedrock model - send a message and get a response string.
 
     **Supported Models**
-    - `anthropic.claude-3-5-sonnet-20241022-v2:0` - Claude 3.5 Sonnet
-    - `anthropic.claude-3-haiku-20240307-v1:0` - Claude 3 Haiku (faster, cheaper)
+    - `us.anthropic.claude-sonnet-5-6` - Claude Sonnet 5.6
+    - `us.anthropic.claude-haiku-5-5` - Claude Haiku 5.5 (faster, cheaper)
     - `amazon.titan-text-express-v1` - Amazon Titan
     - `meta.llama3-8b-instruct-v1:0` - Meta Llama 3
+
+    `max-tokens` defaults to 1024. Claude thinks before it answers, and thinking
+    counts against the limit, so give it more room.
 
     **Example**
     ```hot
     response ::aws::bedrock::chat/chat(
-        "anthropic.claude-3-5-sonnet-20241022-v2:0",
-        "What is the capital of France?"
+        "us.anthropic.claude-sonnet-5-6",
+        "What is the capital of France?",
+        null,
+        8192
     )
     // Returns: "The capital of France is Paris."
     ```
@@ -80,27 +98,7 @@ fn
         Result.Err => { err(response) }
         AwsError => { response }
         ConverseResponse => {
-            // Extract text from response
-            output response.output
-            cond {
-                is-null(output) => { "" }
-                => {
-                    msg output.message
-                    cond {
-                        is-null(msg) => { "" }
-                        => {
-                            content msg.content
-                            cond {
-                                or(is-null(content), is-zero(length(content))) => { "" }
-                                => {
-                                    first-block content[0]
-                                    or(first-block.text, "")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            reply-text(response)
         }
     }
 },
@@ -126,7 +124,7 @@ meta {
 
     // First turn
     result1 ::aws::bedrock::chat/converse-multi(
-        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "us.anthropic.claude-sonnet-5-6",
         history,
         "Hi, my name is Alice",
         "You are a helpful assistant."
@@ -135,7 +133,7 @@ meta {
 
     // Second turn (remembers context)
     result2 ::aws::bedrock::chat/converse-multi(
-        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "us.anthropic.claude-sonnet-5-6",
         new-history,
         "What's my name?",
         "You are a helpful assistant."
@@ -178,26 +176,7 @@ fn
 
         ConverseResponse => {
             // Extract response text
-            output response.output
-            response-text cond {
-                is-null(output) => { "" }
-                => {
-                    msg output.message
-                    cond {
-                        is-null(msg) => { "" }
-                        => {
-                            content msg.content
-                            cond {
-                                or(is-null(content), is-zero(length(content))) => { "" }
-                                => {
-                                    first-block content[0]
-                                    or(first-block.text, "")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            response-text reply-text(response)
 
             // Build updated history
             assistant-msg assistant-message(response-text)
@@ -226,7 +205,7 @@ meta {
     // Use a base64-encoded image payload.
     image-data "iVBORw0KGgoAAAANSUhEUgAA"
     response ::aws::bedrock::chat/chat-with-image(
-        "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        "us.anthropic.claude-sonnet-5-6",
         "What's in this image?",
         "png",
         image-data
@@ -260,26 +239,7 @@ fn
         Result.Err => { err(response) }
         AwsError => { response }
         ConverseResponse => {
-            output response.output
-            cond {
-                is-null(output) => { "" }
-                => {
-                    msg output.message
-                    cond {
-                        is-null(msg) => { "" }
-                        => {
-                            content-blocks msg.content
-                            cond {
-                                or(is-null(content-blocks), is-zero(length(content-blocks))) => { "" }
-                                => {
-                                    first-block content-blocks[0]
-                                    or(first-block.text, "")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            reply-text(response)
         }
     }
 },

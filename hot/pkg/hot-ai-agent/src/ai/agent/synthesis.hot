@@ -120,7 +120,7 @@ meta {
 
     // Leave out fallback-text to call the model.
     result ::synthesis/run-once(::synthesis/SynthesisInput({
-        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-4-5"}),
+        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-5-6"}),
         system: "Summarize the last day of activity.",
         user-text: "Alice shipped the fix. Bob opened two tickets.",
         fallback-text: "Daily summary is offline.",
