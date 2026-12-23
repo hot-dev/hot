@@ -1310,7 +1310,13 @@ fn (): Str { "unused" }
 
 /// A project whose code needs three context keys, and its database's URI.
 fn project_that_needs_keys(root: &Path) -> (PathBuf, String) {
-    let db_uri = format!("sqlite:{}", root.join("keys.db").display());
+    // `root` is canonical, which on Windows means a `\\?\` prefix. Its `?` would
+    // start the URI's parameters.
+    let db_path = root.join("keys.db").display().to_string();
+    let db_uri = format!(
+        "sqlite:{}",
+        db_path.strip_prefix(r"\\?\").unwrap_or(&db_path)
+    );
     write(
         root,
         "hot.hot",
