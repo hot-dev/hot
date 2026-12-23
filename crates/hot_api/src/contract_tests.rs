@@ -461,15 +461,20 @@ async fn creating_a_project_twice_changes_nothing() {
 #[tokio::test]
 async fn a_new_project_name_must_be_addressable() {
     let api = api().await;
-    let uuid = "11111111-1111-4111-8111-111111111111";
     let path = format!("/v1/projects/{}", api.data.project_id);
-    for name in [uuid, "a/b", "a\nb", "", "  "] {
+    for (problem, name) in [
+        ("reads as an ID", "11111111-1111-4111-8111-111111111111"),
+        ("has a slash", "a/b"),
+        ("has a line break", "a\nb"),
+        ("is empty", ""),
+        ("is blank", "  "),
+    ] {
         let (status, body) = api
             .call("POST", "/v1/projects", json!({"name": name}))
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}: {body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}: {body}");
         let (status, body) = api.call("PATCH", &path, json!({"name": name})).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}: {body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}: {body}");
     }
     // A project that already has such a name stays usable under it.
     Project::insert_project(
