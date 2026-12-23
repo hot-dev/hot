@@ -922,14 +922,14 @@ pub struct ContainerRunResult {
 }
 
 /// Uses the daemon's API version when it is older than bollard's default, so
-/// older Docker Engines keep working. bollard puts its version in every request
-/// path, and a daemon rejects versions newer than it supports. If negotiation
-/// fails, the client keeps bollard's default version.
+/// older Docker Engines keep working. bollard puts the agreed version in every
+/// request path from then on. If negotiation fails, it sends no version and the
+/// daemon uses its own default.
 pub async fn negotiate_docker_api_version(docker: Docker) -> Docker {
     match docker.clone().negotiate_version().await {
         Ok(negotiated) => negotiated,
         Err(e) => {
-            tracing::debug!(error = %e, "Docker API version negotiation failed; using the default");
+            tracing::debug!(error = %e, "Docker API version negotiation failed; using the daemon's default");
             docker
         }
     }

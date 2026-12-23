@@ -1024,3 +1024,55 @@ pub fn sftp_close(_vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         })(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    /// russh compiles most algorithms in by feature, and Hot turns its
+    /// defaults off. One left out of Cargo.toml still builds, and then fails
+    /// to reach a server that offers nothing newer.
+    #[test]
+    fn russh_offers_every_algorithm_hot_supports() {
+        let preferred = russh::Preferred::DEFAULT;
+
+        let ciphers: Vec<&str> = preferred.cipher.iter().map(AsRef::as_ref).collect();
+        assert_eq!(
+            ciphers,
+            [
+                "chacha20-poly1305@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes256-ctr",
+                "aes192-ctr",
+                "aes128-ctr",
+            ]
+        );
+
+        let kex: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).collect();
+        for name in [
+            "mlkem768x25519-sha256",
+            "curve25519-sha256",
+            "curve25519-sha256@libssh.org",
+            "diffie-hellman-group-exchange-sha256",
+            "diffie-hellman-group18-sha512",
+            "diffie-hellman-group17-sha512",
+            "diffie-hellman-group16-sha512",
+            "diffie-hellman-group15-sha512",
+            "diffie-hellman-group14-sha256",
+        ] {
+            assert!(kex.contains(&name), "{name} is missing from {kex:?}");
+        }
+
+        let keys: Vec<String> = preferred.key.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            keys,
+            [
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ssh-rsa",
+            ]
+        );
+    }
+}
