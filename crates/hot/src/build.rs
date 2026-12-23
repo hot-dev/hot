@@ -2851,9 +2851,14 @@ async fn check_ctx_requirements_parsed(
         .await
         .map_err(|e| format!("Failed to get project: {}", e))?;
 
-    let available_keys =
-        load_available_ctx_keys(db, &project.env_id, project_id, org_id, encryption.as_ref())
-            .await?;
+    let available_keys = load_available_ctx_keys(
+        db,
+        &project.env_id,
+        Some(project_id),
+        org_id,
+        encryption.as_ref(),
+    )
+    .await?;
 
     // Check for missing requirements
     let missing: Vec<&CtxRequirementEntry> = ctx_requirements
@@ -2915,14 +2920,15 @@ pub async fn check_deploy_requirements(
 }
 
 /// Load the set of available ctx variable keys for a project, drawing from
-/// env-level and project-level context (project wins on conflict). When
+/// env-level and project-level context (project wins on conflict). A project
+/// with no record yet (`project_id` is `None`) has the env-level keys. When
 /// `encryption` is provided we additionally verify that each value can be
 /// decrypted before counting it as "set" — this catches the case where a key
 /// was written under a different encryption key than the one in use now.
 pub async fn load_available_ctx_keys(
     db: &DatabasePool,
     env_id: &uuid::Uuid,
-    project_id: &uuid::Uuid,
+    project_id: Option<&uuid::Uuid>,
     org_id: &uuid::Uuid,
     encryption: Option<&crate::context_encryption::ContextEncryption>,
 ) -> Result<AHashSet<String>, String> {
@@ -2945,9 +2951,12 @@ pub async fn load_available_ctx_keys(
         }
     }
 
-    let project_context_vars = crate::db::Context::get_by_project(db, project_id)
-        .await
-        .map_err(|e| format!("Failed to load project-level context variables: {}", e))?;
+    let project_context_vars = match project_id {
+        Some(project_id) => crate::db::Context::get_by_project(db, project_id)
+            .await
+            .map_err(|e| format!("Failed to load project-level context variables: {}", e))?,
+        None => Vec::new(),
+    };
 
     for cv in &project_context_vars {
         if !cv.active {

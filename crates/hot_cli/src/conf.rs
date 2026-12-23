@@ -1745,13 +1745,14 @@ pub(crate) fn show_command_config(command: &Option<Command>, conf: &Val) {
             filter_config(conf, &config_keys)
         }
         Some(Command::Check { .. }) => {
-            // Check command uses project config only.
-            let config_keys = vec!["project", "set.project"];
+            // Check command uses project config, and the database that may hold
+            // the project's context variables.
+            let config_keys = vec!["project", "set.project", "db.uri"];
             filter_config(conf, &config_keys)
         }
         Some(Command::Watch { .. }) => {
-            // Watch command uses: project and watch config
-            let config_keys = vec!["project", "set.project", "watch.debounce"];
+            // Watch command uses: project, db and watch config
+            let config_keys = vec!["project", "set.project", "db.uri", "watch.debounce"];
             filter_config(conf, &config_keys)
         }
         _ => {
@@ -2036,9 +2037,6 @@ pub(crate) fn apply_command_specific_defaults(mut conf: Val, command: &Option<Co
     if let Some(cmd) = command {
         match cmd {
             Command::Check { global, .. } => {
-                if global.db_uri.is_none() {
-                    conf = conf.set_str("db.uri", Some("".to_string()), "");
-                }
                 if global.emitter.emitter_type.is_none() {
                     conf = conf.set_str("emitter.type", Some("none".to_string()), "");
                 }

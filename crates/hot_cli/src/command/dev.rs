@@ -460,25 +460,26 @@ pub(crate) async fn run_dev(
     let src_paths = get_merged_src_paths(&conf, None, &[]);
     let test_paths = get_merged_test_paths(&conf, None, &[]);
 
-    // Check context requirements before proceeding
+    // Check the sources before proceeding. Missing context variables are
+    // looked at below, once the database that may hold them is migrated.
     let project_name = hot::project::get_default_project_name(&conf);
     let context_storage_snapshot = dev_context_storage
         .read()
         .ok()
         .and_then(|guard| guard.clone());
-    if let Err(e) = hot::lang::engine::Engine::check_sources_pipeline_with_context(
+    let mut warnings = hot::lang::errors::CompilerErrors::new();
+    if let Err(e) = hot::lang::engine::Engine::check_sources_pipeline_with_context_warnings(
         &src_paths,
         &test_paths,
         Some(&conf),
         Some(&project_name),
         context_storage_snapshot.as_ref(),
         diagnostic_output.color,
+        Some(&mut warnings),
     ) {
         if hot::env::is_local_dev() {
             report_dev_warning(diagnostic_output, "hot.dev: Source validation failed", &e);
-            warn!(
-                "Continuing in local dev mode — set context variables via the app UI or ctx.hot file"
-            );
+            warn!("hot.dev: Continuing in local dev mode");
         } else {
             report_dev_error(diagnostic_output, "hot.dev: Source validation failed", &e);
             std::process::exit(1);
@@ -492,6 +493,21 @@ pub(crate) async fn run_dev(
         if let Err(e) = crate::run_migrations_with_bootstrap(&conf, providers).await {
             crate::report_migration_failure("Failed to run database migrations", &e);
             error!("Cannot start dev servers without a valid database schema");
+            std::process::exit(1);
+        }
+    }
+
+    crate::command::context::drop_warnings_for_keys_in_database(
+        &mut warnings,
+        &conf,
+        &project_name,
+    )
+    .await;
+    if let Some((summary, details)) = missing_ctx_report(&warnings) {
+        if hot::env::is_local_dev() {
+            report_dev_warning(diagnostic_output, &summary, &details);
+        } else {
+            report_dev_error(diagnostic_output, &summary, &details);
             std::process::exit(1);
         }
     }
@@ -853,6 +869,34 @@ fn hot_conf_content_declares_key(content: &str, key: &str) -> bool {
         let without_comment = line.split("//").next().unwrap_or("").trim();
         without_comment.starts_with(key) || without_comment.starts_with(&qualified_key)
     })
+}
+
+/// What `hot dev` says about required context variables that aren't set: a
+/// summary line, then each key with the command that sets it.
+fn missing_ctx_report(warnings: &hot::lang::errors::CompilerErrors) -> Option<(String, String)> {
+    let mut seen = ahash::AHashSet::new();
+    let mut details = String::new();
+    for warning in &warnings.warnings {
+        if let hot::lang::errors::CompilerError::MissingContext {
+            key, required_by, ..
+        } = warning
+            && seen.insert(key)
+        {
+            details.push_str(&format!(
+                "  - {key}   (required by {required_by})\n    {}\n",
+                hot::build::ctx_set_command(key, None)
+            ));
+        }
+    }
+    let summary = match seen.len() {
+        0 => return None,
+        1 => "hot.dev: 1 required context variable is not set".to_string(),
+        n => format!("hot.dev: {n} required context variables are not set"),
+    };
+    details.push_str(
+        "Code that reads an unset variable fails. Set it with its command above, in Hot App or in hot/ctx.hot.\n",
+    );
+    Some((summary, details))
 }
 
 fn collect_dev_ctx_files(cli_ctx_files: &[String]) -> Vec<String> {

@@ -1,8 +1,16 @@
 //! `hot context` — manage encrypted per-project context variables (local-only).
 
+use std::time::Duration;
+
+use ahash::AHashSet;
+use hot::lang::errors::{CompilerError, CompilerErrors};
 use hot::val::Val;
+use tracing::instrument::WithSubscriber;
 
 use crate::cli::{ContextAction, GlobalOptions};
+
+/// How long a check waits for a database server before it goes on without it.
+const KEY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) async fn run_context(
     action: &ContextAction,
@@ -284,35 +292,14 @@ async fn run_context_required(
 
     let encryption = ContextEncryption::from_env_or_existing_dev_key().ok();
 
-    let available_keys = if let Some(project) = &project {
-        hot::build::load_available_ctx_keys(
-            db,
-            &env.env_id,
-            &project.project_id,
-            org_id,
-            encryption.as_ref(),
-        )
-        .await?
-    } else {
-        // No project record yet — only env-level ctx vars exist.
-        let env_ctx = hot::db::Context::get_by_env(db, &env.env_id)
-            .await
-            .map_err(|e| format!("Failed to load env-level context variables: {}", e))?;
-        let mut keys = ahash::AHashSet::new();
-        for cv in &env_ctx {
-            if !cv.active {
-                continue;
-            }
-            if let Some(enc) = &encryption {
-                if cv.get_decrypted_value(enc, org_id).is_ok() {
-                    keys.insert(cv.key.clone());
-                }
-            } else {
-                keys.insert(cv.key.clone());
-            }
-        }
-        keys
-    };
+    let available_keys = hot::build::load_available_ctx_keys(
+        db,
+        &env.env_id,
+        project.as_ref().map(|project| &project.project_id),
+        org_id,
+        encryption.as_ref(),
+    )
+    .await?;
 
     if entries.is_empty() {
         println!(
@@ -368,4 +355,56 @@ async fn run_context_required(
     }
 
     Ok(())
+}
+
+/// Drops the `missing-context` warnings for keys that are set in the
+/// configured database, where `hot context set --local` and Hot App put them.
+/// The database is opened only when there is such a warning, and is never
+/// created or changed. When it can't be read (there is none, it has no schema
+/// yet, its server doesn't answer) the warnings stay.
+pub(crate) async fn drop_warnings_for_keys_in_database(
+    warnings: &mut CompilerErrors,
+    conf: &Val,
+    project_name: &str,
+) {
+    if !warnings
+        .warnings
+        .iter()
+        .any(|w| matches!(w, CompilerError::MissingContext { .. }))
+    {
+        return;
+    }
+    // Not finding a database is fine here, so the errors that opening one logs
+    // stay out of the check's output.
+    let lookup = tokio::time::timeout(KEY_LOOKUP_TIMEOUT, keys_in_database(conf, project_name))
+        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+        .await
+        .unwrap_or_else(|_| Err("the database did not answer in time".to_string()));
+    match lookup {
+        Ok(keys) => warnings.warnings.retain(
+            |w| !matches!(w, CompilerError::MissingContext { key, .. } if keys.contains(key)),
+        ),
+        Err(e) => tracing::debug!("Context variables in the database were not checked: {}", e),
+    }
+}
+
+/// The context keys the configured database holds for `project_name`.
+async fn keys_in_database(conf: &Val, project_name: &str) -> Result<AHashSet<String>, String> {
+    let db = hot::db::open_db_for_reading(conf)
+        .await
+        .map_err(|e| e.to_string())?;
+    let (_, env_id, org_id) = crate::profile::resolve_cli_identity(&db, conf).await?;
+    let db = db.with_scope(hot::db::DatabaseScope::Environment { org_id, env_id });
+    let project = hot::db::Project::get_project_by_env_and_name(&db, &env_id, project_name)
+        .await
+        .map_err(|e| e.to_string())?;
+    let encryption = hot::context_encryption::ContextEncryption::from_env_or_existing_dev_key();
+    hot::build::load_available_ctx_keys(
+        &db,
+        &env_id,
+        project.as_ref().map(|project| &project.project_id),
+        &org_id,
+        encryption.ok().as_ref(),
+    )
+    .await
 }
