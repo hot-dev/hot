@@ -112,7 +112,9 @@ askama = "0.16.1"
 tower = "0.5"
 tower-http = "0.7.1"
 utoipa = { version = "6.0.0", features = ["chrono", "uuid"] }
-utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
+# `vendored` takes the Swagger UI zip from crates.io. Without it the build script
+# fetches it from GitHub with no retry or checksum, which has failed CI builds.
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum", "vendored"] }
 tower-lsp-server = "0.23.0"
 regex = "1.13.2"
 aho-corasick = "1.1"
