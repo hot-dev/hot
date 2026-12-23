@@ -3,6 +3,7 @@ use ahash::AHashSet;
 use chrono::{DateTime, Utc};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 pub mod database;
@@ -103,6 +104,63 @@ pub struct QueueStageTiming {
     pub vm_scheduled_at: Option<DateTime<Utc>>,
 }
 
+/// What cut a run's wait short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutOff {
+    /// Its worker cancelled the run.
+    Cancelled,
+    /// The run reached its deadline.
+    TimedOut,
+}
+
+/// When an execution must end. It also notes the first wait cut short there
+/// or by a cancel: what the program computes after that is no result, even if
+/// it handled the wait's error. Clones share the note, so the worker learns of
+/// it whichever of the two reached the deadline first. Serializes as the time.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(from = "DateTime<Utc>", into = "DateTime<Utc>")]
+pub struct RunDeadline {
+    at: DateTime<Utc>,
+    cut_off: Arc<OnceLock<CutOff>>,
+}
+
+impl RunDeadline {
+    pub fn at(&self) -> DateTime<Utc> {
+        self.at
+    }
+
+    /// What first cut one of the run's waits short, if anything did.
+    pub fn cut_off(&self) -> Option<CutOff> {
+        self.cut_off.get().copied()
+    }
+
+    /// Note that a wait was cut short. The first note stands.
+    pub fn note_cut_off(&self, by: CutOff) {
+        let _ = self.cut_off.set(by);
+    }
+}
+
+impl From<DateTime<Utc>> for RunDeadline {
+    fn from(at: DateTime<Utc>) -> Self {
+        Self {
+            at,
+            cut_off: Arc::default(),
+        }
+    }
+}
+
+impl From<RunDeadline> for DateTime<Utc> {
+    fn from(deadline: RunDeadline) -> Self {
+        deadline.at
+    }
+}
+
+impl PartialEq for RunDeadline {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutionContext {
     pub env_id: Option<Uuid>,
@@ -164,7 +222,7 @@ pub struct ExecutionContext {
     /// wait on child work use this to leave time for the parent to unwind and
     /// persist its terminal state before the worker hard timeout.
     #[serde(default)]
-    pub deadline_at: Option<DateTime<Utc>>,
+    pub deadline_at: Option<RunDeadline>,
     /// Whether this run records call traces (`call:start`/`call:stop`). The
     /// worker sets it from the org's `call_tracing` feature before the run
     /// executes; run lifecycle events are recorded either way.
@@ -427,7 +485,7 @@ impl ExecutionContext {
     }
 
     pub fn with_deadline(mut self, deadline_at: Option<DateTime<Utc>>) -> Self {
-        self.deadline_at = deadline_at;
+        self.deadline_at = deadline_at.map(RunDeadline::from);
         self
     }
 
@@ -438,10 +496,10 @@ impl ExecutionContext {
         requested: std::time::Duration,
         reserve: std::time::Duration,
     ) -> Option<std::time::Duration> {
-        let Some(deadline_at) = self.deadline_at else {
+        let Some(deadline) = &self.deadline_at else {
             return Some(requested);
         };
-        let remaining = (deadline_at - Utc::now()).to_std().unwrap_or_default();
+        let remaining = (deadline.at() - Utc::now()).to_std().unwrap_or_default();
         let available = remaining.saturating_sub(reserve);
         if available.is_zero() {
             None

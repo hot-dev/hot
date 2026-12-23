@@ -1,6 +1,7 @@
 //! Cancellation/deadline scope for synchronous natives and their iterators.
 //! Installed at VM dispatch, including when JIT calls back into the VM.
 use super::r#type::HotResult;
+use crate::lang::event::{CutOff, RunDeadline};
 use crate::lang::runtime::vm::VirtualMachine;
 use crate::val::Val;
 use std::cell::RefCell;
@@ -32,28 +33,45 @@ pub(crate) struct IoContext {
     cancel: Option<Arc<AtomicBool>>,
     /// `None` means no deadline; cancellation still applies.
     deadline: Option<Instant>,
+    /// The run's own deadline, which notes the waits cut short.
+    run: Option<RunDeadline>,
 }
 impl Default for IoContext {
     fn default() -> Self {
         Self {
             cancel: None,
             deadline: default_timeout().and_then(deadline_after),
+            run: None,
         }
     }
 }
 impl IoContext {
-    pub(crate) fn check(&self) -> Result<(), String> {
-        if self
+    /// Whether the run was cancelled. A wait that ends because of it must ask
+    /// here, so that the run counts as cut off (see [`RunDeadline`]).
+    pub(crate) fn cancelled(&self) -> bool {
+        let cancelled = self
             .cancel
             .as_ref()
-            .is_some_and(|token| token.load(Ordering::Relaxed))
-        {
+            .is_some_and(|token| token.load(Ordering::Relaxed));
+        if cancelled {
+            self.note_cut_off(CutOff::Cancelled);
+        }
+        cancelled
+    }
+    fn note_cut_off(&self, by: CutOff) {
+        if let Some(run) = &self.run {
+            run.note_cut_off(by);
+        }
+    }
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.cancelled() {
             return Err("operation cancelled".to_string());
         }
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
+            self.note_cut_off(CutOff::TimedOut);
             return Err("operation deadline exceeded".to_string());
         }
         Ok(())
@@ -74,15 +92,18 @@ thread_local! { static CONTEXT: RefCell<Option<IoContext>> = const { RefCell::ne
 pub(crate) struct Scope(Option<IoContext>, std::marker::PhantomData<std::rc::Rc<()>>);
 impl Scope {
     pub(crate) fn enter(vm: &VirtualMachine) -> Self {
-        let wait = vm
+        let run = vm
             .get_execution_context()
             .as_ref()
-            .and_then(|context| context.deadline_at)
-            .map(|deadline| (deadline - chrono::Utc::now()).to_std().unwrap_or_default())
+            .and_then(|context| context.deadline_at.clone());
+        let wait = run
+            .as_ref()
+            .map(|run| (run.at() - chrono::Utc::now()).to_std().unwrap_or_default())
             .or_else(default_timeout);
         let context = IoContext {
             cancel: vm.external_cancel_token(),
             deadline: wait.and_then(deadline_after),
+            run,
         };
         Self(
             CONTEXT.with(|slot| slot.replace(Some(context))),
@@ -250,6 +271,7 @@ pub(crate) fn test_scope(cancel: Option<Arc<AtomicBool>>, timeout: Duration) -> 
             slot.replace(Some(IoContext {
                 cancel,
                 deadline: deadline_after(timeout),
+                run: None,
             }))
         }),
         std::marker::PhantomData,

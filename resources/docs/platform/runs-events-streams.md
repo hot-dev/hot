@@ -123,6 +123,8 @@ executor slot once it has unwound, or after 5 more seconds if it hasn't. Either
 way the run is recorded as `failed` with `Run timed out after N seconds`. When
 the cap lowered the function's own timeout, the message says so:
 `Run timed out after 3600 seconds (its timeout of 7200 seconds is capped by worker.max-run-timeout)`.
+A request or other wait that the timeout cuts off ends the run too: handling its
+error doesn't turn a timed-out run into a success.
 A timed-out run is retried under its `retry` policy, like any other failure.
 For work longer than an hour, start a [task](/docs/tasks) instead.
 

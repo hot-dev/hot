@@ -41,7 +41,7 @@ use hot::db::{
 use hot::env::retry::RetryConfig;
 use hot::lang::cache::bytecode_cache::{BytecodeCache, CachedBytecode};
 use hot::lang::emitter::EngineEventEmitter;
-use hot::lang::event::{EventPublisher, ExecutionContext};
+use hot::lang::event::{CutOff, EventPublisher, ExecutionContext, RunDeadline};
 use hot::lang::hot::task::TaskRequest;
 use hot::queue::{
     ConsumerLifecycle, OrphanRecovery, ProcessingQueue, Queue, QueueInfrastructureError,
@@ -706,6 +706,14 @@ where
     F: std::future::Future,
 {
     tokio::time::timeout_at(deadline, setup).await
+}
+
+/// A code task's result, or `None` when the task timed out. The program can
+/// have one of its waits cut off at the deadline, and end because of it, just
+/// before the wait for its thread runs out. Either way the task timed out.
+fn unless_timed_out<T>(result: Option<T>, deadline: Option<&RunDeadline>) -> Option<T> {
+    let cut_off = deadline.and_then(RunDeadline::cut_off);
+    result.filter(|_| cut_off != Some(CutOff::TimedOut))
 }
 
 /// Tokio polls the acquisition before the timer. Both can be ready by the
@@ -7209,6 +7217,12 @@ async fn process_code_task(
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
 
+    let run_deadline = chrono::Duration::from_std(
+        task_deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .ok()
+    .map(|duration| RunDeadline::from(chrono::Utc::now() + duration));
+
     let execution_context = ExecutionContext {
         env_id: Some(env_id),
         env_name: None,
@@ -7240,11 +7254,7 @@ async fn process_code_task(
         agent_type: None,
         event_handler_fn: None,
         queue_timing: None,
-        deadline_at: chrono::Duration::from_std(
-            task_deadline.saturating_duration_since(tokio::time::Instant::now()),
-        )
-        .ok()
-        .map(|duration| chrono::Utc::now() + duration),
+        deadline_at: run_deadline.clone(),
         trace_calls,
     }
     .with_retry_config(&retry_config);
@@ -7495,6 +7505,8 @@ async fn process_code_task(
         }
     };
     drop(run_slot_permit);
+
+    let execution_result = unless_timed_out(execution_result, run_deadline.as_ref());
 
     drop(inbox_tx);
     inbox_forwarder.abort();
@@ -15468,6 +15480,23 @@ flaky fn (args: Any): Map {
             result.is_err(),
             "post-claim setup must not outlive the task's wall-clock deadline"
         );
+    }
+
+    #[test]
+    fn a_task_whose_own_wait_hit_the_deadline_timed_out() {
+        let ended = Some("Execution timed out");
+        let deadline = || RunDeadline::from(chrono::Utc::now());
+        assert_eq!(unless_timed_out(ended, None), ended);
+        assert_eq!(unless_timed_out(ended, Some(&deadline())), ended);
+
+        let cancelled = deadline();
+        cancelled.note_cut_off(CutOff::Cancelled);
+        assert_eq!(unless_timed_out(ended, Some(&cancelled)), ended);
+
+        // The program holds a clone of the worker's deadline.
+        let timed_out = deadline();
+        timed_out.clone().note_cut_off(CutOff::TimedOut);
+        assert_eq!(unless_timed_out(ended, Some(&timed_out)), None);
     }
 
     #[tokio::test]

@@ -808,6 +808,7 @@ impl Engine {
         let result = vm
             .call_function_bypassing_unified_lookup(function_name, args)
             .and_then(|value| {
+                vm.check_not_cut_off()?;
                 value
                     .to_checked_json("run result")
                     .map_err(crate::lang::runtime::vm::VmError::runtime)?;
@@ -1116,6 +1117,7 @@ impl Engine {
         let result = vm
             .call_function_bypassing_unified_lookup(function_name, args)
             .and_then(|value| {
+                vm.check_not_cut_off()?;
                 value
                     .to_checked_json("run result")
                     .map_err(crate::lang::runtime::vm::VmError::runtime)?;
@@ -1689,5 +1691,138 @@ mod tests {
         } else {
             panic!("expected ::hot::run/Failure payload, got {failure:?}");
         }
+    }
+    /// A wait cut off by the run's deadline or by a cancel ends the run. The
+    /// program can handle the wait's error, but not turn the run into a
+    /// success (or its own kind of failure) with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_whose_wait_was_cut_off_cannot_succeed() {
+        use crate::lang::event::{CutOff, ExecutionContext, RunDeadline};
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        #[derive(Default)]
+        struct Ends(std::sync::Mutex<Vec<String>>);
+        impl crate::lang::emitter::EngineEventEmitter for Ends {
+            fn emit(&self, event: crate::lang::emitter::EngineEvent) {
+                if ["run:stop", "run:fail", "run:cancel"].contains(&event.event_type.as_str()) {
+                    self.0.lock().unwrap().push(event.event_type.clone());
+                }
+            }
+        }
+
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let _silent = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let cached = cached_bytecode_for(
+            r#"
+            ::test ns
+
+            fetch fn (url: Str): Any {
+                call-lib(::hot::http/request, ["GET", url, {}, null])
+            }
+
+            forgiving fn (url: Str): Str {
+                cond {
+                    ::hot::type/is-err(fetch(url)) => { "no answer" }
+                    => { "answered" }
+                }
+            }
+
+            contained fn (url: Str): Str {
+                cond {
+                    ::hot::type/is-err(call-lib(::hot::internal::exec/contain, [() { fetch(url) }])) => { "no answer" }
+                    => { "answered" }
+                }
+            }
+
+            quitting fn (url: Str): Any {
+                cond {
+                    ::hot::type/is-err(fetch(url)) => { call-lib(::hot::exec/cancel, ["no answer"]) }
+                    => { "answered" }
+                }
+            }
+
+            idle fn (url: Str): Str { url }
+        "#,
+        );
+        let run = |function: &'static str, deadline: Duration, cancel_after: Option<Duration>| {
+            let (cached, url) = (Arc::clone(&cached), url.clone());
+            async move {
+                let deadline = RunDeadline::from(chrono::Utc::now() + deadline);
+                let mut context = ExecutionContext::new(
+                    Uuid::now_v7(),
+                    Uuid::now_v7(),
+                    2,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                context.deadline_at = Some(deadline.clone());
+                let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                if let Some(after) = cancel_after {
+                    let token = Arc::clone(&token);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(after).await;
+                        token.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
+                let ends = Arc::new(Ends::default());
+                let emitter = ends.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    Engine::call_function_with_cached_bytecode(
+                        function,
+                        &[Val::from(url)],
+                        cached,
+                        None,
+                        Some(emitter),
+                        Some(context),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(token),
+                    )
+                });
+                let result = tokio::time::timeout(Duration::from_secs(20), result)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{function} (cancel after {cancel_after:?}) must end")
+                    })
+                    .unwrap();
+                let ends = std::mem::take(&mut *ends.0.lock().unwrap());
+                (result, ends, deadline.cut_off())
+            }
+        };
+
+        let (soon, late) = (Duration::from_millis(100), Duration::from_secs(60));
+        for function in ["::test/forgiving", "::test/contained", "::test/quitting"] {
+            for (deadline, cancel_after, message, cut_off) in [
+                (soon, None, "Execution timed out", CutOff::TimedOut),
+                (late, Some(soon), "Execution cancelled", CutOff::Cancelled),
+            ] {
+                let (result, ends, noted) = run(function, deadline, cancel_after).await;
+                let error = result.expect_err(function);
+                assert!(error.contains(message), "{function}: {error}");
+                assert_eq!(ends, ["run:fail"], "{function}: {message}");
+                assert_eq!(noted, Some(cut_off), "{function}");
+            }
+        }
+
+        // A deadline that no wait ran into changes nothing.
+        let (result, ends, noted) = run("::test/idle", Duration::ZERO, None).await;
+        assert_eq!(result.unwrap(), Val::from(url.clone()));
+        assert_eq!((ends, noted), (vec!["run:stop".to_string()], None));
     }
 }

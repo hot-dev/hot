@@ -289,7 +289,11 @@ fn run<T>(
     tokio::runtime::Handle::current().block_on(async {
         let cancel = async {
             loop {
-                if cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) { return; }
+                if cancelled.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    // Asking the I/O scope too marks the run as cut off.
+                    super::native_io::current().cancelled();
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
