@@ -1519,12 +1519,6 @@
   .bg-gray-100 {
     background-color: var(--color-gray-100);
   }
-  .bg-gray-100\/90 {
-    background-color: color-mix(in srgb, #f8f8f8 90%, transparent);
-    @supports (color: color-mix(in lab, red, red)) {
-      background-color: color-mix(in oklab, var(--color-gray-100) 90%, transparent);
-    }
-  }
   .bg-gray-200 {
     background-color: var(--color-gray-200);
   }
@@ -3724,14 +3718,6 @@
       }
     }
   }
-  .dark\:bg-gray-800\/90 {
-    &:where(.dark, .dark *) {
-      background-color: color-mix(in srgb, #111111 90%, transparent);
-      @supports (color: color-mix(in lab, red, red)) {
-        background-color: color-mix(in oklab, var(--color-gray-800) 90%, transparent);
-      }
-    }
-  }
   .dark\:bg-gray-900 {
     &:where(.dark, .dark *) {
       background-color: var(--color-gray-900);
@@ -5098,19 +5084,32 @@ html {
   outline: 2px solid var(--color-hot-red-500);
   outline-offset: 2px;
 }
-.accent-aura {
-  position: relative;
+body.public-page {
+  --color-gray-50: #fcfbfa;
+  --color-gray-100: #f5f3f1;
+  --color-gray-200: rgba(24, 22, 27, 0.13);
+  --color-gray-300: rgba(24, 22, 27, 0.26);
+  --color-gray-400: #57525c;
+  --color-gray-500: #57525c;
+  --color-gray-600: #57525c;
+  --color-gray-700: #2e2a33;
+  --color-gray-800: #18161b;
+  --color-gray-900: #18161b;
+  --color-hot-red-500: #b8433d;
+  --color-hot-red-600: #a23935;
+  --color-hot-red-700: #c0463f;
+  --color-hot-red-800: #a93a34;
 }
-.accent-aura::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
-  background: radial-gradient(ellipse 60% 50% at 50% 30%, rgba(168, 85, 247, 0.10) 0%, rgba(168, 85, 247, 0) 70%);
-}
-.dark .accent-aura::before {
-  background: radial-gradient(ellipse 60% 50% at 50% 30%, rgba(168, 85, 247, 0.16) 0%, rgba(168, 85, 247, 0) 70%);
+.dark body.public-page {
+  --color-gray-200: #f5f3f1;
+  --color-gray-300: #d3ccd2;
+  --color-gray-400: #b3abb3;
+  --color-gray-500: #b3abb3;
+  --color-gray-700: rgba(245, 243, 241, 0.16);
+  --color-gray-800: #17161a;
+  --color-gray-900: #0e0d10;
+  --color-hot-red-400: #f09a8f;
+  --color-hot-red-500: #e7867c;
 }
 .grid-bg {
   background-image: radial-gradient(circle, rgba(100, 100, 100, 0.1) 1px, transparent 1px);

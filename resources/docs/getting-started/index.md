@@ -164,7 +164,7 @@ This starts the development server with:
 - **Worker** — processes events
 - **Task Worker** — executes background tasks and Hot Box containers
 
-Open the app and watch things happen! The `hi.hot` file includes a scheduled function that runs every minute.
+Open the app and keep it open. The next step gives it something to show.
 
 > **Tip:** Use `hot dev --open` to automatically open the dashboard in your browser. You can also set `hot.dev.open true` in your `hot.hot` config to always open on start.
 
@@ -184,6 +184,9 @@ hot eval '::my-app::hi/check-heat(7)'
 
 # Trigger an event (hi.hot has a handler for this)
 hot eval 'send("hot-take", {num: 42})'
+
+# Run the daily scheduled function now
+hot eval '::my-app::hi/spark({})'
 ```
 
 Check the dashboard to see your runs and events.
@@ -203,6 +206,8 @@ Edit the file and Hot Dev reloads automatically. Experiment!
 ## Deploy to Hot Cloud
 
 When you're ready to go live, deploy to Hot Cloud with a single command.
+
+> **Cloud Free:** The $0 plan asks for a card to verify your account and does not charge it. It includes 1,000 runs a month, and schedules can run as often as every 5 minutes. See [pricing](https://hot.dev/pricing).
 
 ### Get a Hot API Key
 

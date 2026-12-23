@@ -155,11 +155,15 @@ fn (num: Int): Str {
 // Schedules use English ("every 5 minutes") or cron syntax ("*/5 * * * *"). UTC.
 spark
 meta {
-    schedule: "every 1 minute",
+    schedule: "every day at 9am",
     doc: """
-    Fires every minute and sends a `"hot-take"` event with a random number.
+    Fires once a day and sends a `"hot-take"` event with a random number.
 
-    The `on-hot-take` handler below picks up the event.
+    The `on-hot-take` handler below picks up the event. Run it now with:
+
+    ```
+    hot eval '::{{PROJECT_NAME}}::hi/spark({})'
+    ```
     """
 }
 fn (event) {

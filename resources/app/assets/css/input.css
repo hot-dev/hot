@@ -257,31 +257,39 @@ pre,
   outline-offset: 2px;
 }
 
-/* Accent aura: a subtle purple secondary-accent wash used only on select
-   moments (e.g. auth pages). The working app stays calm; this keeps purple
-   a real, intentional secondary color rather than a web-only flourish. */
-.accent-aura {
-  position: relative;
+/* Signed-out pages (sign in, sign up, invites, checkout) use the palette
+   of hot.dev, so the step from the site into the app looks like one product.
+   They redefine the gray and red scales, so every utility and .btn follows. */
+body.public-page {
+  --color-gray-50: #fcfbfa;
+  --color-gray-100: #f5f3f1;
+  --color-gray-200: rgba(24, 22, 27, 0.13);
+  --color-gray-300: rgba(24, 22, 27, 0.26);
+  --color-gray-400: #57525c;
+  --color-gray-500: #57525c;
+  --color-gray-600: #57525c;
+  --color-gray-700: #2e2a33;
+  --color-gray-800: #18161b;
+  --color-gray-900: #18161b;
+  --color-hot-red-500: #b8433d;
+  --color-hot-red-600: #a23935;
+  --color-hot-red-700: #c0463f;
+  --color-hot-red-800: #a93a34;
 }
 
-.accent-aura::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
-  background: radial-gradient(ellipse 60% 50% at 50% 30%,
-    rgba(168, 85, 247, 0.10) 0%,
-    rgba(168, 85, 247, 0) 70%);
+.dark body.public-page {
+  --color-gray-200: #f5f3f1;
+  --color-gray-300: #d3ccd2;
+  --color-gray-400: #b3abb3;
+  --color-gray-500: #b3abb3;
+  --color-gray-700: rgba(245, 243, 241, 0.16);
+  --color-gray-800: #17161a;
+  --color-gray-900: #0e0d10;
+  --color-hot-red-400: #f09a8f;
+  --color-hot-red-500: #e7867c;
 }
 
-.dark .accent-aura::before {
-  background: radial-gradient(ellipse 60% 50% at 50% 30%,
-    rgba(168, 85, 247, 0.16) 0%,
-    rgba(168, 85, 247, 0) 70%);
-}
-
-/* App uses a calm dotted grid; purple is reserved for .accent-aura moments. */
+/* App uses a calm dotted grid. */
 .grid-bg {
   /* Simple dotted grid background */
   background-image: radial-gradient(circle, rgba(100, 100, 100, 0.1) 1px, transparent 1px);
