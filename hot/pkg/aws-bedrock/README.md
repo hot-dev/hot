@@ -40,7 +40,7 @@ answer ::ai::chat/run-loop(opts, "What's the weather in Paris?")
 
 `provider-opts` takes the per-call credential keys below (`access-key-id`, `secret-access-key`, `session-token`, `region`, ...); leave it out to use ctx. `::aws::bedrock::chat-tools/provider()` registers Bedrock with `::ai::chat/with-providers` for ids written as `bedrock/<model id>`.
 
-- Reasoning blocks from extended thinking ride on the first call's `ToolCall.meta` and go back on the next turn, as Claude requires. Claude Sonnet 5.6, Opus 5.6 and Haiku 5.5 think by default. On Claude 4.6 to 4.8, turn it on with `ChatRequestOptions({additional-fields: {thinking: {type: "adaptive"}}})` through `chat-with-tools-options`.
+- Reasoning blocks from extended thinking ride on the first call's `ToolCall.meta` and go back on the next turn. If you save a conversation yourself, save `meta` with it. Claude ties its reasoning to the system prompt, tools and messages before it, so reasoning is left out once one of those has changed, unless you set a thinking budget (`type: "enabled"`), which needs it back. If Claude still refuses it, the request is sent once more without any. Claude Sonnet 5.6, Opus 5.6 and Haiku 5.5 think by default. On Claude 4.6 to 4.8, turn it on with `ChatRequestOptions({additional-fields: {thinking: {type: "adaptive"}}})` through `chat-with-tools-options`.
 - The stream arrives as one AWS event stream body, so `run-loop-stream` gets every delta once the reply is in, not token by token.
 - A refused call is an Err holding `AwsError`. An exception inside the stream, a stream with no stop reason and a reply with no text and no call are Errs holding a `ReplyError`.
 

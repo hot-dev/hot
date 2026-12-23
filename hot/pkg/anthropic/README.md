@@ -60,6 +60,19 @@ Current Claude models think by default, and thinking plus visible text share
 `max-tokens`. The default is 8192. Raise it for long replies or high effort, and stream
 those: a call that isn't streamed stops after two minutes.
 
+### Thinking between tool calls
+
+When a reply thinks and then calls a tool, the adapter keeps its thinking
+blocks on the first call's `ToolCall.meta` and sends them back with the next
+request, so Claude carries on from its own reasoning. If you save a
+conversation yourself, save `meta` with it.
+
+Claude ties each block to everything before it: the system prompt, the tools
+and the earlier messages. When one of those has changed, the adapter leaves
+the block out, and Claude works without that reasoning. To keep it, only add
+to the end of a conversation. If the API still refuses a block, the request is
+sent once more without any.
+
 ### Prompt caching
 
 A tool loop sends its whole prompt again on every call. Set `cache-control` to

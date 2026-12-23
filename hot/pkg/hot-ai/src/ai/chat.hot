@@ -1724,14 +1724,14 @@ fn (opts: ChatOptions, user-on-delta: Fn?): Fn {
 step-payload
 meta {
     no-doc: true,
-    doc: """Internal: the per-turn step record `emit-step` publishes. Lists its fields, so `provider-opts` can't reach the stream."""
+    doc: """Internal: the per-turn step record `emit-step` publishes. Lists its fields, so `provider-opts` and a call's `meta`, where adapters keep the model's reasoning, can't reach the stream."""
 }
 fn (opts: ChatOptions, iteration: Int, reply: ChatReply, tool-results: Vec<Any>?): Map {
     {
         iteration: iteration,
         model: opts.model,
         text: reply.text,
-        tool-calls: reply.tool-calls,
+        tool-calls: if(is-null(reply.tool-calls), null, map(reply.tool-calls, (c) { {id: c.id, name: c.name, input: c.input} })),
         tool-results: tool-results,
         stop-reason: reply.stop-reason,
         usage: reply.usage,
