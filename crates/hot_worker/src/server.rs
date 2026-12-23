@@ -1449,7 +1449,7 @@ use hot::db::{
     Build, Context, DatabasePool, DatabaseScope, Env, EventHandler, MaintenanceOperation, Project,
     Schedule,
 };
-use hot::lang::event::ExecutionContext;
+use hot::lang::event::{CutOff, ExecutionContext, RunDeadline};
 use serde_json::Value as JsonValue;
 
 // Add import for context encryption
@@ -7542,7 +7542,7 @@ async fn execute_single_event_handler_inner(
 
     // Set once the worker decides to stop this run (see `run_must_stop`), so
     // the failure the VM records as it unwinds names the reason.
-    let stopped = Arc::new(OnceLock::new());
+    let stopped = Arc::new(RunStopNote::default());
     let hard_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Create event object with type and data structure
@@ -8195,6 +8195,7 @@ async fn execute_single_event_handler_inner(
         let file_storage = file_storage.clone();
         let run_id_for_timing = run_id;
         let external_cancel = external_cancel.clone();
+        let stopped = Arc::clone(&stopped);
         let blocking_execution_permit = blocking_execution_permit;
         let bundle_resource_registry = bundle_meta
             .as_ref()
@@ -8261,6 +8262,7 @@ async fn execute_single_event_handler_inner(
                         &worker_conf,
                         run_started_at,
                         &mut execution_context_for_events,
+                        &stopped,
                         budget_tx,
                     );
                     let call_started = std::time::Instant::now();
@@ -8483,6 +8485,7 @@ async fn execute_single_event_handler_inner(
                                 &worker_conf,
                                 run_started_at,
                                 &mut execution_context_for_events,
+                                &stopped,
                                 budget_tx,
                             );
                             let call_started = std::time::Instant::now();
@@ -8662,6 +8665,8 @@ async fn execute_single_event_handler_inner(
             // emitting `run:fail` against a nonexistent row.
             if !stop.records_failure() {
                 // Another worker took the event over and records how the run ends.
+            } else if stopped.settle().is_none() {
+                // The program's own end is recorded; only its thread hangs.
             } else if !had_started {
                 record_unstarted_run(
                     db,
@@ -8675,36 +8680,10 @@ async fn execute_single_event_handler_inner(
                 .await;
                 publish_worker_failure_events(mask_worker_failure(&stop_error));
             } else if let Some(ref em) = emitter {
-                let failure = val!({
-                    "$type": "::hot::run/Failure",
-                    "$val": {
-                        "msg": stop_error.clone(),
-                        "err": Val::Null,
-                    },
+                stopped.record_unless_program_did(|| {
+                    em.emit(stop.failure(&execution_context_for_events));
                 });
-                em.emit(hot::lang::emitter::EngineEvent::run_fail(
-                    &execution_context_for_events,
-                    failure,
-                ));
-                let flush_started = std::time::Instant::now();
-                match bounded_run_result_write(RUN_RESULT_FLUSH_TIMEOUT, em.flush_run(run_id)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        error!("Failed to flush timeout failure for run {}: {}", run_id, e);
-                    }
-                    Err(_) => {
-                        error!(
-                            run_id = %run_id,
-                            timeout_secs = RUN_RESULT_FLUSH_TIMEOUT.as_secs(),
-                            "Flushing timeout failure timed out; releasing executor slot"
-                        );
-                    }
-                }
-                debug!(
-                    "TIMING [{}]: timeout_flush_run: {:?}",
-                    run_id.as_simple(),
-                    flush_started.elapsed()
-                );
+                flush_stopped_run(em.as_ref(), run_id).await;
                 publish_worker_failure_events(mask_worker_failure(&stop_error));
             } else {
                 match bounded_run_result_write(
@@ -8738,6 +8717,26 @@ async fn execute_single_event_handler_inner(
     // execution capacity.
     drop(run_slot);
 
+    // The program's end reached us, but the run was stopped: that is how it
+    // was recorded, so callers and stream listeners hear the same.
+    if !panicked_or_aborted
+        && run_has_started.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(stop) = stopped.settle()
+    {
+        let stop_error = stop.error();
+        error!(
+            "Event handler '{}' stopped for event '{}' (run {}): {}",
+            function_name, event_message.body.event.event_type, run_id, stop_error
+        );
+        if stop.records_failure() {
+            if let Some(ref em) = emitter {
+                flush_stopped_run(em.as_ref(), run_id).await;
+            }
+            publish_worker_failure_events(mask_worker_failure(&stop_error));
+        }
+        return Err(stop_error);
+    }
+
     // Handle result (rest of function continues as before)
     let mut result = match result {
         Ok(val) => val,
@@ -8754,7 +8753,7 @@ async fn execute_single_event_handler_inner(
             // neither stays stuck until the 25h zombie reaper / caller timeout.
             if panicked_or_aborted
                 && run_has_started.load(std::sync::atomic::Ordering::Acquire)
-                && !stopped.get().is_some_and(|s| !s.records_failure())
+                && !stopped.reason().is_some_and(|s| !s.records_failure())
             {
                 hard_stopped.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(ref em) = emitter {
@@ -9244,42 +9243,115 @@ impl RunStop {
             ),
         }
     }
+
+    /// The event that records the stop as the run's failure.
+    fn failure(&self, context: &ExecutionContext) -> hot::lang::emitter::EngineEvent {
+        hot::lang::emitter::EngineEvent::run_fail(
+            context,
+            val!({
+                "$type": "::hot::run/Failure",
+                "$val": {
+                    "msg": self.error(),
+                    "err": Val::Null,
+                },
+            }),
+        )
+    }
+}
+
+/// Whether a run was stopped, and why. A run's program and its worker both
+/// watch the run's deadline, and either can get there first; the run's end is
+/// also recorded on one thread and handled on another. Everything that reports
+/// how a run ended asks `settle`, so it all tells the same story.
+#[derive(Default)]
+struct RunStopNote {
+    /// Set when the worker decides to stop the run.
+    stop: OnceLock<RunStop>,
+    /// The run's budget and the deadline its program watches, once loaded.
+    limit: OnceLock<(RunBudget, RunDeadline)>,
+    /// How the run ended: stopped, or (`None`) by itself.
+    end: OnceLock<Option<RunStop>>,
+    /// Whether the program's thread recorded the run's end. Held while either
+    /// thread records it, so that the other finds that record in place.
+    program_recorded: std::sync::Mutex<bool>,
+}
+
+impl RunStopNote {
+    fn stop(&self, stop: RunStop) {
+        let _ = self.stop.set(stop);
+    }
+
+    /// Why the run is being stopped, if it is: the worker decided so, or the
+    /// program's own wait was cut off at the deadline before the worker did.
+    fn reason(&self) -> Option<RunStop> {
+        self.stop.get().copied().or_else(|| {
+            let (budget, deadline) = self.limit.get()?;
+            (deadline.cut_off() == Some(CutOff::TimedOut)).then_some(RunStop::TimedOut(*budget))
+        })
+    }
+
+    /// The run ends now: why it was stopped, or `None` when it ended by
+    /// itself. The first call decides, and later stops don't change it.
+    fn settle(&self) -> Option<RunStop> {
+        *self.end.get_or_init(|| self.reason())
+    }
+
+    fn program_recorded(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.program_recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The worker gives up on the run's thread and records the run's end for
+    /// it, unless that thread has just done so. Call it with `hard_stopped`
+    /// set, which keeps the thread from recording an end from then on.
+    fn record_unless_program_did(&self, record: impl FnOnce()) {
+        let program_recorded = self.program_recorded();
+        if !*program_recorded {
+            record();
+        }
+    }
 }
 
 /// Wait until the worker must stop a run: at its budget (see
 /// `run_budget_reached`), or when the claim fence reports its event's claim
-/// lost. Then note the stop in `stopped` (see `StoppedRunEmitter`), fire the
-/// cooperative cancel token, and after `RUN_TIMEOUT_HARD_GRACE` more (none
-/// without a token) return, so the caller frees the executor slot.
+/// lost. Then note the stop in `stopped`, fire the cooperative cancel token,
+/// and after `RUN_TIMEOUT_HARD_GRACE` more (none without a token) return, so
+/// the caller frees the executor slot. A run that recorded its own end first
+/// gets that long again, as its thread is about to hand over the result.
 async fn run_must_stop(
     run_started: tokio::time::Instant,
     default_budget: RunBudget,
     budget_rx: tokio::sync::oneshot::Receiver<RunBudget>,
     claim: Option<tokio::sync::watch::Receiver<Option<ClaimLoss>>>,
-    stopped: Arc<OnceLock<RunStop>>,
+    stopped: Arc<RunStopNote>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> RunStop {
     let stop = tokio::select! {
         budget = run_budget_reached(run_started, default_budget, budget_rx) => RunStop::TimedOut(budget),
         Some(loss) = claim_lost(claim) => RunStop::ClaimLost(loss),
     };
-    let _ = stopped.set(stop);
+    stopped.stop(stop);
     if let Some(token) = cancel {
         token.store(true, std::sync::atomic::Ordering::Release);
         tokio::time::sleep(RUN_TIMEOUT_HARD_GRACE).await;
     }
+    if let Some(stop) = stopped.settle() {
+        return stop;
+    }
+    tokio::time::sleep(RUN_TIMEOUT_HARD_GRACE).await;
     stop
 }
 
-/// Wraps a run's emitter so that, once the worker has decided to stop the
-/// run, the failure the VM records as it unwinds from the cancel names the
-/// worker's reason instead of a bare "Execution cancelled". A run whose event
-/// another worker took over records no end at all (see
+/// Wraps a run's emitter so that a stopped run records the reason for the
+/// stop as its failure, whatever end its program came to: a bare "Execution
+/// cancelled", or a result it reached although a wait was cut off. A run whose
+/// event another worker took over records no end at all (see
 /// `RunStop::records_failure`).
 struct StoppedRunEmitter {
     inner: Arc<dyn EngineEventEmitter>,
     run_id: Uuid,
-    stopped: Arc<OnceLock<RunStop>>,
+    stopped: Arc<RunStopNote>,
     /// Set once the worker's hard timeout / claim-loss backstop has finalized
     /// the run and detached the VM thread, so late VM lifecycle events cannot
     /// overwrite or duplicate the terminal state.
@@ -9289,32 +9361,25 @@ struct StoppedRunEmitter {
 impl EngineEventEmitter for StoppedRunEmitter {
     fn emit(&self, event: hot::lang::emitter::EngineEvent) {
         if event.execution_context.run_id == self.run_id {
-            if self.hard_stopped.load(std::sync::atomic::Ordering::Acquire)
-                && matches!(
-                    event.event_type.as_str(),
-                    "run:start" | "run:stop" | "run:cancel" | "run:fail"
-                )
-            {
-                return;
-            }
-            if let Some(stop) = self.stopped.get() {
-                match event.event_type.as_str() {
-                    "run:fail" | "run:stop" | "run:cancel" if !stop.records_failure() => return,
-                    "run:fail" => {
-                        self.inner.emit(hot::lang::emitter::EngineEvent::run_fail(
-                            &event.execution_context,
-                            val!({
-                                "$type": "::hot::run/Failure",
-                                "$val": {
-                                    "msg": stop.error(),
-                                    "err": Val::Null,
-                                },
-                            }),
-                        ));
+            let hard_stopped = || self.hard_stopped.load(std::sync::atomic::Ordering::Acquire);
+            match event.event_type.as_str() {
+                "run:start" if hard_stopped() => return,
+                "run:stop" | "run:cancel" | "run:fail" => {
+                    let mut program_recorded = self.stopped.program_recorded();
+                    if hard_stopped() {
                         return;
                     }
-                    _ => {}
+                    *program_recorded = true;
+                    match self.stopped.settle() {
+                        None => self.inner.emit(event),
+                        Some(stop) if stop.records_failure() => {
+                            self.inner.emit(stop.failure(&event.execution_context));
+                        }
+                        Some(_) => {}
+                    }
+                    return;
                 }
+                _ => {}
             }
         }
         self.inner.emit(event);
@@ -9533,8 +9598,8 @@ impl CrashQuarantine {
 }
 
 /// On the blocking thread, once a run's program has loaded: resolve the run's
-/// budget, stamp the deadline the VM caps child waits to, and hand the budget
-/// to `run_budget_expired`. A program that took longer than the default
+/// budget, stamp the deadline the VM caps its waits to, and hand the budget to
+/// `run_budget_reached` and `stopped`. A program that took longer than the default
 /// budget to load has already been timed out by then.
 fn arm_run_budget(
     program: &hot::lang::ast::Program,
@@ -9542,13 +9607,42 @@ fn arm_run_budget(
     worker_conf: &Val,
     run_started_at: chrono::DateTime<chrono::Utc>,
     context: &mut ExecutionContext,
+    stopped: &RunStopNote,
     budget_tx: tokio::sync::oneshot::Sender<RunBudget>,
 ) {
     let budget = RunBudget::for_function(program, function, worker_conf);
     context.deadline_at = chrono::Duration::from_std(budget.timeout)
         .ok()
-        .and_then(|timeout| run_started_at.checked_add_signed(timeout));
+        .and_then(|timeout| run_started_at.checked_add_signed(timeout))
+        .map(RunDeadline::from);
+    if let Some(deadline) = &context.deadline_at {
+        let _ = stopped.limit.set((budget, deadline.clone()));
+    }
     let _ = budget_tx.send(budget);
+}
+
+/// Wait, for a bounded time, until a stopped run's failure is stored, so that
+/// whoever hears of the failure can read it.
+async fn flush_stopped_run(emitter: &dyn EngineEventEmitter, run_id: Uuid) {
+    let started = std::time::Instant::now();
+    match bounded_run_result_write(RUN_RESULT_FLUSH_TIMEOUT, emitter.flush_run(run_id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            error!("Failed to flush timeout failure for run {}: {}", run_id, e);
+        }
+        Err(_) => {
+            error!(
+                run_id = %run_id,
+                timeout_secs = RUN_RESULT_FLUSH_TIMEOUT.as_secs(),
+                "Flushing timeout failure timed out; releasing executor slot"
+            );
+        }
+    }
+    debug!(
+        "TIMING [{}]: timeout_flush_run: {:?}",
+        run_id.as_simple(),
+        started.elapsed()
+    );
 }
 
 /// How long a run start waits for its row before it is published anyway.
@@ -14812,7 +14906,7 @@ mod tests {
         let default = RunBudget::new(None, secs(300), secs(3_600));
         let started = tokio::time::Instant::now();
         let (budget_tx, budget_rx) = tokio::sync::oneshot::channel();
-        let stopped = Arc::new(OnceLock::new());
+        let stopped = Arc::new(RunStopNote::default());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = tokio::spawn(run_must_stop(
             started,
@@ -14833,7 +14927,7 @@ mod tests {
             cancel.load(std::sync::atomic::Ordering::Relaxed),
             "the cooperative cancel fires at the function's own budget"
         );
-        assert_eq!(stopped.get(), Some(&RunStop::TimedOut(budget)));
+        assert_eq!(stopped.reason(), Some(RunStop::TimedOut(budget)));
         assert!(!stop.is_finished(), "the hard grace follows the cancel");
 
         assert_eq!(stop.await.unwrap(), RunStop::TimedOut(budget));
@@ -15744,7 +15838,7 @@ mod tests {
             budget,
             budget_rx,
             Some(claim),
-            Arc::new(OnceLock::new()),
+            Arc::new(RunStopNote::default()),
             None,
         ));
 
@@ -15784,7 +15878,7 @@ mod tests {
         let (budget_tx, budget_rx) = tokio::sync::oneshot::channel();
         budget_tx.send(budget).unwrap();
         let (mut fence, claim) = ClaimFence::new(secs(300), secs(450), started);
-        let stopped = Arc::new(OnceLock::new());
+        let stopped = Arc::new(RunStopNote::default());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = tokio::spawn(run_must_stop(
             started,
@@ -15808,7 +15902,7 @@ mod tests {
         );
         assert_eq!(stop.await.unwrap(), RunStop::ClaimLost(ClaimLoss::Lost));
         assert_eq!(started.elapsed(), secs(600) + RUN_TIMEOUT_HARD_GRACE);
-        assert_eq!(stopped.get(), Some(&RunStop::ClaimLost(ClaimLoss::Lost)));
+        assert_eq!(stopped.reason(), Some(RunStop::ClaimLost(ClaimLoss::Lost)));
         assert_eq!(
             RunStop::ClaimLost(ClaimLoss::Lost).error(),
             "Run stopped: another worker took over its event"
@@ -15850,7 +15944,7 @@ mod tests {
                 budget,
                 budget_rx,
                 Some(claim),
-                Arc::new(OnceLock::new()),
+                Arc::new(RunStopNote::default()),
                 None,
             );
             (started, trip, stop)
@@ -16121,7 +16215,7 @@ mod tests {
         let stopped_emitter: Arc<dyn EngineEventEmitter> = Arc::new(StoppedRunEmitter {
             inner: start_pub as Arc<dyn EngineEventEmitter>,
             run_id,
-            stopped: Arc::new(OnceLock::new()),
+            stopped: Arc::new(RunStopNote::default()),
             hard_stopped,
         });
         stopped_emitter.emit(EngineEvent::run_start(&ctx));
@@ -16167,7 +16261,7 @@ mod tests {
         let active_emitter: Arc<dyn EngineEventEmitter> = Arc::new(StoppedRunEmitter {
             inner: start_pub2 as Arc<dyn EngineEventEmitter>,
             run_id,
-            stopped: Arc::new(OnceLock::new()),
+            stopped: Arc::new(RunStopNote::default()),
             hard_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         active_emitter.emit(EngineEvent::run_start(&ctx));
@@ -16201,23 +16295,23 @@ mod tests {
 
     #[test]
     fn stopped_run_emitter_records_the_worker_reason_for_its_run() {
+        use hot::lang::emitter::EngineEvent;
+
         #[derive(Default)]
-        struct Collect(std::sync::Mutex<Vec<hot::lang::emitter::EngineEvent>>);
+        struct Collect(std::sync::Mutex<Vec<(String, String)>>);
         impl EngineEventEmitter for Collect {
-            fn emit(&self, event: hot::lang::emitter::EngineEvent) {
-                self.0.lock().unwrap().push(event);
+            fn emit(&self, event: EngineEvent) {
+                let message = event
+                    .event_data
+                    .get("msg")
+                    .map(|_| event.event_data.get_str("msg"));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.event_type.clone(), message.unwrap_or_default()));
             }
         }
-        let collected = Arc::new(Collect::default());
         let run_id = Uuid::now_v7();
-        let stopped = Arc::new(OnceLock::new());
-        let hard_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let emitter = StoppedRunEmitter {
-            inner: collected.clone(),
-            run_id,
-            stopped: Arc::clone(&stopped),
-            hard_stopped: Arc::clone(&hard_stopped),
-        };
         let context = |run_id| {
             ExecutionContext::new(
                 run_id,
@@ -16229,92 +16323,171 @@ mod tests {
                 None,
             )
         };
-        let cancelled = hot::lang::emitter::EngineEvent::run_fail(
-            &context(run_id),
-            Val::from("Execution cancelled"),
-        );
-
-        let original = cancelled.event_data.get_str("msg");
-
-        // Before the worker stops the run, its failures pass through.
-        emitter.emit(cancelled.clone());
+        let cancelled =
+            |run_id| EngineEvent::run_fail(&context(run_id), Val::from("Execution cancelled"));
+        let original = cancelled(run_id).event_data.get_str("msg");
+        // The events of `run_id` that reach the inner emitter, for a run with
+        // this note whose program ends as `ends` say.
+        let recorded = |stopped: &Arc<RunStopNote>, hard_stopped: bool, ends: &[EngineEvent]| {
+            let collected = Arc::new(Collect::default());
+            let emitter = StoppedRunEmitter {
+                inner: collected.clone(),
+                run_id,
+                stopped: Arc::clone(stopped),
+                hard_stopped: Arc::new(std::sync::atomic::AtomicBool::new(hard_stopped)),
+            };
+            for event in ends {
+                emitter.emit(event.clone());
+            }
+            std::mem::take(&mut *collected.0.lock().unwrap())
+        };
+        let fail = |message: &str| ("run:fail".to_string(), message.to_string());
         let secs = std::time::Duration::from_secs;
-        stopped
-            .set(RunStop::TimedOut(RunBudget::new(
-                Some(2),
-                secs(300),
-                secs(3_600),
-            )))
-            .unwrap();
-        emitter.emit(cancelled.clone());
-        // Other runs' events, and other events, pass through untouched.
-        emitter.emit(hot::lang::emitter::EngineEvent::run_fail(
-            &context(Uuid::now_v7()),
-            Val::from("Execution cancelled"),
-        ));
-        emitter.emit(hot::lang::emitter::EngineEvent::run_start(&context(run_id)));
+        let budget = RunBudget::new(Some(2), secs(300), secs(3_600));
+        let timed_out = RunStop::TimedOut(budget);
+        let stop = EngineEvent::run_stop(&context(run_id), Val::Null);
+        let cancel = EngineEvent::run_cancel(&context(run_id), Val::from("no answer"));
 
-        let messages: Vec<_> = collected
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| {
-                let msg = event
-                    .event_data
-                    .get("msg")
-                    .map(|_| event.event_data.get_str("msg"));
-                (event.event_type.clone(), msg.unwrap_or_default())
-            })
-            .collect();
+        // A run nobody stopped ends as its program says, and a stop that
+        // comes after that end doesn't change it.
+        let note = Arc::new(RunStopNote::default());
         assert_eq!(
-            messages,
-            [
-                ("run:fail".to_string(), original.clone()),
-                (
-                    "run:fail".to_string(),
-                    "Run timed out after 2 seconds".to_string()
-                ),
-                ("run:fail".to_string(), original.clone()),
-                ("run:start".to_string(), String::new()),
-            ]
+            recorded(&note, false, &[cancelled(run_id)]),
+            [fail(&original)]
+        );
+        note.stop(timed_out);
+        assert_eq!(note.settle(), None);
+
+        // A stopped run records the worker's reason, whatever its program
+        // made of it. The worker noticed the deadline first...
+        for end in [cancelled(run_id), stop.clone(), cancel.clone()] {
+            let note = Arc::new(RunStopNote::default());
+            note.stop(timed_out);
+            assert_eq!(
+                recorded(&note, false, &[end]),
+                [fail("Run timed out after 2 seconds")]
+            );
+            assert_eq!(note.settle(), Some(timed_out));
+        }
+        // ...or the program's own wait did, and the worker hasn't yet.
+        for end in [cancelled(run_id), stop.clone(), cancel.clone()] {
+            let note = Arc::new(RunStopNote::default());
+            let deadline = RunDeadline::from(chrono::Utc::now());
+            note.limit.set((budget, deadline.clone())).unwrap();
+            assert_eq!(note.reason(), None, "no wait was cut off yet");
+            deadline.note_cut_off(CutOff::TimedOut);
+            assert_eq!(
+                recorded(&note, false, &[end]),
+                [fail("Run timed out after 2 seconds")]
+            );
+            assert_eq!(note.settle(), Some(timed_out));
+        }
+
+        // Other runs' events, and other events, pass through untouched.
+        let note = Arc::new(RunStopNote::default());
+        note.stop(timed_out);
+        assert_eq!(
+            recorded(
+                &note,
+                false,
+                &[
+                    cancelled(Uuid::now_v7()),
+                    EngineEvent::run_start(&context(run_id))
+                ]
+            ),
+            [fail(&original), ("run:start".to_string(), String::new())]
         );
 
         // Once `hard_stopped` is set (after the worker backstop finalized the
         // run and detached the VM thread), all lifecycle events for `run_id`
         // are suppressed while other runs still pass through.
-        hard_stopped.store(true, std::sync::atomic::Ordering::Release);
-        let before_hard_stop_count = collected.0.lock().unwrap().len();
-        emitter.emit(hot::lang::emitter::EngineEvent::run_start(&context(run_id)));
-        emitter.emit(hot::lang::emitter::EngineEvent::run_stop(
-            &context(run_id),
-            Val::Null,
-        ));
-        emitter.emit(cancelled.clone());
-        assert_eq!(collected.0.lock().unwrap().len(), before_hard_stop_count);
+        assert_eq!(
+            recorded(
+                &note,
+                true,
+                &[
+                    EngineEvent::run_start(&context(run_id)),
+                    stop.clone(),
+                    cancelled(run_id),
+                    cancelled(Uuid::now_v7()),
+                ]
+            ),
+            [fail(&original)]
+        );
+
+        // The program and the worker's hard stop can reach the deadline in the
+        // same instant. Whichever records the failure first, it is recorded once.
+        for program_first in [true, false] {
+            let note = Arc::new(RunStopNote::default());
+            note.stop(timed_out);
+            let collected = Arc::new(Collect::default());
+            let hard_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let program = StoppedRunEmitter {
+                inner: collected.clone(),
+                run_id,
+                stopped: Arc::clone(&note),
+                hard_stopped: Arc::clone(&hard_stopped),
+            };
+            if program_first {
+                program.emit(cancelled(run_id));
+            }
+            hard_stopped.store(true, std::sync::atomic::Ordering::Release);
+            note.record_unless_program_did(|| collected.emit(timed_out.failure(&context(run_id))));
+            if !program_first {
+                program.emit(cancelled(run_id));
+            }
+            assert_eq!(
+                *collected.0.lock().unwrap(),
+                [fail("Run timed out after 2 seconds")],
+                "program first: {program_first}"
+            );
+        }
 
         // A run whose event another worker took over records no end here.
-        let collected = Arc::new(Collect::default());
-        let lost = StoppedRunEmitter {
-            inner: collected.clone(),
-            run_id,
-            stopped: Arc::new(OnceLock::from(RunStop::ClaimLost(ClaimLoss::Lost))),
-            hard_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-        lost.emit(cancelled.clone());
-        lost.emit(hot::lang::emitter::EngineEvent::run_stop(
-            &context(run_id),
-            Val::Null,
-        ));
-        lost.emit(hot::lang::emitter::EngineEvent::run_start(&context(run_id)));
-        let types: Vec<_> = collected
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event.event_type.clone())
-            .collect();
-        assert_eq!(types, ["run:start"]);
+        let note = Arc::new(RunStopNote::default());
+        note.stop(RunStop::ClaimLost(ClaimLoss::Lost));
+        assert_eq!(
+            recorded(
+                &note,
+                false,
+                &[
+                    cancelled(run_id),
+                    stop,
+                    EngineEvent::run_start(&context(run_id))
+                ]
+            ),
+            [("run:start".to_string(), String::new())]
+        );
+    }
+
+    /// The program recorded its end in time, and only its thread's handover
+    /// is still due when the deadline passes: the run is not timed out, and
+    /// the thread gets the hard grace to hand over before its slot is freed.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_ended_in_time_is_not_stopped_during_its_handover() {
+        let secs = std::time::Duration::from_secs;
+        for (cancel, freed_after) in [
+            (None, secs(2) + RUN_TIMEOUT_HARD_GRACE),
+            (Some(Arc::default()), secs(2) + 2 * RUN_TIMEOUT_HARD_GRACE),
+        ] {
+            let budget = RunBudget::new(Some(2), secs(300), secs(3_600));
+            let (budget_tx, budget_rx) = tokio::sync::oneshot::channel();
+            budget_tx.send(budget).unwrap();
+            let stopped = Arc::new(RunStopNote::default());
+            assert_eq!(stopped.settle(), None);
+            let started = tokio::time::Instant::now();
+            let stop = run_must_stop(
+                started,
+                budget,
+                budget_rx,
+                None,
+                Arc::clone(&stopped),
+                cancel,
+            );
+            assert_eq!(stop.await, RunStop::TimedOut(budget));
+            assert_eq!(started.elapsed(), freed_after);
+            assert_eq!(stopped.settle(), None, "it still ended by itself");
+        }
     }
 
     #[test]
@@ -17257,6 +17430,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn function_timeout_meta_sets_the_run_budget_up_to_the_cap() {
+        /// How a run ended, as recorded: its lifecycle event and failure text.
+        #[derive(Default)]
+        struct RunEnds(std::sync::Mutex<Vec<(String, String)>>);
+        impl EngineEventEmitter for RunEnds {
+            fn emit(&self, event: hot::lang::emitter::EngineEvent) {
+                if ["run:stop", "run:fail", "run:cancel"].contains(&event.event_type.as_str()) {
+                    let message = event
+                        .event_data
+                        .get("msg")
+                        .map(|_| event.event_data.get_str("msg"));
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((event.event_type.clone(), message.unwrap_or_default()));
+                }
+            }
+        }
+
         let (db, db_path) = migrated_sqlite_file_db().await;
         let test_data = hot::db::insert_test_data(&db).await.unwrap();
         let slow_server = spawn_slow_http_server().await;
@@ -17284,6 +17475,11 @@ fn (event) {
 greedy meta {on-event: "timeout-test:greedy", timeout: 60}
 fn (event) {
     ::http/get(`${event.data.url}/${event.data.wait}`).status
+}
+
+forgiving meta {on-event: "timeout-test:forgiving", timeout: 2}
+fn (event) {
+    if(is-err(::http/get(`${event.data.url}/${event.data.wait}`)), "no answer", "answered")
 }
 
 called meta {timeout: 10}
@@ -17399,6 +17595,7 @@ fn (url: Str, wait: Int): Int {
                 Arc::clone(&execution_services),
             );
             let env_id = test_data.env_id;
+            let ends = Arc::new(RunEnds::default());
             async move {
                 let shutdown_coordinator = Arc::new(ShutdownCoordinator::new(1));
                 let run_id = Uuid::now_v7();
@@ -17411,7 +17608,7 @@ fn (url: Str, wait: Int): Int {
                     &worker_conf,
                     &event_handler,
                     &event_message,
-                    None,
+                    Some(ends.clone() as Arc<dyn EngineEventEmitter>),
                     None,
                     None,
                     cache,
@@ -17426,7 +17623,9 @@ fn (url: Str, wait: Int): Int {
                     claim,
                 )
                 .await;
-                (result, started.elapsed())
+                let elapsed = started.elapsed();
+                let ends = std::mem::take(&mut *ends.0.lock().unwrap());
+                (result, elapsed, ends)
             }
         };
         let secs = std::time::Duration::from_secs_f64;
@@ -17441,7 +17640,7 @@ fn (url: Str, wait: Int): Int {
         };
 
         // `timeout: 2` ends the run at 2 seconds, well short of the default.
-        let (result, elapsed) = run(
+        let (result, elapsed, ends) = run(
             "timeout-test:quick",
             ("::timeout-test", "quick"),
             val!({"url": slow_server.clone(), "wait": 30_000}),
@@ -17452,8 +17651,33 @@ fn (url: Str, wait: Int): Int {
         assert_eq!(result.unwrap_err(), "Run timed out after 2 seconds");
         assert!(elapsed >= secs(2.0) && elapsed < secs(10.0), "{elapsed:?}");
 
+        let failed = |error: &str| vec![("run:fail".to_string(), error.to_string())];
+        let timed_out = |seconds: u64| failed(&format!("Run timed out after {seconds} seconds"));
+        let succeeded = || vec![("run:stop".to_string(), String::new())];
+        assert_eq!(ends, timed_out(2));
+
+        // A program that handles a failed request can't turn its own timeout
+        // into a success, whether or not the worker asks it to stop.
+        for cancel_on_timeout in [true, false] {
+            let (result, elapsed, ends) = run(
+                "timeout-test:forgiving",
+                ("::timeout-test", "forgiving"),
+                val!({"url": slow_server.clone(), "wait": 30_000}),
+                val!({"worker": {
+                    "run-timeout": 30,
+                    "max-run-timeout": 3_600,
+                    "cancel-on-timeout": cancel_on_timeout,
+                }}),
+                None,
+            )
+            .await;
+            assert_eq!(ends, timed_out(2), "cancel-on-timeout {cancel_on_timeout}");
+            assert_eq!(result.unwrap_err(), "Run timed out after 2 seconds");
+            assert!(elapsed >= secs(2.0) && elapsed < secs(10.0), "{elapsed:?}");
+        }
+
         // `timeout: 10` outlives a 2-second default.
-        let (result, elapsed) = run(
+        let (result, elapsed, ends) = run(
             "timeout-test:patient",
             ("::timeout-test", "patient"),
             val!({"url": slow_server.clone(), "wait": 3_500}),
@@ -17462,10 +17686,11 @@ fn (url: Str, wait: Int): Int {
         )
         .await;
         result.unwrap();
+        assert_eq!(ends, succeeded());
         assert!(elapsed >= secs(3.5), "{elapsed:?}");
 
         // `timeout: 60` above a 3-second cap ends at the cap, and says so.
-        let (result, elapsed) = run(
+        let (result, elapsed, ends) = run(
             "timeout-test:greedy",
             ("::timeout-test", "greedy"),
             val!({"url": slow_server.clone(), "wait": 30_000}),
@@ -17473,15 +17698,14 @@ fn (url: Str, wait: Int): Int {
             None,
         )
         .await;
-        assert_eq!(
-            result.unwrap_err(),
-            "Run timed out after 3 seconds (its timeout of 60 seconds is capped by worker.max-run-timeout)"
-        );
+        let capped = "Run timed out after 3 seconds (its timeout of 60 seconds is capped by worker.max-run-timeout)";
+        assert_eq!(result.unwrap_err(), capped);
+        assert_eq!(ends, failed(capped));
         assert!(elapsed >= secs(3.0) && elapsed < secs(10.0), "{elapsed:?}");
 
         // A call takes the called function's timeout, not the generic
         // call handler's default.
-        let (result, elapsed) = run(
+        let (result, elapsed, ends) = run(
             "hot:call",
             ("::hot::lang", "call-event-handler"),
             val!({"fn": "::timeout-test/called", "args": [slow_server.clone(), 3_500]}),
@@ -17490,6 +17714,7 @@ fn (url: Str, wait: Int): Int {
         )
         .await;
         result.unwrap();
+        assert_eq!(ends, succeeded());
         assert!(elapsed >= secs(3.5), "{elapsed:?}");
 
         // A run whose worker loses its claim on the event stops at once,
@@ -17506,7 +17731,7 @@ fn (url: Str, wait: Int): Int {
                 tokio::time::Instant::now(),
             )
         });
-        let (result, elapsed) = run(
+        let (result, elapsed, ends) = run(
             "timeout-test:patient",
             ("::timeout-test", "patient"),
             val!({"url": slow_server.clone(), "wait": 30_000}),
@@ -17518,6 +17743,7 @@ fn (url: Str, wait: Int): Int {
             result.unwrap_err(),
             "Run stopped: another worker took over its event"
         );
+        assert_eq!(ends, vec![], "the other worker records its end");
         assert!(elapsed >= secs(1.0) && elapsed < secs(10.0), "{elapsed:?}");
         assert_eq!(lose_claim.await.unwrap(), Some(ClaimLoss::Lost));
 

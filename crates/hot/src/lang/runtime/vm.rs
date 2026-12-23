@@ -2501,7 +2501,24 @@ impl VirtualMachine {
         if self.is_cancellation_requested() {
             return Err(VmError::runtime("Execution cancelled".to_string()));
         }
-        Ok(())
+        self.check_not_cut_off()
+    }
+
+    /// `Err` once one of the run's waits was cut short by its deadline or a
+    /// cancel (see `RunDeadline`): the program must not go on, or end, with
+    /// what it made of the missing answer.
+    pub(crate) fn check_not_cut_off(&self) -> VmResult<()> {
+        use crate::lang::event::CutOff;
+        let cut_off = self
+            .execution_context
+            .as_ref()
+            .and_then(|context| context.deadline_at.as_ref())
+            .and_then(|deadline| deadline.cut_off());
+        match cut_off {
+            None => Ok(()),
+            Some(CutOff::Cancelled) => Err(VmError::runtime("Execution cancelled".to_string())),
+            Some(CutOff::TimedOut) => Err(VmError::runtime("Execution timed out".to_string())),
+        }
     }
 
     #[inline]

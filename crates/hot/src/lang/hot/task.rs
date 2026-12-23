@@ -894,13 +894,8 @@ pub fn await_task(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     // Capture the cancellation token so the poll loop can release the blocking
     // VM thread promptly on worker shutdown or run timeout instead of pinning it
     // for up to the task's (potentially 24h) timeout.
-    let cancel_token = vm.external_cancel_token();
-    let is_cancelled = move || {
-        cancel_token
-            .as_ref()
-            .map(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(false)
-    };
+    let io = super::native_io::current();
+    let is_cancelled = move || io.cancelled();
 
     let task = tokio::runtime::Handle::current().block_on(async {
         const MAX_TIMEOUT_MS: i64 = 24 * 60 * 60 * 1000; // 24 hours

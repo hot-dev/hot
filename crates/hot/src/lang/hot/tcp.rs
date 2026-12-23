@@ -172,6 +172,8 @@ where
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
+            // Asking the I/O scope too marks the run as cut off.
+            super::native_io::current().cancelled();
             return Err(err_val(format!("{fn_name}: operation cancelled")));
         }
         let poll = tokio::time::Instant::now() + Duration::from_millis(25);
