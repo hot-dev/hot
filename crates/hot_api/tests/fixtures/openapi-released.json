@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "3.0.27"
+    "version": "3.0.28"
   },
   "paths": {
     "/status": {
@@ -2366,6 +2366,7 @@
         "tags": [
           "Projects"
         ],
+        "description": "Create a project. Idempotent by name: an existing project with the name is returned unchanged with status 200, even when it is inactive.",
         "operationId": "create_project_doc",
         "requestBody": {
           "content": {
@@ -2378,6 +2379,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "Existing project with that name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_ProjectResponse"
+                }
+              }
+            }
+          },
           "201": {
             "description": "Created project",
             "content": {
@@ -3344,7 +3355,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "running|succeeded|failed|cancelled",
+            "description": "running|succeeded|failed|cancelled|pending_retry; any other value answers 400",
             "required": false,
             "schema": {
               "type": "string"
@@ -3353,7 +3364,7 @@
           {
             "name": "type",
             "in": "query",
-            "description": "call|event|schedule|run|eval|repl",
+            "description": "call|event|schedule|run|eval|repl; any other value answers 400",
             "required": false,
             "schema": {
               "type": "string"
@@ -3362,7 +3373,7 @@
           {
             "name": "time_range",
             "in": "query",
-            "description": "ISO 8601 duration, e.g. P7D",
+            "description": "ISO 8601 duration of at most 10 years, e.g. P7D or PT1H, or `all`; any other value answers 400",
             "required": false,
             "schema": {
               "type": "string"
@@ -4055,6 +4066,7 @@
         "tags": [
           "Streams"
         ],
+        "description": "Publish an event and stream what it starts. With an `event_id`, sending the same request again publishes nothing new and subscribes to the first one's stream; the same `event_id` with a different event answers 409 `event_id_conflict`.",
         "operationId": "subscribe_with_event_doc",
         "parameters": [
           {
@@ -4089,7 +4101,7 @@
             }
           },
           "500": {
-            "description": "If error.event_id is present, delivery is uncertain. Retry POST /v1/events with that event_id and the same payload to avoid starting a second event, then subscribe to the returned stream_id.",
+            "description": "If error.event_id is present, delivery is uncertain. Send the request again with that event_id and the same payload to avoid starting a second event.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4395,7 +4407,7 @@
           },
           "request_id": {
             "type": "string",
-            "format": "uuid"
+            "description": "The request's ID, as in the `x-request-id` response header and the\nserver's logs. A UUID unless the caller sent its own `x-request-id`."
           },
           "retry_after": {
             "type": [
@@ -6440,7 +6452,7 @@
                   "null"
                 ],
                 "format": "uuid",
-                "description": "If activation triggered a redeploy of the latest build, this is its id.\n`None` when deactivating, or when the project has no builds yet."
+                "description": "If activation triggered a redeploy of the latest build, this is its id.\n`null` when deactivating, or when the project has no builds yet."
               }
             }
           },
@@ -6661,7 +6673,8 @@
               "running",
               "succeeded",
               "failed",
-              "cancelled"
+              "cancelled",
+              "pending_retry"
             ],
             "properties": {
               "cancelled": {
@@ -6671,6 +6684,11 @@
               "failed": {
                 "type": "integer",
                 "format": "int64"
+              },
+              "pending_retry": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Failed attempts waiting for their scheduled retry."
               },
               "running": {
                 "type": "integer",
@@ -7278,7 +7296,8 @@
             "description": "Optional; never later than the issuing key's expiry."
           },
           "permissions": {}
-        }
+        },
+        "additionalProperties": false
       },
       "CreateContextVariableRequest": {
         "type": "object",
@@ -7416,7 +7435,8 @@
           "permissions": {
             "description": "Permissions map: resource URN -> action array"
           }
-        }
+        },
+        "additionalProperties": false
       },
       "CreateSessionRequest": {
         "type": "object",
@@ -7438,7 +7458,8 @@
           "permissions": {
             "description": "Permissions map: resource URN -> action array"
           }
-        }
+        },
+        "additionalProperties": false
       },
       "DnsRecord": {
         "type": "object",
@@ -8507,7 +8528,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "If activation triggered a redeploy of the latest build, this is its id.\n`None` when deactivating, or when the project has no builds yet."
+            "description": "If activation triggered a redeploy of the latest build, this is its id.\n`null` when deactivating, or when the project has no builds yet."
           }
         }
       },
@@ -8584,7 +8605,7 @@
         "properties": {
           "request_id": {
             "type": "string",
-            "format": "uuid"
+            "description": "The request's ID, as in the `x-request-id` response header and the\nserver's logs. A UUID unless the caller sent its own `x-request-id`."
           },
           "timestamp": {
             "type": "string",
@@ -8629,7 +8650,8 @@
             "format": "int64",
             "description": "Seconds the previous secret keeps working (default 86400, maximum 604800).\n0 stops it now, and ends a running overlap."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "RunEvent": {
         "oneOf": [
@@ -8749,7 +8771,8 @@
           "running",
           "succeeded",
           "failed",
-          "cancelled"
+          "cancelled",
+          "pending_retry"
         ],
         "properties": {
           "cancelled": {
@@ -8759,6 +8782,11 @@
           "failed": {
             "type": "integer",
             "format": "int64"
+          },
+          "pending_retry": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Failed attempts waiting for their scheduled retry."
           },
           "running": {
             "type": "integer",
@@ -9108,6 +9136,14 @@
           "event_data": {
             "description": "The event data payload"
           },
+          "event_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Optional id for this event, which makes the request safe to send again,\nas on `POST /v1/events`. A second request with the same id, `event_type`,\n`event_data` and `stream_id` publishes nothing new: it subscribes to the\nfirst one's stream and reports the runs already there. `stream:data` sent\nwhile no one was connected is not repeated."
+          },
           "event_type": {
             "type": "string",
             "description": "The event type to publish"
@@ -9250,7 +9286,8 @@
           "permissions": {
             "description": "New grants; they must fit inside the caller's own."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "UpdateContextVariableRequest": {
         "type": "object",
@@ -9262,7 +9299,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Omit to keep the current description, or send `null` to clear it."
           },
           "value": {
             "type": "string"
@@ -9296,9 +9334,10 @@
         "type": "object",
         "properties": {
           "metadata": {
-            "description": "Updated metadata (replaces existing metadata entirely)"
+            "description": "New metadata, which replaces the existing metadata entirely. Omit it to\nkeep the current metadata, or send `null` to clear it."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "UploadBuildMultipart": {
         "type": "object",

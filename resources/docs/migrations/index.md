@@ -36,6 +36,31 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.27 to 3.0.28 {#upgrading-from-3-0-27-to-3-0-28}
+
+**No database migrations.** 3.0.28 runs on a 3.0.27 database as is. Replace the binaries and restart.
+
+The [3.0.28 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.28) list every change.
+
+**What to check in your schedules:**
+
+- **Cron expressions with a mistake in them.** An empty list entry (`0 0 5, * *`), text after `W` (`0 0 15W5 * *`) and joined names (`0 0 * * SUN6`) are now errors. Until now they ran at times nobody wrote: `SUN6` ran on Saturdays. Run `hot check` with 3.0.28 on every project that has schedules, before you upgrade the scheduler. It reports each one as `invalid-schedule`.
+- **Schedules that are already deployed.** One that 3.0.28 can't read stops running when the scheduler restarts. The project's other schedules keep running. The scheduler logs `SCHEDULER failed to add job for schedule` with the function and the expression. Correct the schedule and deploy the project again.
+- **Steps in the year field.** `*/2` in the seventh field now means even years. It meant odd years. `hot check` accepts both, so look for these yourself. For odd years, write `1971-5000/2`.
+
+**What to check in your API clients:**
+
+- **Unknown fields.** Creating or changing a session, service key or API key with a field Hot doesn't know is a `422`. It was ignored.
+- **`GET /v1/runs` filters.** A `status`, `type` or `time_range` that Hot can't read is a `400`.
+- **`POST /v1/projects` for a name that exists** returns `200` with the project unchanged. It returned `201`, and marked an inactive project active. Use the activate route, or deploy a build, to bring one back.
+- **Build uploads you make without the CLI.** `hash` must be the file's SHA-256 or the `bundle_hash` in its manifest. Reusing a `build_id` for a different build is a `409`. Deploying a build whose bundle is gone is a `404`, not a `400`.
+- **Keys with `read` on an event type,** such as `event:user:*`. They can read matching events and their runs, results included, as they could before. The docs said this did nothing, so check that each key should have it.
+- **Subscriptions.** Retry on a `503`. It means the rate limiter or database is unavailable, and its code is now `service_unavailable`. Hot used to answer `429`, or a `503` with the code `forbidden`.
+
+**What to check in your code:**
+
+- `ZonedDateTime` rejects the calendar name `islamic`. Write `islamic-civil`, `islamic-tbla` or `islamic-umalqura`.
+
 ## Upgrading from Hot 3.0.26 to 3.0.27 {#upgrading-from-3-0-26-to-3-0-27}
 
 **No database migrations.** 3.0.27 runs on a 3.0.26 database as is. Replace the binaries and restart.
