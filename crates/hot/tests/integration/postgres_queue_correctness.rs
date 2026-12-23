@@ -1305,7 +1305,7 @@ async fn postgres_unstarted_and_earlier_delivery_runs_settle() {
 
 #[tokio::test]
 async fn postgres_run_listing_narrows_by_project_stream_and_function() {
-    use hot::db::run::{Run, RunScope, RunType, UnstartedRun};
+    use hot::db::run::{Run, RunScope, RunStatus, RunType, UnstartedRun};
 
     let _schema_guard = POSTGRES_SCHEMA_TEST_LOCK.lock().await;
     let Some((db, schema)) = postgres_db().await else {
@@ -1445,6 +1445,61 @@ async fn postgres_run_listing_narrows_by_project_stream_and_function() {
     );
     assert_eq!(listed(function("::demo/direct")).await, vec![direct]);
     assert_eq!(listed(function("::demo/none")).await, Vec::<Uuid>::new());
+
+    // Status and type names filter on the run's own IDs, so the IDs in the code
+    // must be the database's.
+    let stored: Vec<(i16, String)> = sqlx::query_as("SELECT status_id, status FROM hot.run_status")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 5);
+    for (id, name) in stored {
+        assert_eq!(name.parse::<RunStatus>().unwrap().as_id(), id);
+    }
+    let stored: Vec<(i16, String)> =
+        sqlx::query_as("SELECT run_type_id, run_type FROM hot.run_type")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 7);
+    for (id, name) in stored {
+        assert_eq!(name.parse::<RunType>().unwrap().as_id(), id);
+    }
+    Run::fail_run(&db, &direct, "boom").await.unwrap();
+    for (statuses, types, search, kept) in [
+        (&["failed"][..], None, None, vec![direct]),
+        (&["failed"], Some(&["event"][..]), None, vec![]),
+        (
+            &["failed"],
+            Some(&["call", "bogus"]),
+            Some("call"),
+            vec![direct],
+        ),
+        (&["bogus"], None, None, vec![]),
+    ] {
+        let env = &data.env_id;
+        let scope = RunScope::default();
+        let runs = Run::get_filtered_runs_by_env(
+            &db,
+            env,
+            Some(statuses),
+            types,
+            None,
+            scope,
+            search,
+            Some(50),
+            None,
+        )
+        .await
+        .unwrap();
+        let count =
+            Run::get_filtered_count_by_env(&db, env, Some(statuses), types, None, scope, search)
+                .await
+                .unwrap();
+        assert_eq!(count, kept.len() as i64, "{statuses:?} {types:?}");
+        let ids: Vec<Uuid> = runs.into_iter().map(|run| run.run_id).collect();
+        assert_eq!(ids, kept, "{statuses:?} {types:?}");
+    }
     assert_eq!(
         listed(RunScope {
             project_id: Some(&data.project_id),
