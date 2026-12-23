@@ -12,9 +12,9 @@ use futures::stream::Stream;
 use hot::blob::BlobStore;
 use hot::db::{
     api_key::ApiKey,
-    run::{Run, RunScope},
+    run::{Run, RunError, RunScope, RunStatus, RunType, RunVersion},
 };
-use hot::time_range::parse_time_range_cutoff;
+use hot::time_range::TimeRange;
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use utoipa::ToSchema;
@@ -33,9 +33,9 @@ pub enum RunEvent {
     RunUpdate { run: RunResponse },
 }
 
-fn run_error(error: hot::db::run::RunError) -> (StatusCode, Json<ApiErrorResponse>) {
+fn run_error(error: RunError) -> (StatusCode, Json<ApiErrorResponse>) {
     match error {
-        hot::db::run::RunError::NotFound => (
+        RunError::NotFound => (
             StatusCode::NOT_FOUND,
             Json(ApiErrorResponse::not_found("Run")),
         ),
@@ -103,13 +103,65 @@ pub struct RunFilters {
     pub limit: i64,
     #[serde(default, deserialize_with = "deserialize_clamped_offset")]
     pub offset: i64,
-    pub status: Option<String>, // running|succeeded|failed|cancelled
+    pub status: Option<String>, // running|succeeded|failed|cancelled|pending_retry
     #[serde(rename = "type")]
     pub run_type: Option<String>, // call|event|schedule|run|eval|repl
-    pub time_range: Option<String>, // P7D|P30D (ISO 8601 duration)
+    pub time_range: Option<String>, // P7D|PT1H (ISO 8601 duration)|all
     pub project_id: Option<Uuid>,
     pub stream_id: Option<Uuid>,
     pub function: Option<String>, // whole name, e.g. ::myapp::orders/on-placed
+}
+
+fn bad_filter(message: &str) -> (StatusCode, Json<ApiErrorResponse>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiErrorResponse::bad_request(message)),
+    )
+}
+
+/// The status, type and start-time filters, when each is one this endpoint
+/// knows. A value it doesn't know is refused: dropping the filter would answer
+/// with runs the caller asked to leave out, and matching nothing would look
+/// like there were none.
+type CheckedFilters = (
+    Option<RunStatus>,
+    Option<RunType>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+fn check_filters(
+    filters: &RunFilters,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<CheckedFilters, (StatusCode, Json<ApiErrorResponse>)> {
+    let status = filters
+        .status
+        .as_deref()
+        .map(str::parse::<RunStatus>)
+        .transpose()
+        .map_err(|_| {
+            bad_filter(
+                "status must be one of running, succeeded, failed, cancelled or pending_retry",
+            )
+        })?;
+    // `task` is a run type, though this list leaves task runs out.
+    let run_type = filters
+        .run_type
+        .as_deref()
+        .map(str::parse::<RunType>)
+        .transpose()
+        .map_err(|_| bad_filter("type must be one of call, event, schedule, run, eval or repl"))?;
+    let since = match filters.time_range.as_deref() {
+        None | Some("" | "all") => None,
+        Some(value) => {
+            let range = TimeRange::parse(value).map_err(|_| {
+                bad_filter(
+                    "time_range must be an ISO 8601 duration of at most 10 years, such as P7D or PT1H, or all",
+                )
+            })?;
+            Some(range.cutoff(now))
+        }
+    };
+    Ok((status, run_type, since))
 }
 
 pub async fn list_runs(
@@ -122,11 +174,9 @@ pub async fn list_runs(
     super::require_api_key(&auth, "Only API keys can list runs.")?;
     let blob_store = blob_store_from_ext(blob_store);
 
-    // Parse filters into arrays
-    let statuses: Option<Vec<&str>> = filters.status.as_ref().map(|s| vec![s.as_str()]);
-    let run_types: Option<Vec<&str>> = filters.run_type.as_ref().map(|t| vec![t.as_str()]);
-    let time_range_cutoff =
-        parse_time_range_cutoff(filters.time_range.as_deref(), chrono::Utc::now());
+    let (status, run_type, time_range_cutoff) = check_filters(&filters, chrono::Utc::now())?;
+    let statuses: Option<Vec<&str>> = status.map(|s| vec![s.as_str()]);
+    let run_types: Option<Vec<&str>> = run_type.map(|t| vec![t.as_str()]);
     let scope = RunScope {
         project_id: filters.project_id.as_ref(),
         stream_id: filters.stream_id.as_ref(),
@@ -236,7 +286,7 @@ pub async fn subscribe_to_run(
         .await
         .map_err(|exceeded| {
             (
-                StatusCode::TOO_MANY_REQUESTS,
+                exceeded.status_code(),
                 Json(rate_limit::rate_limit_error_body(exceeded)),
             )
         })?;
@@ -245,15 +295,7 @@ pub async fn subscribe_to_run(
     let blob_store_clone = blob_store.clone();
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
         .await
-        .map_err(|status| {
-            (
-                status,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Environment is not admitting requests",
-                )),
-            )
-        })?;
+        .map_err(super::environment_unavailable)?;
     let stream_auth = auth.clone();
     let guard_permissions = vec![(format!("run:{}", run_id), "read".into())];
     let stream_db = db.clone();
@@ -272,22 +314,14 @@ pub async fn subscribe_to_run(
                 break;
             }
 
-            let next = loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                match Run::get_run(&db_clone, &run_id).await {
-                    Ok(candidate)
-                        if candidate.status_id != run.status_id
-                            || candidate.stop_time != run.stop_time
-                            || candidate.result != run.result
-                            || candidate.retry_attempt != run.retry_attempt
-                            || candidate.next_retry_at != run.next_retry_at => break Some(candidate),
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%run_id, %error, "run subscription polling failed");
-                        break None;
-                    }
+            let seen = RunVersion::from(&run);
+            let next = super::next_snapshot("run", run_id, || async {
+                if Run::get_version(&db_clone, &run_id).await? == seen {
+                    return Ok(None);
                 }
-            };
+                Run::get_run(&db_clone, &run_id).await.map(Some)
+            }, |error| matches!(error, RunError::NotFound))
+            .await;
             let Some(next) = next else { break; };
             run = next;
         }
@@ -314,58 +348,16 @@ pub async fn get_run_stats(
 ) -> Result<Json<ApiResponse<RunStatsResponse>>, (StatusCode, Json<ApiErrorResponse>)> {
     super::require_api_key(&auth, "Only API keys can read run stats.")?;
 
-    use hot::db::run::RunStatus;
-
-    let total = Run::get_count_by_env(&db, &api_key.env_id)
+    let counts = Run::get_all_status_counts_by_env(&db, &api_key.env_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
-
-    let running = Run::get_count_by_status_and_env(&db, &RunStatus::Running, &api_key.env_id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
-
-    let succeeded = Run::get_count_by_status_and_env(&db, &RunStatus::Succeeded, &api_key.env_id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
-
-    let failed = Run::get_count_by_status_and_env(&db, &RunStatus::Failed, &api_key.env_id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
-
-    let cancelled = Run::get_count_by_status_and_env(&db, &RunStatus::Cancelled, &api_key.env_id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
+        .map_err(run_error)?;
 
     Ok(Json(ApiResponse::new(RunStatsResponse {
-        total_runs: total,
-        running,
-        succeeded,
-        failed,
-        cancelled,
+        total_runs: counts.total,
+        running: counts.running,
+        succeeded: counts.succeeded,
+        failed: counts.failed,
+        cancelled: counts.cancelled,
+        pending_retry: counts.pending_retry,
     })))
 }

@@ -10,6 +10,8 @@ pub mod rate_limit;
 pub mod server;
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
 mod cross_instance_tests;
 
 use hot::db::DatabasePool;

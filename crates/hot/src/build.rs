@@ -1768,6 +1768,66 @@ pub async fn load_build_manifest_data_from_path(
     load_build_manifest_data(db, build_id, env_id, &manifest_zip).await
 }
 
+/// Whether `hash` belongs to the bundle zip at `build_path`: the content hash
+/// in its manifest, which `hot deploy` sends, or the SHA-256 of the zip itself,
+/// with or without a `sha256:` prefix. None when it is neither and the manifest,
+/// from an older Hot, records no hash to hold it to.
+pub fn bundle_hash_matches(
+    build_path: &std::path::Path,
+    hash: &str,
+) -> Result<Option<bool>, String> {
+    use sha2::Digest;
+
+    let recorded = recorded_bundle_hash(build_path)?;
+    if recorded.as_deref() == Some(hash) {
+        return Ok(Some(true));
+    }
+    let mut file = std::fs::File::open(build_path)
+        .map_err(|e| format!("Failed to open staged build zip: {}", e))?;
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut buffer)
+            .map_err(|e| format!("Failed to read build zip: {}", e))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    let sha256 = hex::encode(digest.finalize());
+    if sha256.eq_ignore_ascii_case(hash.strip_prefix("sha256:").unwrap_or(hash)) {
+        return Ok(Some(true));
+    }
+    Ok(recorded.map(|_| false))
+}
+
+/// The content hash a bundle's manifest records. It covers the bundled files,
+/// not the zip's own bytes.
+fn recorded_bundle_hash(build_path: &std::path::Path) -> Result<Option<String>, String> {
+    let file = std::fs::File::open(build_path)
+        .map_err(|e| format!("Failed to open staged build zip: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Failed to read build zip: {}", e))?;
+    let manifest_file = archive
+        .by_name("manifest.hot")
+        .map_err(|_| "Build does not contain manifest.hot".to_string())?;
+    let crate::val::Val::Map(manifest) = crate::bundle::read_manifest_data(manifest_file)? else {
+        return Err("Manifest is not a map".to_string());
+    };
+    Ok(manifest.iter().find_map(|(key, bundle)| {
+        let (crate::val::Val::Str(key), crate::val::Val::Map(bundle)) = (key, bundle) else {
+            return None;
+        };
+        if !key.starts_with("hot.bundle.") {
+            return None;
+        }
+        match bundle.get(&crate::val::Val::from("bundle_hash")) {
+            Some(crate::val::Val::Str(hash)) if !hash.is_empty() => Some(hash.to_string()),
+            _ => None,
+        }
+    }))
+}
+
 /// Why this runtime can't run the build in `build_data` when a newer runtime
 /// of the same major version could, such as a worker a rolling deploy is
 /// starting. None when this runtime can run it, or when no runtime of its

@@ -330,10 +330,7 @@ pub async fn create_domain(
         StatusCode::CREATED,
         Json(ApiResponse {
             data: response,
-            meta: ResponseMeta {
-                request_id: Uuid::new_v4(),
-                timestamp: chrono::Utc::now(),
-            },
+            meta: ResponseMeta::new(),
         }),
     ))
 }
@@ -403,10 +400,7 @@ pub async fn get_domain(
 
     Ok(Json(ApiResponse {
         data: domain_to_response(&domain),
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 
@@ -451,10 +445,7 @@ pub async fn verify_domain(
                 status: DomainStatus::Active,
                 message: "Domain is active and serving traffic.".to_string(),
             },
-            meta: ResponseMeta {
-                request_id: Uuid::new_v4(),
-                timestamp: chrono::Utc::now(),
-            },
+            meta: ResponseMeta::new(),
         }));
     }
 
@@ -476,10 +467,7 @@ pub async fn verify_domain(
                             status: DomainStatus::Validated,
                             message: "Certificate validated! Domain routing will be provisioned automatically.".to_string(),
                         },
-                        meta: ResponseMeta {
-                            request_id: Uuid::new_v4(),
-                            timestamp: chrono::Utc::now(),
-                        },
+                        meta: ResponseMeta::new(),
                     }));
             }
             Ok(false) => {
@@ -504,10 +492,7 @@ pub async fn verify_domain(
                         status: DomainStatus::PendingValidation,
                         message: msg,
                     },
-                    meta: ResponseMeta {
-                        request_id: Uuid::new_v4(),
-                        timestamp: chrono::Utc::now(),
-                    },
+                    meta: ResponseMeta::new(),
                 }));
             }
             Err(e) => {
@@ -552,10 +537,7 @@ pub async fn verify_domain(
                 DomainStatus::PendingDeletion => "Domain is being deleted.".to_string(),
             },
         },
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 

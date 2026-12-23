@@ -802,6 +802,7 @@ async fn env_key_response(
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateApiKeyRequest {
     pub description: String,
     pub permissions: serde_json::Value,
@@ -1062,6 +1063,7 @@ pub async fn get_api_key(
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateApiKeyRequest {
     /// New grants; they must fit inside the caller's own.
     pub permissions: serde_json::Value,
@@ -1178,6 +1180,7 @@ pub async fn revoke_api_key(
 }
 
 #[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RotateApiKeyRequest {
     /// Seconds the previous secret keeps working (default 86400, maximum 604800).
     /// 0 stops it now, and ends a running overlap.

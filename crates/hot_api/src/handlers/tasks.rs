@@ -8,7 +8,7 @@ use axum::{
 };
 use futures::stream::Stream;
 use hot::blob::BlobStore;
-use hot::db::{task::Task, task::TaskError};
+use hot::db::task::{Task, TaskError, TaskVersion};
 use hot::permission::actions;
 use serde::Serialize;
 use std::{convert::Infallible, sync::Arc, time::Duration};
@@ -130,7 +130,7 @@ pub async fn subscribe_to_task(
         .await
         .map_err(|exceeded| {
             (
-                StatusCode::TOO_MANY_REQUESTS,
+                exceeded.status_code(),
                 Json(rate_limit::rate_limit_error_body(exceeded)),
             )
         })?;
@@ -139,15 +139,7 @@ pub async fn subscribe_to_task(
     let blob_store_clone = blob_store.clone();
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
         .await
-        .map_err(|status| {
-            (
-                status,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Environment is not admitting requests",
-                )),
-            )
-        })?;
+        .map_err(super::environment_unavailable)?;
     let stream_auth = auth.clone();
     let guard_permissions = vec![(format!("stream:{}", initial.stream_id), "read".into())];
     let stream_db = db.clone();
@@ -166,25 +158,14 @@ pub async fn subscribe_to_task(
                 break;
             }
 
-            let next = loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                match Task::get(&db_clone, &task_id).await {
-                    Ok(candidate)
-                        if candidate.task_status_id != task.task_status_id
-                            || candidate.run_id != task.run_id
-                            || candidate.start_time != task.start_time
-                            || candidate.stop_time != task.stop_time
-                            || candidate.duration_ms != task.duration_ms
-                            || candidate.result != task.result
-                            || candidate.retry_attempt != task.retry_attempt
-                            || candidate.next_retry_at != task.next_retry_at => break Some(candidate),
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%task_id, %error, "task subscription polling failed");
-                        break None;
-                    }
+            let seen = TaskVersion::from(&task);
+            let next = super::next_snapshot("task", task_id, || async {
+                if Task::get_version(&db_clone, &task_id).await? == seen {
+                    return Ok(None);
                 }
-            };
+                Task::get(&db_clone, &task_id).await.map(Some)
+            }, |error| matches!(error, TaskError::NotFound))
+            .await;
             let Some(next) = next else { break; };
             task = next;
         }

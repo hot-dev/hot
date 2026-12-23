@@ -1,9 +1,30 @@
 //! SQLite connection tuning and periodic maintenance (WAL checkpoint, incremental vacuum).
 
 use crate::val::Val;
+use chrono::{DateTime, Utc};
 use sqlx::Row;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Executor, SqlitePool};
+
+/// SQL for "`column` is at or after a cutoff". Bind [`since_binds`] for its two
+/// placeholders.
+///
+/// SQLite timestamp columns hold text in two shapes: `YYYY-MM-DD HH:MM:SS` from
+/// a `CURRENT_TIMESTAMP` default and RFC 3339 with a `T` from an explicit bind.
+/// Compared as text, a `T` row sorts after every space-separated time on its
+/// day, so the exact cutoff goes through `julianday`. The date-only bound comes
+/// first because it is correct for both shapes as text and can use an index.
+pub(crate) fn since_clause(column: &str) -> String {
+    format!("{column} >= ? AND julianday({column}) >= julianday(?)")
+}
+
+/// The date-only and exact bounds of [`since_clause`], in placeholder order.
+pub(crate) fn since_binds(cutoff: DateTime<Utc>) -> [String; 2] {
+    [
+        cutoff.format("%Y-%m-%d").to_string(),
+        cutoff.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+    ]
+}
 
 /// Tunable SQLite PRAGMA settings applied on every pool connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +230,173 @@ pub async fn run_maintenance(
 mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    /// Runs, tasks and streams of two ages on each side of a one-hour cutoff,
+    /// in both shapes their timestamps are stored in.
+    #[tokio::test]
+    async fn a_time_range_reads_both_stored_timestamp_shapes() {
+        use crate::db::{
+            agent::AgentStats,
+            run::{Run, RunScope},
+            stream::StreamSummary,
+            task::Task,
+        };
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        // Noon, so that every row and the cutoff fall on one day.
+        let noon = Utc::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc();
+        let cutoff = noon - chrono::Duration::minutes(60);
+        for table in ["run", "stream"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        for (minutes, rfc3339) in [(30, true), (30, false), (90, true), (90, false)] {
+            let at = noon - chrono::Duration::minutes(minutes);
+            let at = if rfc3339 {
+                at.to_rfc3339()
+            } else {
+                at.format("%Y-%m-%d %H:%M:%S").to_string()
+            };
+            let id = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO stream (stream_id, env_id, started_at, last_activity_at, created_at) \
+                 VALUES (?1, ?2, ?3, ?3, ?3)",
+            )
+            .bind(id)
+            .bind(data.env_id)
+            .bind(&at)
+            .execute(pool)
+            .await
+            .unwrap();
+            Run::insert_run(
+                &db,
+                &id,
+                &data.env_id,
+                &id,
+                Some(&data.build_id),
+                crate::db::run::RunType::Call.as_id(),
+                None,
+                &data.user_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE run SET start_time = ?, agent_type = '::demo/Agent' WHERE run_id = ?",
+            )
+            .bind(&at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+            Task::insert(
+                &db,
+                &id,
+                &data.env_id,
+                &id,
+                &data.build_id,
+                None,
+                "::demo/work",
+                None,
+                None,
+                "code",
+                60_000,
+                None,
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE task SET created_at = ? WHERE task_id = ?")
+                .bind(&at)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let (env, since) = (&data.env_id, Some(cutoff));
+        let scope = RunScope::default;
+        let runs =
+            Run::get_filtered_runs_by_env(&db, env, None, None, since, scope(), None, None, None);
+        assert_eq!(runs.await.unwrap().len(), 2);
+        let count = Run::get_filtered_count_by_env(&db, env, None, None, since, scope(), None);
+        assert_eq!(count.await.unwrap(), 2);
+        let charts = [
+            Run::get_run_type_chart_data_with_interval_filters(&db, env, since, "day", &["call"])
+                .await
+                .unwrap(),
+            Run::get_run_status_chart_data_with_interval_filters(
+                &db,
+                env,
+                since,
+                "day",
+                &["running"],
+            )
+            .await
+            .unwrap(),
+            Run::get_run_type_chart_data_with_cross_filters(
+                &db,
+                env,
+                None,
+                since,
+                "day",
+                &["call"],
+                &["running"],
+            )
+            .await
+            .unwrap(),
+            Run::get_run_status_chart_data_with_cross_filters(
+                &db,
+                env,
+                None,
+                since,
+                "day",
+                &["running"],
+                &["call"],
+            )
+            .await
+            .unwrap(),
+        ];
+        for chart in charts {
+            let total: i64 = chart.values().flat_map(|counts| counts.values()).sum();
+            assert_eq!(total, 2, "{chart:?}");
+        }
+        let streams =
+            StreamSummary::get_streams_by_env_filtered(&db, env, None, since, None, None, None);
+        assert_eq!(streams.await.unwrap().len(), 2);
+        let count = StreamSummary::get_count_by_env_filtered(&db, env, None, since, None);
+        assert_eq!(count.await.unwrap(), 2);
+        let tasks = Task::get_filtered_by_env(&db, env, None, None, since, None, 10, 0);
+        assert_eq!(tasks.await.unwrap().len(), 2);
+        let count = Task::get_filtered_count_by_env(&db, env, None, None, since, None);
+        assert_eq!(count.await.unwrap(), 2);
+
+        sqlx::query(
+            "INSERT INTO agent (agent_id, build_id, env_id, type_name, namespace) \
+             VALUES (?, ?, ?, 'Agent', '::demo')",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(data.build_id)
+        .bind(data.env_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE build SET deployed = 1, runtime_status = 'ready' WHERE build_id = ?")
+            .bind(data.build_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let health = AgentStats::get_per_agent_health(&db, env, since, None).await;
+        assert_eq!(health.unwrap()[0].total_runs, 2);
+    }
 
     #[test]
     fn test_from_conf_defaults() {

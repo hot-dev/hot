@@ -211,15 +211,7 @@ pub async fn subscribe_to_env(
     // Create the SSE stream with push from pub/sub
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
         .await
-        .map_err(|status| {
-            (
-                status,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Environment is not admitting requests",
-                )),
-            )
-        })?;
+        .map_err(super::environment_unavailable)?;
     let stream_auth = auth.clone();
     let guard_permissions = vec![(format!("env:{}", env_id), "read".into())];
     let stream_db = db.clone();

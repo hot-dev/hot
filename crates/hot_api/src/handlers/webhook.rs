@@ -454,15 +454,7 @@ async fn webhook_handler_inner(
     let ctx = source.resolve(&routing_db, endpoint_path.clone()).await?;
     let scope = crate::auth::runtime_database_scope(db, ctx.env.env_id)
         .await
-        .map_err(|status| {
-            (
-                status,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Environment is not admitting requests",
-                )),
-            )
-        })?;
+        .map_err(super::environment_unavailable)?;
     let scoped_db = Arc::new(db.with_scope(scope));
     let db = &scoped_db;
 

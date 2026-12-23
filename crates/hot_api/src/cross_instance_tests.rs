@@ -39,6 +39,7 @@ use hot::stream::{
 use hot::val::Val;
 use privileged_fixture::{PrivilegedDb, TestResult};
 use serde_json::{Value, json};
+use sha2::Digest;
 use sse_reader::SseReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -439,10 +440,118 @@ async fn stream_subscription_body(fx: &Fixture) -> TestResult {
     Ok(())
 }
 
+/// `subscribe-with-event` sent again to another instance with its `event_id`
+/// joins the first request's stream and publishes nothing new.
+#[tokio::test]
+async fn a_resent_subscription_joins_its_stream_on_another_instance() -> TestResult {
+    with_fixture!(resent_subscription_body)
+}
+
+async fn resent_subscription_body(fx: &Fixture) -> TestResult {
+    let body =
+        json!({"event_id": Uuid::now_v7(), "event_type": "order:created", "event_data": {"n": 1}});
+    let mut published = Vec::new();
+    for app in [fx.instance().await, fx.instance().await] {
+        let mut subscribe = request(
+            "POST",
+            "/v1/streams/subscribe-with-event",
+            Some(&fx.api_key),
+            Body::from(body.to_string()),
+        );
+        subscribe
+            .headers_mut()
+            .insert("content-type", "application/json".parse()?);
+        let mut events = SseReader::new(send(&app, subscribe).await);
+        published.push(serde_json::from_str::<Value>(
+            &events.next("event:published").await,
+        )?);
+    }
+    assert_eq!(published[0], published[1]);
+    assert_eq!(published[0]["event_id"], body["event_id"]);
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hot.event WHERE env_id = $1")
+        .bind(fx.data.env_id)
+        .fetch_one(&fx.postgres.admin)
+        .await?;
+    assert_eq!(stored, 1);
+    Ok(())
+}
+
+/// Run and task subscriptions report a change another process wrote, and the
+/// run statistics count it.
+#[tokio::test]
+async fn run_and_task_subscriptions_see_another_process_finish() -> TestResult {
+    with_fixture!(durable_subscriptions_body)
+}
+
+async fn durable_subscriptions_body(fx: &Fixture) -> TestResult {
+    let app = fx.instance().await;
+    let admin = &fx.postgres.admin;
+    let task_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO hot.task (task_id, env_id, stream_id, build_id, task_status_id, \
+         function_name, task_type, timeout_ms) \
+         VALUES ($1, $2, $3, $4, (SELECT task_status_id FROM hot.task_status WHERE name = 'running'), \
+         '::demo/work', 'code', 60000)",
+    )
+    .bind(task_id)
+    .bind(fx.data.env_id)
+    .bind(fx.data.stream_id)
+    .bind(fx.data.build_id)
+    .execute(admin)
+    .await?;
+    sqlx::query(
+        "UPDATE hot.run SET stop_time = NULL, \
+         status_id = (SELECT status_id FROM hot.run_status WHERE status = 'running') WHERE run_id = $1",
+    )
+    .bind(fx.data.run_id)
+    .execute(admin)
+    .await?;
+
+    let open = async |path: String| {
+        SseReader::new(
+            send(
+                &app,
+                request("GET", &path, Some(&fx.api_key), Body::empty()),
+            )
+            .await,
+        )
+    };
+    let mut run = open(format!("/v1/runs/{}/subscribe", fx.data.run_id)).await;
+    let mut task = open(format!("/v1/tasks/{task_id}/subscribe")).await;
+    let status = |event: String, kind: &str| {
+        serde_json::from_str::<Value>(&event).unwrap()[kind]["status"].clone()
+    };
+    assert_eq!(status(run.next("run:update").await, "run"), "running");
+    assert_eq!(status(task.next("task:update").await, "task"), "running");
+
+    sqlx::query(
+        "UPDATE hot.run SET stop_time = now(), \
+         status_id = (SELECT status_id FROM hot.run_status WHERE status = 'failed') WHERE run_id = $1",
+    )
+    .bind(fx.data.run_id)
+    .execute(admin)
+    .await?;
+    sqlx::query(
+        "UPDATE hot.task SET stop_time = now(), \
+         task_status_id = (SELECT task_status_id FROM hot.task_status WHERE name = 'failed') WHERE task_id = $1",
+    )
+    .bind(task_id)
+    .execute(admin)
+    .await?;
+    assert_eq!(status(run.next("run:update").await, "run"), "failed");
+    assert_eq!(status(task.next("task:update").await, "task"), "failed");
+
+    let (code, stats) = json_call(&app, "GET", "/v1/runs/stats", &fx.api_key, None).await;
+    assert_eq!(code, StatusCode::OK, "{stats}");
+    assert_eq!(stats["data"]["failed"], 1, "{stats}");
+    assert_eq!(stats["data"]["pending_retry"], 0, "{stats}");
+    Ok(())
+}
+
 fn multipart_build(boundary: &str, build_id: Uuid, bytes: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
     for (name, value) in [
-        ("hash", "cross-instance-hash".to_string()),
+        ("hash", hex::encode(sha2::Sha256::digest(bytes))),
         ("build_id", build_id.to_string()),
     ] {
         body.extend_from_slice(
@@ -493,7 +602,7 @@ async fn builds_body(fx: &Fixture) -> TestResult {
     let a = fx.instance().await;
     let b = fx.instance().await;
     let build_id = Uuid::now_v7();
-    let bundle: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+    let bundle = crate::contract_tests::bundle(r#"{"hot.bundle.demo": {"bundle_hash": "abc"}}"#);
 
     let uploaded = upload_build(&a, fx, build_id, &bundle).await;
     assert_eq!(uploaded.status(), StatusCode::CREATED);

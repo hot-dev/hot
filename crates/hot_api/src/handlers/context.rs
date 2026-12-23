@@ -218,12 +218,13 @@ pub async fn update_context_variable(
         )
     })?;
 
-    // Update the context variable
+    // Without a `description`, keep the current one; `null` clears it.
+    let description = req.description.unwrap_or(context_var.description);
     let updated = Context::update(
         &db,
         &context_var.context_id,
         &encrypted_value,
-        req.description.as_deref(),
+        description.as_deref(),
         &api_key.created_by_user_id,
     )
     .await

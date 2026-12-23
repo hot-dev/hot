@@ -29,7 +29,9 @@ pub struct ApiErrorResponse {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ResponseMeta {
-    pub request_id: Uuid,
+    /// The request's ID, as in the `x-request-id` response header and the
+    /// server's logs. A UUID unless the caller sent its own `x-request-id`.
+    pub request_id: String,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -45,13 +47,25 @@ pub struct PaginationMeta {
 pub struct ApiError {
     pub code: String,
     pub message: String,
-    pub request_id: Uuid,
+    /// The request's ID, as in the `x-request-id` response header and the
+    /// server's logs. A UUID unless the caller sent its own `x-request-id`.
+    pub request_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<u64>,
     /// If publication could not be confirmed, retry POST /v1/events with
     /// this event_id and the original event type, data and stream.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<Uuid>,
+}
+
+/// Deserialize a field so that `null` (`Some(None)`) differs from leaving the
+/// field out (`None`, through `#[serde(default)]`).
+pub(crate) fn present<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 // ============================================================================
@@ -77,8 +91,7 @@ pub struct CreateProjectRequest {
 pub struct ProjectActivateResponse {
     pub project: ProjectResponse,
     /// If activation triggered a redeploy of the latest build, this is its id.
-    /// `None` when deactivating, or when the project has no builds yet.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `null` when deactivating, or when the project has no builds yet.
     pub redeployed_build_id: Option<Uuid>,
 }
 
@@ -157,7 +170,7 @@ pub struct CreateBuildRequest {
 pub struct UploadBuildRequest {
     // Multipart form field names
     // - file: the build zip file
-    // - hash: the build hash for validation
+    // - hash: the bundle's content hash, checked against its manifest
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -193,7 +206,10 @@ pub struct CreateContextVariableRequest {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateContextVariableRequest {
     pub value: String, // Plain text - will be encrypted
-    pub description: Option<String>,
+    /// Omit to keep the current description, or send `null` to clear it.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub description: Option<Option<String>>,
 }
 
 // ============================================================================
@@ -231,6 +247,8 @@ pub struct RunStatsResponse {
     pub succeeded: i64,
     pub failed: i64,
     pub cancelled: i64,
+    /// Failed attempts waiting for their scheduled retry.
+    pub pending_retry: i64,
 }
 
 // ============================================================================
@@ -338,7 +356,7 @@ pub struct EnvironmentResponse {
 impl ResponseMeta {
     pub fn new() -> Self {
         Self {
-            request_id: Uuid::new_v4(),
+            request_id: hot::request_id::current(),
             timestamp: Utc::now(),
         }
     }
@@ -382,7 +400,7 @@ impl ApiErrorResponse {
             error: ApiError {
                 code: code.into(),
                 message: message.into(),
-                request_id: Uuid::new_v4(),
+                request_id: hot::request_id::current(),
                 retry_after: None,
                 event_id: None,
             },
@@ -404,6 +422,14 @@ impl ApiErrorResponse {
 
     pub fn bad_request(message: &str) -> Self {
         Self::new("bad_request", message)
+    }
+
+    pub fn payload_too_large(message: &str) -> Self {
+        Self::new("payload_too_large", message)
+    }
+
+    pub fn conflict(message: &str) -> Self {
+        Self::new("conflict", message)
     }
 
     pub fn internal_error(message: &str) -> Self {

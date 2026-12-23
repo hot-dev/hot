@@ -24,7 +24,9 @@ use crate::models::*;
 // Request/Response DTOs
 // ============================================================================
 
+// An ignored misspelling here would hand out a longer-lived token than asked.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSessionRequest {
     /// Permissions map: resource URN -> action array
     pub permissions: serde_json::Value,
@@ -188,10 +190,7 @@ pub async fn create_session(
         StatusCode::CREATED,
         Json(ApiResponse {
             data: response,
-            meta: ResponseMeta {
-                request_id: Uuid::new_v4(),
-                timestamp: chrono::Utc::now(),
-            },
+            meta: ResponseMeta::new(),
         }),
     ))
 }
@@ -224,7 +223,12 @@ pub async fn list_sessions(
 
     let total = Session::count_active_by_api_key(&db, &api_key.api_key_id)
         .await
-        .unwrap_or(0);
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiErrorResponse::internal_error(&e.to_string())),
+            )
+        })?;
 
     let data: Vec<SessionResponse> = sessions
         .into_iter()
@@ -247,10 +251,7 @@ pub async fn list_sessions(
             has_more: params.offset + params.limit < total,
         },
         data,
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }
 
@@ -319,9 +320,6 @@ pub async fn revoke_all_sessions(
 
     Ok(Json(ApiResponse {
         data: RevokeAllResponse { revoked_count },
-        meta: ResponseMeta {
-            request_id: Uuid::new_v4(),
-            timestamp: chrono::Utc::now(),
-        },
+        meta: ResponseMeta::new(),
     }))
 }

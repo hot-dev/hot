@@ -65,7 +65,7 @@ API keys, service keys, and sessions share a granular permission system. Permiss
 | `mcp` | `execute` | MCP tool invocation (e.g., `mcp:weather/get-forecast`) |
 | `webhook` | `execute` | Webhook endpoint access (e.g., `webhook:payments/*`) |
 | `stream` | `read` | Stream subscription (e.g., `stream:*` or `stream:<id>`) |
-| `event` | `create`, `read` | Event publishing (e.g., `event:user:*`) and reading (`event:*` only) |
+| `event` | `create`, `read` | Event publishing (e.g., `event:user:*`) and reading (e.g., `event:user:*`; listing needs `event:*`) |
 | `run` | `read` | Run inspection |
 | `call` | `delete` | Call trace purges (e.g., `call:<run_id>/*` or `call:*`) |
 | `project` | `create`, `read`, `update`, `delete` | Project management |
@@ -80,7 +80,7 @@ API keys, service keys, and sessions share a granular permission system. Permiss
 
 The wildcard action `*` grants all valid actions for that resource type. The universal wildcard `*:*` with `["*"]` grants unrestricted access within the environment.
 
-Publishing checks the event's own type, so `event:user:*` with `create` allows `user:signup`. Reading events checks `event:*`. A narrower `read` grant such as `event:user:*` matches no read route and grants nothing.
+Publishing checks the event's own type, so `event:user:*` with `create` allows `user:signup`. Reading one event, or the runs it triggered, also checks the event's own type, so `event:user:*` with `read` allows both for `user:signup`. The runs come back with their results, and no `run` grant is needed. Listing events needs `event:*`.
 
 Sessions and service keys can call only the event, stream, task, MCP, and webhook routes. Every other route takes API keys only. A session or service key gets `403` `forbidden` there, whatever it is granted. The [API permission matrix](/docs/api/management#environment-api-keys) lists the grant each route checks.
 
@@ -204,6 +204,8 @@ All responses use a consistent envelope format.
 }
 ```
 
+`request_id` is also in the `X-Request-Id` response header and on the server's log lines for the request, so quote it when you report a problem. It's a UUID unless you send your own `X-Request-Id`, which can have up to 64 letters, digits, `-`, `_` and `.`.
+
 Every `/v1` error uses this envelope, including authentication failures, unknown routes, and malformed request bodies. Rate-limited responses also carry `retry_after` (seconds). See [Error Codes](#error-codes).
 
 ## Pagination
@@ -293,6 +295,10 @@ POST /v1/projects
 
 **Response:** `201 Created` with project data.
 
+If the environment already has a project with the name, the response is `200 OK` with that project, unchanged. An inactive one stays inactive: [activate it](#activate-deactivate-project) or deploy a build to bring it back.
+
+A name has 1 to 255 bytes, with no `/` or control characters, and can't be a UUID. Projects that already have such a name keep it.
+
 #### Get Project
 
 ```http
@@ -315,7 +321,7 @@ PATCH /v1/projects/{project_id_or_slug}
 }
 ```
 
-#### Activate / Deactivate Project
+#### Activate / Deactivate Project {#activate-deactivate-project}
 
 ```http
 POST /v1/projects/{project_id_or_slug}/activate
@@ -430,7 +436,7 @@ Content-Type: multipart/form-data
 | Field | Required | Description |
 |-------|----------|-------------|
 | `file` | Yes | The build zip file |
-| `hash` | Yes | SHA hash of the build for validation |
+| `hash` | Yes | The SHA-256 of the file in hex, or the `bundle_hash` recorded in its `manifest.hot`. Anything else returns `400` `build_hash_mismatch` |
 | `build_id` | No | Optional UUID; if provided, enables idempotent uploads |
 
 **Examples:**
@@ -500,7 +506,9 @@ response = requests.post(
 }
 ```
 
-If the `build_id` already exists, returns `200 OK` with header `X-Build-Exists: true`.
+If the `build_id` already exists with the same contents, returns `200 OK` with header `X-Build-Exists: true`. If it exists with different contents or in another project, returns `409` `conflict`.
+
+An upload leaves an inactive project inactive. Deploying a build activates it.
 
 #### Download Build
 
@@ -516,7 +524,7 @@ Returns the build as a zip file with `Content-Type: application/zip`. A live (de
 POST /v1/projects/{project_id_or_slug}/builds/{build_id}/deploy
 ```
 
-Marks the build as deployed and queues it for worker processing.
+Marks the build as deployed and queues it for worker processing. An inactive project becomes active. Returns `404` if the build's bundle is no longer in storage: upload it again with the same `build_id`.
 
 ---
 
@@ -943,6 +951,8 @@ PUT /v1/projects/{project_id_or_slug}/context/{key}
 }
 ```
 
+Leave out `description` to keep the current one, or send `null` to clear it.
+
 #### Delete Context Variable
 
 ```http
@@ -1005,7 +1015,7 @@ For comparison:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `event_type` | Yes | The event's type |
+| `event_type` | Yes | The event's type, 1 to 255 characters |
 | `event_data` | Yes | The event's data, any JSON value |
 | `stream_id` | No | UUID of a stream to add the event to. Without one, the event starts a new stream |
 | `event_id` | No | UUID you choose for the event, which makes the publish safe to send again. Without one, Hot generates it and every publish is a new event |
@@ -1064,7 +1074,7 @@ GET /v1/events/{event_id}/runs
 
 Returns all runs triggered by this event.
 
-The three read routes need `event:*` with `read`. A grant scoped to some event types, such as `event:user:*`, covers publishing only.
+Listing events needs `event:*` with `read`. Reading one event or its runs needs `read` on that event's type, so a grant such as `event:user:*` covers both for the types it matches. The runs include their results, so give `read` on an event type only to callers who may see what its handlers return.
 
 ---
 
@@ -1084,13 +1094,14 @@ GET /v1/runs
 | `offset` | int | Pagination offset |
 | `status` | string | Filter: `running`, `succeeded`, `failed`, `cancelled`, `pending_retry` |
 | `type` | string | Filter: `call`, `event`, `schedule`, `run`, `eval`, `repl` |
-| `time_range` | string | ISO 8601 duration: `P7D`, `P30D`, etc. |
+| `time_range` | string | ISO 8601 duration of at most 10 years: `P7D`, `PT1H`, etc. `all` means no limit |
 | `project_id` | UUID | Only runs of this project |
 | `stream_id` | UUID | Only runs in this stream |
 | `function` | string | Only runs of this function, by its whole name: `::myapp::orders/on-placed` |
 
 Filters narrow together, and `pagination.total` counts what they keep. A
-`project_id` or `stream_id` that isn't a UUID is a `400`. `function` compares
+`status`, `type` or `time_range` that isn't listed above is a `400`, and so is a
+`project_id` or `stream_id` that isn't a UUID. `function` compares
 the name of each run in the environment, so add `time_range` on a large one.
 
 The list leaves out the runs of [tasks](#tasks) (`run_type` `task`), so
@@ -1669,6 +1680,9 @@ Accept: text/event-stream
 | `event_type` | Yes | The event type to publish |
 | `event_data` | Yes | Event payload (any JSON) |
 | `stream_id` | No | Continue an existing stream; if omitted, creates a new stream |
+| `event_id` | No | UUID you choose for the event, which makes the request safe to send again |
+
+With an `event_id`, a request that is [the same event](#sending-a-publish-again) as an earlier one publishes nothing new. It subscribes to that event's stream and reports the runs already there, so a client that lost its connection can send the request again. `stream:data` sent while no one was connected isn't repeated.
 
 **Query Parameters:**
 
@@ -1984,7 +1998,7 @@ PATCH /v1/service-keys/{service_key_id}
 }
 ```
 
-Replaces the key's metadata entirely. The key must belong to the authenticated API key. Updating a revoked key returns `409` `revoked`.
+Replaces the key's metadata entirely. Leave out `metadata` to keep it, or send `null` to clear it. Nothing else about a key can be changed, and a field other than `metadata` returns `422`. The key must belong to the authenticated API key. Updating a revoked key returns `409` `revoked`.
 
 #### Revoke Service Key
 
@@ -2153,6 +2167,7 @@ Removes a custom domain. The domain must belong to the authenticated environment
 | Code | HTTP Status | Description |
 |------|-------------|-------------|
 | `bad_request` | 400 | Invalid request body or parameters |
+| `build_hash_mismatch` | 400 | The uploaded build's `hash` doesn't match the file |
 | `part_too_small` | 400 | Non-final multipart upload part is smaller than the minimum part size |
 | `unauthorized` | 401 | Invalid, missing, expired, or revoked credential |
 | `management_credential_retired` | 401 | An `hm_` credential from Hot 3.0.0; use an [org API key](/docs/api/management) |
@@ -2164,8 +2179,12 @@ Removes a custom domain. The domain must belong to the authenticated environment
 | `domain_limit_reached` | 403 | Domain count limit reached for current plan |
 | `permission_escalation` | 403 | Requested permissions exceed parent credential permissions |
 | `plan_required` | 403 | Feature requires a higher subscription plan: [service keys](#service-keys) and [custom domains](#custom-domains) need Pro or Scale |
+| `mcp_transport_session_mismatch` | 403 | The MCP HTTP+SSE session was opened by another credential or route |
 | `not_found` | 404 | Resource not found |
+| `mcp_transport_session_not_found` | 404 | The MCP HTTP+SSE session doesn't exist or has expired; open a new one |
 | `method_not_allowed` | 405 | The route does not accept this HTTP method |
+| `conflict` | 409 | The `build_id` is in use by a different build |
+| `completion_result_unavailable` | 409 | The multipart upload completed under an older Hot that kept no copy of the response, so it can't be repeated. The file is there: find it with [List Files](#list-files) |
 | `project_has_builds` | 409 | Project has builds and cannot be deleted; deactivate it instead |
 | `event_id_conflict` | 409 | The caller-supplied `event_id` is already in use by a different event |
 | `rotation_overlap_running` | 409 | Key already has an active rotation overlap; wait for it to end or pass `"overlap_seconds": 0` |
@@ -2176,6 +2195,7 @@ Removes a custom domain. The domain must belong to the authenticated environment
 | `external_id_taken` | 409 | Another sub-organization of the account has this `external_id` |
 | `upload_not_pending` | 409 | Multipart upload is no longer in `pending` state |
 | `upload_incomplete` | 409 | Multipart upload is missing parts or does not match its expected size |
+| `upload_backend_mismatch` | 409 | The multipart upload started on a storage backend this installation no longer uses; start a new upload |
 | `upload_conflict` | 409 | Concurrent completion or state conflict on a multipart upload |
 | `part_already_uploaded` | 409 | Multipart part number was already uploaded; abort the upload to replace it |
 | `part_in_progress` | 409 | Multipart part is currently being uploaded; retry after it finishes |
@@ -2185,14 +2205,16 @@ Removes a custom domain. The domain must belong to the authenticated environment
 | `upload_reservation_exceeded` | 413 | Too many pending multipart uploads, or too many bytes reserved by them |
 | `storage_quota_exceeded` | 413 | The account's file storage limit is reached |
 | `unsupported_media_type` | 415 | The request body needs a different `Content-Type`, usually `application/json` |
-| `unprocessable_entity` | 422 | The JSON body is well formed but has missing or mistyped fields |
+| `unprocessable_entity` | 422 | The JSON body is well formed but has missing or mistyped fields, or an unknown field in a request that creates or changes a session, service key or API key |
 | `session_limit_exceeded` | 429 | Maximum active sessions reached for this API key |
 | `rate_limit_exceeded` | 429 | Too many requests (see `Retry-After` header) |
+| `too_many_requests` | 429 | The API server is handling too many MCP HTTP+SSE messages at once; try again shortly |
 | `internal_server_error` | 500 | Server error |
 | `service_unavailable` | 503 | A dependency, such as the database, cannot be reached; retry the request |
 | `event_publish_in_progress` | 503 | An earlier publish of this `event_id` has not finished; retry after `retry_after` seconds |
 | `custom_domains_disabled` | 503 | Custom domain provisioning is not enabled on this installation |
 | `encryption_not_configured` | 503 | The API server has no usable encryption key for context variables or service key metadata |
+| `pubsub_unavailable` | 503 | MCP over HTTP+SSE needs pub/sub, which the server does not have configured |
 | `pubsub_not_configured` | 503 | The environment subscription needs pub/sub, which the server does not have configured |
 | `redeploy_required` | 503 | The webhook's project was deployed with another major version of Hot. It works again once the project is redeployed |
 | `mcp_disabled` | 503 | MCP is turned off on this installation (`mcp.enabled`). Returned by the HTTP+SSE transport; Streamable HTTP returns a JSON-RPC error instead |

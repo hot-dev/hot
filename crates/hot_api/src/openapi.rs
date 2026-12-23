@@ -311,9 +311,10 @@ fn list_projects_doc() {}
     post,
     path = "/v1/projects",
     tag = "Projects",
+    description = "Create a project. Idempotent by name: an existing project with the name is returned unchanged with status 200, even when it is inactive.",
     request_body = CreateProjectRequest,
     security(("bearer_auth" = [])),
-    responses((status = 201, description = "Created project", body = ApiResponse<ProjectResponse>), (status = "default", description = "Error", body = ApiErrorResponse))
+    responses((status = 201, description = "Created project", body = ApiResponse<ProjectResponse>), (status = 200, description = "Existing project with that name", body = ApiResponse<ProjectResponse>), (status = "default", description = "Error", body = ApiErrorResponse))
 )]
 fn create_project_doc() {}
 
@@ -520,9 +521,9 @@ fn delete_context_variable_doc() {}
     params(
         ("limit" = Option<i64>, Query, description = "Max results"),
         ("offset" = Option<i64>, Query, description = "Pagination offset"),
-        ("status" = Option<String>, Query, description = "running|succeeded|failed|cancelled"),
-        ("type" = Option<String>, Query, description = "call|event|schedule|run|eval|repl"),
-        ("time_range" = Option<String>, Query, description = "ISO 8601 duration, e.g. P7D"),
+        ("status" = Option<String>, Query, description = "running|succeeded|failed|cancelled|pending_retry; any other value answers 400"),
+        ("type" = Option<String>, Query, description = "call|event|schedule|run|eval|repl; any other value answers 400"),
+        ("time_range" = Option<String>, Query, description = "ISO 8601 duration of at most 10 years, e.g. P7D or PT1H, or `all`; any other value answers 400"),
         ("project_id" = Option<Uuid>, Query, description = "Only runs of this project"),
         ("stream_id" = Option<Uuid>, Query, description = "Only runs in this stream"),
         ("function" = Option<String>, Query, description = "Only runs of this function, by its whole name, e.g. ::myapp::orders/on-placed")
@@ -893,12 +894,13 @@ fn subscribe_to_stream_post_doc() {}
     post,
     path = "/v1/streams/subscribe-with-event",
     tag = "Streams",
+    description = "Publish an event and stream what it starts. With an `event_id`, sending the same request again publishes nothing new and subscribes to the first one's stream; the same `event_id` with a different event answers 409 `event_id_conflict`.",
     params(("project" = Option<String>, Query, description = "Optional project filter")),
     request_body = SubscribeWithEventRequest,
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Event publication and stream SSE events", body = EventPublishedEvent, content_type = "text/event-stream"),
-        (status = 500, description = "If error.event_id is present, delivery is uncertain. Retry POST /v1/events with that event_id and the same payload to avoid starting a second event, then subscribe to the returned stream_id.", body = ApiErrorResponse),
+        (status = 500, description = "If error.event_id is present, delivery is uncertain. Send the request again with that event_id and the same payload to avoid starting a second event.", body = ApiErrorResponse),
         (status = "default", description = "Error", body = ApiErrorResponse)
     )
 )]
@@ -1106,31 +1108,60 @@ mod tests {
         }
     }
 
-    /// The OpenAPI document of the last release. Replace it with the new
-    /// release's `/openapi.json` when tagging, and empty the allowlists below.
-    const RELEASED: &str = include_str!("../tests/fixtures/openapi-v3.0.0.json");
+    /// The OpenAPI document of the last release. `scripts/release.sh` replaces
+    /// it by running `write_released_openapi_document`.
+    const RELEASED: &str = include_str!("../tests/fixtures/openapi-released.json");
 
     /// Intentional removals since the last release, each listed in the
-    /// release's upgrade notes. Hot 3.0.1 replaced 3.0.0's `/v1/management`
-    /// API and its `hm_` credentials with org API keys.
-    const REMOVED_OPERATIONS: &[(&str, &str)] = &[
-        ("get", "/v1/management/children"),
-        ("post", "/v1/management/children"),
-        ("post", "/v1/management/children/{child_id}/environments"),
-        (
-            "post",
-            "/v1/management/children/{child_id}/environments/{env_id}/api-keys",
-        ),
-        ("patch", "/v1/management/children/{child_id}/state"),
-        ("get", "/v1/management/usage"),
-    ];
-    const REMOVED_SECURITY_SCHEMES: &[&str] = &["management_auth"];
-    const REMOVED_SCHEMAS: &[&str] = &[
-        "ChildStateRequest",
-        "CreateChildRequest",
-        "CreateEnvironmentRequest",
-        "IssueRuntimeKeyRequest",
-    ];
+    /// release's upgrade notes. Empty them once that release is out: an entry
+    /// the last release doesn't have fails the test below.
+    const REMOVED_OPERATIONS: &[(&str, &str)] = &[];
+    const REMOVED_SECURITY_SCHEMES: &[&str] = &[];
+    const REMOVED_SCHEMAS: &[&str] = &[];
+
+    /// Not a check: rewrites the baseline from this build's document.
+    #[test]
+    #[ignore = "run by scripts/release.sh to record the release's document"]
+    fn write_released_openapi_document() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/openapi-released.json"
+        );
+        let doc = ApiDoc::openapi()
+            .to_pretty_json()
+            .expect("serialize OpenAPI document");
+        std::fs::write(path, doc + "\n").expect("write the released OpenAPI document");
+    }
+
+    /// The comparison below protects the last release's clients only while the
+    /// baseline is the last release, which is the version in the tree.
+    #[test]
+    fn released_document_is_the_last_release() {
+        let released: serde_json::Value =
+            serde_json::from_str(RELEASED).expect("parse released OpenAPI document");
+        assert_eq!(
+            released["info"]["version"],
+            env!("CARGO_PKG_VERSION"),
+            "run: cargo test -p hot_api write_released_openapi_document -- --ignored"
+        );
+        for (method, path) in REMOVED_OPERATIONS {
+            assert!(
+                !released["paths"][path][method].is_null(),
+                "stale REMOVED_OPERATIONS entry: {method} {path}"
+            );
+        }
+        for (names, section) in [
+            (REMOVED_SECURITY_SCHEMES, "securitySchemes"),
+            (REMOVED_SCHEMAS, "schemas"),
+        ] {
+            for name in names {
+                assert!(
+                    !released["components"][section][name].is_null(),
+                    "stale {section} entry: {name}"
+                );
+            }
+        }
+    }
 
     fn names(value: &serde_json::Value) -> std::collections::BTreeSet<String> {
         value

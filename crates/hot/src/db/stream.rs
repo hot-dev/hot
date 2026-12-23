@@ -5,6 +5,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::search::IdSearch;
+use super::sqlite::{since_binds, since_clause};
 
 #[derive(Error, Debug)]
 pub enum StreamError {
@@ -982,7 +983,8 @@ impl StreamSummary {
                 }
 
                 if time_range_cutoff.is_some() {
-                    query.push_str(" AND s.created_at >= ?");
+                    query.push_str(" AND ");
+                    query.push_str(&since_clause("s.created_at"));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -1057,7 +1059,8 @@ impl StreamSummary {
                 }
 
                 if let Some(cutoff) = time_range_cutoff {
-                    db_query = db_query.bind(cutoff.format("%Y-%m-%d %H:%M:%S").to_string());
+                    let [day, instant] = since_binds(cutoff);
+                    db_query = db_query.bind(day).bind(instant);
                 }
 
                 if let Some(search) = &id_search
@@ -1201,7 +1204,8 @@ impl StreamSummary {
                 }
 
                 if time_range_cutoff.is_some() {
-                    query.push_str(" AND s.created_at >= ?");
+                    query.push_str(" AND ");
+                    query.push_str(&since_clause("s.created_at"));
                 }
 
                 let id_search = IdSearch::parse(search_term);
@@ -1226,7 +1230,8 @@ impl StreamSummary {
                 }
 
                 if let Some(cutoff) = time_range_cutoff {
-                    db_query = db_query.bind(cutoff.format("%Y-%m-%d %H:%M:%S").to_string());
+                    let [day, instant] = since_binds(cutoff);
+                    db_query = db_query.bind(day).bind(instant);
                 }
 
                 if let Some(search) = &id_search

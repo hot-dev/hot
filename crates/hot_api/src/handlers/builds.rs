@@ -312,7 +312,7 @@ pub async fn get_deployed_build(
 
     let mut build = build.ok_or((
         StatusCode::NOT_FOUND,
-        Json(ApiErrorResponse::not_found("No deployed build found")),
+        Json(ApiErrorResponse::not_found("Deployed build")),
     ))?;
     Build::hydrate_manifest_versions(&db, &mut build)
         .await
@@ -351,7 +351,7 @@ pub async fn get_live_build(
 
     let mut build = build.ok_or((
         StatusCode::NOT_FOUND,
-        Json(ApiErrorResponse::not_found("No live build found")),
+        Json(ApiErrorResponse::not_found("Live build")),
     ))?;
     Build::hydrate_manifest_versions(&db, &mut build)
         .await
@@ -366,6 +366,54 @@ pub async fn get_live_build(
         build,
         project.project_id,
     ))))
+}
+
+/// `hot::build::bundle_hash_matches`, off the async workers: it reads the zip.
+async fn bundle_hash_matches(
+    build_path: &std::path::Path,
+    hash: &str,
+) -> Result<Option<bool>, (StatusCode, Json<ApiErrorResponse>)> {
+    let (path, hash) = (build_path.to_path_buf(), hash.to_string());
+    tokio::task::spawn_blocking(move || hot::build::bundle_hash_matches(&path, &hash))
+        .await
+        .unwrap_or_else(|e| Err(format!("Failed to read the bundle: {e}")))
+        .map_err(|error| {
+            tracing::warn!(%error, "Build upload rejected: unreadable bundle");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorResponse::bad_request(
+                    "The file is not a readable Hot build bundle",
+                )),
+            )
+        })
+}
+
+/// Read a build's bundle from storage. Storage errors are strings, so ask the
+/// backend: a bundle it says is missing is a 404, and only a failing backend is
+/// a 500. The error text can name storage paths, so it goes to the log alone.
+async fn retrieve_bundle(
+    storage: &dyn hot::storage::BuildStorage,
+    build_id: &Uuid,
+    org_id: &Uuid,
+    env_id: &Uuid,
+) -> Result<Vec<u8>, (StatusCode, Json<ApiErrorResponse>)> {
+    let error = match storage.retrieve_build(build_id, org_id, env_id).await {
+        Ok(data) => return Ok(data),
+        Err(error) => error,
+    };
+    if matches!(storage.exists(build_id, org_id, env_id).await, Ok(false)) {
+        tracing::warn!(%build_id, %error, "Build bundle is missing from storage");
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorResponse::not_found("Build bundle")),
+        ));
+    }
+    Err((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ApiErrorResponse::internal_error(&format!(
+            "Failed to retrieve build {build_id}: {error}"
+        ))),
+    ))
 }
 
 pub async fn deploy_build(
@@ -405,23 +453,13 @@ pub async fn deploy_build(
     // retrieve the bundle once instead of once per validator.
     if build.is_bundle() {
         let org_id = super::get_org_id_for_env(&db, &api_key.env_id).await?;
-        let build_data = storage
-            .retrieve_build(&build_id, &org_id, &api_key.env_id)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    "Deploy blocked: failed to read build file {}: {}",
-                    build_id,
-                    e
-                );
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ApiErrorResponse::bad_request(&format!(
-                        "Failed to read build file: {}",
-                        e
-                    ))),
-                )
-            })?;
+        let build_data = retrieve_bundle(
+            storage.as_ref().as_ref(),
+            &build_id,
+            &org_id,
+            &api_key.env_id,
+        )
+        .await?;
 
         tracing::debug!(
             "Validating ctx requirements for build {} before deploy",
@@ -551,7 +589,7 @@ async fn read_bounded_text_field(
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
-                Json(ApiErrorResponse::bad_request(&format!(
+                Json(ApiErrorResponse::payload_too_large(&format!(
                     "Field '{}' exceeds maximum size of {} bytes",
                     field_name, max_bytes
                 ))),
@@ -586,8 +624,8 @@ pub async fn upload_build(
 > {
     super::require_api_key(&auth, "Only API keys can upload builds.")?;
 
-    // Verify project ownership without reactivating an inactive project until
-    // upload slot admission and multipart payload validation succeed.
+    // An upload leaves an inactive project inactive. Its handlers and schedules
+    // come back when a build is deployed, so that is what reactivates it.
     let project =
         get_and_verify_project_including_inactive(&db, &api_key, &project_id_or_slug).await?;
     let _upload_permit = acquire_build_upload_slot(&conf)?;
@@ -667,7 +705,7 @@ pub async fn upload_build(
                     size = size.checked_add(chunk.len()).ok_or_else(|| {
                         (
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            Json(ApiErrorResponse::bad_request("Build file too large")),
+                            Json(ApiErrorResponse::payload_too_large("Build file too large")),
                         )
                     })?;
                     if size > max_build_size {
@@ -679,7 +717,7 @@ pub async fn upload_build(
                         );
                         return Err((
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            Json(ApiErrorResponse::bad_request(&format!(
+                            Json(ApiErrorResponse::payload_too_large(&format!(
                                 "Build file too large (max {} bytes)",
                                 max_build_size
                             ))),
@@ -759,7 +797,7 @@ pub async fn upload_build(
     let file_size = i32::try_from(file_size).map_err(|_| {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(ApiErrorResponse::bad_request(
+            Json(ApiErrorResponse::payload_too_large(
                 "Build file is too large to record",
             )),
         )
@@ -787,7 +825,15 @@ pub async fn upload_build(
         Uuid::now_v7()
     };
 
-    let project = get_and_ensure_active_project(&db, &api_key, &project_id_or_slug).await?;
+    if bundle_hash_matches(&build_path, &build_hash).await? == Some(false) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::new(
+                "build_hash_mismatch",
+                "hash is neither the file's SHA-256 nor the hash recorded in the bundle's manifest",
+            )),
+        ));
+    }
 
     // Check if build already exists (idempotency check)
     // SECURITY: Must verify the existing build belongs to this project to prevent
@@ -795,6 +841,18 @@ pub async fn upload_build(
     if let Ok(existing_build) = Build::get_build(&db, &build_id).await {
         // Verify the existing build belongs to this project
         if existing_build.project_id == project.project_id {
+            // Answering with the old build would drop the caller's new file.
+            if existing_build.hash != build_hash
+                && bundle_hash_matches(&build_path, &existing_build.hash).await? != Some(true)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(ApiErrorResponse::conflict(
+                        "Build ID already exists with a different hash",
+                    )),
+                ));
+            }
+
             // Get environment to check storage
             let env = hot::db::Env::get_env(&db, &api_key.env_id)
                 .await
@@ -917,7 +975,7 @@ pub async fn upload_build(
             );
             return Err((
                 StatusCode::CONFLICT,
-                Json(ApiErrorResponse::bad_request(
+                Json(ApiErrorResponse::conflict(
                     "Build ID already exists in a different project",
                 )),
             ));
@@ -1117,36 +1175,13 @@ pub async fn download_build(
         })?;
 
     // Retrieve the build file from storage with org/env context
-    let build_data = match storage
-        .retrieve_build(&build_id, &env.org_id, &api_key.env_id)
-        .await
-    {
-        Ok(data) => data,
-        // Storage errors are strings: a bundle the backend says is missing is
-        // a 404, and only a failing backend is a 500.
-        Err(_)
-            if matches!(
-                storage
-                    .exists(&build_id, &env.org_id, &api_key.env_id)
-                    .await,
-                Ok(false)
-            ) =>
-        {
-            return Err((
-                StatusCode::NOT_FOUND,
-                Json(ApiErrorResponse::not_found("Build bundle")),
-            ));
-        }
-        Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&format!(
-                    "Failed to retrieve build: {}",
-                    e
-                ))),
-            ));
-        }
-    };
+    let build_data = retrieve_bundle(
+        storage.as_ref().as_ref(),
+        &build_id,
+        &env.org_id,
+        &api_key.env_id,
+    )
+    .await?;
 
     // Construct filename
     let filename = build_zip_filename(&build_id);
