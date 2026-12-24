@@ -2121,7 +2121,8 @@ pub struct OAuthConsent<'a> {
     pub page_context: PublicPageContext,
     pub client_name: &'a str,
     pub published_by: Option<&'a str>,
-    pub is_local_only: bool,
+    /// The answer goes to a program on the user's own machine.
+    pub stays_local: bool,
     pub redirect_host: &'a str,
     pub org_name: &'a str,
     pub env_name: &'a str,

@@ -18,6 +18,10 @@ use url::Url;
 
 /// How long an issuer's keys are used before they are read again.
 const KEYS_TTL: Duration = Duration::from_secs(10 * 60);
+/// How old keys may get before a request waits for the read. Until then it
+/// uses the held ones meanwhile. After a longer pause it waits, so a key the
+/// issuer has withdrawn since is not accepted once more.
+const KEYS_MAX_UNCHECKED: Duration = Duration::from_secs(20 * 60);
 /// How long keys stay usable while the issuer cannot be reached.
 const KEYS_MAX_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The least time between two reads of one issuer. Tokens with made-up key IDs
@@ -173,12 +177,59 @@ struct IssuerKeys {
     keys: Arc<Vec<Jwk>>,
     fetched_at: Option<Instant>,
     attempted_at: Option<Instant>,
+    /// Whether the newest attempt failed.
+    failed: bool,
+}
+
+impl IssuerKeys {
+    fn usable(&self) -> Option<&Arc<Vec<Jwk>>> {
+        elapsed_less(self.fetched_at, KEYS_MAX_STALE).then_some(&self.keys)
+    }
+
+    /// Whether the issuer may be asked again already.
+    fn may_read(&self) -> bool {
+        let wait = match self.usable() {
+            Some(_) => REFRESH_INTERVAL,
+            None => RETRY_INTERVAL,
+        };
+        !elapsed_less(self.attempted_at, wait)
+    }
 }
 
 struct CachedIssuer {
+    state: Mutex<IssuerKeys>,
     /// Held during a read, so concurrent calls for one issuer make one request.
-    state: tokio::sync::Mutex<IssuerKeys>,
+    reading: Arc<tokio::sync::Mutex<()>>,
     used_at: Mutex<Instant>,
+}
+
+impl CachedIssuer {
+    fn state(&self) -> std::sync::MutexGuard<'_, IssuerKeys> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Read the keys. The caller holds `reading`.
+    async fn read(&self, issuer: &str, policy: &DestinationPolicy) {
+        self.state().attempted_at = Some(Instant::now());
+        let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_keys(issuer, policy))
+            .await
+            .unwrap_or_else(|_| Err("the issuer took too long to answer".to_string()));
+        let now = Some(Instant::now());
+        let mut state = self.state();
+        // Counted from the end, so calls that waited for this read don't
+        // repeat one that took long.
+        state.attempted_at = now;
+        state.failed = fetched.is_err();
+        match fetched {
+            Ok(keys) => {
+                state.keys = Arc::new(keys);
+                state.fetched_at = now;
+            }
+            Err(error) => {
+                tracing::warn!(issuer, %error, "Could not read OAuth issuer keys");
+            }
+        }
+    }
 }
 
 static ISSUERS: LazyLock<Mutex<HashMap<String, Arc<CachedIssuer>>>> =
@@ -208,7 +259,8 @@ fn cached_issuer(issuer: &str) -> Arc<CachedIssuer> {
         }
     }
     let cached = Arc::new(CachedIssuer {
-        state: tokio::sync::Mutex::new(IssuerKeys::default()),
+        state: Mutex::default(),
+        reading: Arc::default(),
         used_at: Mutex::new(Instant::now()),
     });
     issuers.insert(issuer.to_string(), cached.clone());
@@ -220,48 +272,51 @@ fn elapsed_less(since: Option<Instant>, limit: Duration) -> bool {
 }
 
 /// The issuer's keys: held ones while they are fresh, otherwise read again.
-/// `unknown_key` asks for newer keys than the ones held, for a token signed
-/// with a key that was just rotated in.
+/// `tried` are keys that did not verify a token. The issuer may have replaced
+/// them, so this asks for newer ones, but gives the same if there are none yet.
 async fn issuer_keys(
     issuer: &str,
     policy: &DestinationPolicy,
-    unknown_key: bool,
+    tried: Option<&Arc<Vec<Jwk>>>,
 ) -> Result<Arc<Vec<Jwk>>, TokenError> {
     let cached = cached_issuer(issuer);
-    let mut state = cached.state.lock().await;
-    let held = state.fetched_at.is_some();
-    let fresh = elapsed_less(state.fetched_at, KEYS_TTL);
-    if held && fresh && !(unknown_key && !elapsed_less(state.attempted_at, REFRESH_INTERVAL)) {
-        return Ok(state.keys.clone());
-    }
-    let usable = elapsed_less(state.fetched_at, KEYS_MAX_STALE);
-    let wait = if usable {
-        REFRESH_INTERVAL
-    } else {
-        RETRY_INTERVAL
-    };
-    if !elapsed_less(state.attempted_at, wait) {
-        state.attempted_at = Some(Instant::now());
-        let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_keys(issuer, policy))
-            .await
-            .unwrap_or_else(|_| Err("the issuer took too long to answer".to_string()));
-        match fetched {
-            Ok(keys) => {
-                state.keys = Arc::new(keys);
-                state.fetched_at = Some(Instant::now());
-                return Ok(state.keys.clone());
-            }
-            Err(error) => {
-                tracing::warn!(issuer, %error, "Could not read OAuth issuer keys");
+    let untried = |keys: &Arc<Vec<Jwk>>| tried.is_none_or(|tried| !Arc::ptr_eq(tried, keys));
+    {
+        let state = cached.state();
+        if let Some(keys) = state.usable().filter(|keys| untried(keys)) {
+            let fresh = elapsed_less(state.fetched_at, KEYS_TTL);
+            // While the issuer is down, requests go on with what there is.
+            if fresh || state.failed || elapsed_less(state.fetched_at, KEYS_MAX_UNCHECKED) {
+                if !fresh
+                    && state.may_read()
+                    && let Ok(reading) = cached.reading.clone().try_lock_owned()
+                {
+                    let (cached, issuer, policy) =
+                        (cached.clone(), issuer.to_string(), policy.clone());
+                    tokio::spawn(async move {
+                        cached.read(&issuer, &policy).await;
+                        drop(reading);
+                    });
+                }
+                return Ok(keys.clone());
             }
         }
     }
-    if usable {
-        return Ok(state.keys.clone());
+    let _reading = cached.reading.lock().await;
+    let read = {
+        let state = cached.state();
+        // Another request may have read them since.
+        let current = elapsed_less(state.fetched_at, KEYS_TTL) && untried(&state.keys);
+        !current && state.may_read()
+    };
+    if read {
+        cached.read(issuer, policy).await;
     }
-    Err(TokenError::Unavailable(format!(
-        "The identity provider {issuer} could not be reached to check the access token"
-    )))
+    cached.state().usable().cloned().ok_or_else(|| {
+        TokenError::Unavailable(format!(
+            "The identity provider {issuer} could not be reached to check the access token"
+        ))
+    })
 }
 
 /// Whether a published key may verify a token with this header.
@@ -283,6 +338,51 @@ fn key_fits(key: &Jwk, algorithm: Algorithm) -> bool {
     family == algorithm.family() && for_signing && declared
 }
 
+/// Whether a token's `typ` can be that of an access token. Many providers send
+/// none or `JWT`, but one that names another kind of JWT is not for this
+/// (RFC 8725, section 3.11).
+fn may_be_access_token(typ: Option<&str>) -> bool {
+    let typ = typ.unwrap_or_default().to_ascii_lowercase();
+    let typ = typ.strip_prefix("application/").unwrap_or(&typ);
+    typ == "at+jwt" || !typ.ends_with("+jwt")
+}
+
+/// Why a set of keys does not make a token valid.
+enum Rejection {
+    /// One of the keys signed it, and what it says does not fit.
+    Token(&'static str),
+    /// None of the keys signed it.
+    Keys(&'static str),
+}
+
+fn check_token(
+    token: &str,
+    header: &jsonwebtoken::Header,
+    keys: &[Jwk],
+    validation: &Validation,
+) -> Result<JsonValue, Rejection> {
+    let mut rejection = Rejection::Keys("The access token's signing key is not known");
+    for key in keys {
+        if !key_fits(key, header.alg) || header.kid.is_some() && key.common.key_id != header.kid {
+            continue;
+        }
+        let Ok(key) = DecodingKey::from_jwk(key) else {
+            continue;
+        };
+        match jsonwebtoken::decode::<JsonValue>(token, &key, validation) {
+            Ok(data) => return Ok(data.claims),
+            // The signature is checked first, so this is the right key.
+            Err(error) => match claim_error(error.kind()) {
+                Some(message) => return Err(Rejection::Token(message)),
+                None => {
+                    rejection = Rejection::Keys("The access token's signature is not valid");
+                }
+            },
+        }
+    }
+    Err(rejection)
+}
+
 /// Verify a JWT access token: its signature by one of the issuer's keys, and
 /// that the issuer made it, for one of `audiences`, and that it is current.
 pub(crate) async fn verify(
@@ -301,26 +401,15 @@ pub(crate) async fn verify(
             "The access token's signature algorithm is not accepted",
         ));
     }
+    if !may_be_access_token(header.typ.as_deref()) {
+        return Err(TokenError::Invalid("The token is not an access token"));
+    }
     // Checked again below. Doing it first keeps a token from anywhere else from
     // causing a request to this issuer.
     if unverified_issuer(token).as_deref() != Some(issuer) {
         return Err(TokenError::Invalid(
             "The access token is from a different issuer",
         ));
-    }
-
-    let candidates = |keys: &[Jwk]| -> Vec<Jwk> {
-        keys.iter()
-            .filter(|key| {
-                key_fits(key, header.alg)
-                    && (header.kid.is_none() || key.common.key_id == header.kid)
-            })
-            .cloned()
-            .collect()
-    };
-    let mut keys = candidates(&issuer_keys(issuer, policy, false).await?);
-    if keys.is_empty() {
-        keys = candidates(&issuer_keys(issuer, policy, true).await?);
     }
 
     let mut validation = Validation::new(header.alg);
@@ -330,29 +419,37 @@ pub(crate) async fn verify(
     validation.set_audience(audiences);
     validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
-    let mut failure = TokenError::Invalid("The access token's signing key is not known");
-    for key in &keys {
-        let Ok(key) = DecodingKey::from_jwk(key) else {
-            continue;
-        };
-        match jsonwebtoken::decode::<JsonValue>(token, &key, &validation) {
-            Ok(data) => return Ok(access_token(issuer, data.claims)),
-            Err(error) => failure = TokenError::Invalid(rejection(error.kind())),
+    let keys = issuer_keys(issuer, policy, None).await?;
+    let mut checked = check_token(token, &header, &keys, &validation);
+    if matches!(checked, Err(Rejection::Keys(_))) {
+        // The issuer may have changed its keys, not always with a new key ID.
+        let newer = issuer_keys(issuer, policy, Some(&keys)).await?;
+        if !Arc::ptr_eq(&newer, &keys) {
+            checked = check_token(token, &header, &newer, &validation);
         }
     }
-    Err(failure)
+    match checked {
+        Ok(claims) => Ok(access_token(issuer, claims)),
+        Err(Rejection::Token(message) | Rejection::Keys(message)) => {
+            Err(TokenError::Invalid(message))
+        }
+    }
 }
 
-fn rejection(kind: &jsonwebtoken::errors::ErrorKind) -> &'static str {
+/// What is wrong with the claims of a token whose signature is good. `None` for
+/// an error about the signature or its key.
+fn claim_error(kind: &jsonwebtoken::errors::ErrorKind) -> Option<&'static str> {
     use jsonwebtoken::errors::ErrorKind;
-    match kind {
+    Some(match kind {
         ErrorKind::ExpiredSignature => "The access token has expired",
         ErrorKind::ImmatureSignature => "The access token is not valid yet",
         ErrorKind::InvalidAudience => "The access token was not issued for this MCP server",
         ErrorKind::InvalidIssuer => "The access token is from a different issuer",
-        ErrorKind::MissingRequiredClaim(_) => "The access token needs exp, iss and aud claims",
-        _ => "The access token's signature is not valid",
-    }
+        ErrorKind::MissingRequiredClaim(_) | ErrorKind::InvalidClaimFormat(_) => {
+            "The access token needs exp, iss and aud claims"
+        }
+        _ => return None,
+    })
 }
 
 fn access_token(issuer: &str, claims: JsonValue) -> AccessToken {
@@ -426,8 +523,13 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn sign(&self, claims: &JsonValue) -> String {
+            self.sign_as(claims, Some(&self.kid), Some("JWT"))
+        }
+
+        fn sign_as(&self, claims: &JsonValue, kid: Option<&str>, typ: Option<&str>) -> String {
             let mut header = Header::new(Algorithm::ES256);
-            header.kid = Some(self.kid.clone());
+            header.kid = kid.map(str::to_owned);
+            header.typ = typ.map(str::to_owned);
             jsonwebtoken::encode(&header, claims, &self.encoding).unwrap()
         }
     }
@@ -437,6 +539,8 @@ pub(crate) mod tests {
         pub(crate) url: String,
         keys: Arc<Mutex<Vec<JsonValue>>>,
         key_reads: Arc<AtomicUsize>,
+        /// Held while the issuer doesn't answer.
+        paused: Arc<tokio::sync::Mutex<()>>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -462,7 +566,8 @@ pub(crate) mod tests {
                 "issuer": claimed_issuer.unwrap_or(&url),
                 "jwks_uri": format!("{url}/keys"),
             });
-            let (served, reads) = (keys.clone(), key_reads.clone());
+            let paused = Arc::new(tokio::sync::Mutex::new(()));
+            let (served, reads, pause) = (keys.clone(), key_reads.clone(), paused.clone());
             let app = Router::new()
                 .route(
                     "/.well-known/openid-configuration",
@@ -472,6 +577,7 @@ pub(crate) mod tests {
                     "/keys",
                     get(move || async move {
                         reads.fetch_add(1, Ordering::SeqCst);
+                        drop(pause.lock().await);
                         Json(json!({"keys": served.lock().unwrap().clone()}))
                     }),
                 );
@@ -482,8 +588,14 @@ pub(crate) mod tests {
                 url,
                 keys,
                 key_reads,
+                paused,
                 server,
             }
+        }
+
+        /// Answer nobody until the guard is dropped.
+        async fn pause(&self) -> tokio::sync::OwnedMutexGuard<()> {
+            self.paused.clone().lock_owned().await
         }
 
         pub(crate) fn claims(&self, audience: &str) -> JsonValue {
@@ -652,7 +764,7 @@ pub(crate) mod tests {
         // A key that is rotated in is read once the interval has passed.
         let rotated = TestKey::new("k2");
         issuer.keys.lock().unwrap().push(rotated.jwk.clone());
-        cached_issuer(&issuer.url).state.lock().await.attempted_at = None;
+        cached_issuer(&issuer.url).state().attempted_at = None;
         assert!(issuer.check(&rotated.sign(&claims)).await.is_ok());
         assert_eq!(issuer.key_reads.load(Ordering::SeqCst), 2);
     }
@@ -689,10 +801,95 @@ pub(crate) mod tests {
         issuer.server.abort();
         {
             let cached = cached_issuer(&issuer.url);
-            let mut state = cached.state.lock().await;
-            state.fetched_at = Instant::now().checked_sub(KEYS_TTL * 2);
+            let mut state = cached.state();
+            state.fetched_at = Instant::now().checked_sub(KEYS_MAX_UNCHECKED * 2);
             state.attempted_at = None;
         }
         assert!(issuer.check(&token).await.is_ok());
+        assert!(cached_issuer(&issuer.url).state().failed);
+    }
+
+    /// Make the held keys `age` old, and due for a read.
+    fn age_keys(issuer: &TestIssuer, age: Duration) {
+        let cached = cached_issuer(&issuer.url);
+        let mut state = cached.state();
+        state.fetched_at = Instant::now().checked_sub(age);
+        state.attempted_at = state.fetched_at;
+    }
+
+    #[tokio::test]
+    async fn old_keys_are_used_while_newer_ones_are_read() {
+        let key = TestKey::new("k1");
+        let issuer = TestIssuer::start(&[&key]).await;
+        let token = key.sign(&issuer.claims(AUDIENCE));
+        assert!(issuer.check(&token).await.is_ok());
+
+        // The issuer takes its time, and nobody waits for it.
+        let slow = issuer.pause().await;
+        age_keys(&issuer, KEYS_TTL * 3 / 2);
+        for _ in 0..3 {
+            assert!(issuer.check(&token).await.is_ok());
+        }
+        // Someone with a key nobody knows does, and gets the keys of that read.
+        let rotated = TestKey::new("k2");
+        *issuer.keys.lock().unwrap() = vec![rotated.jwk.clone()];
+        let claims = issuer.claims(AUDIENCE);
+        let rotated = rotated.sign(&claims);
+        let (checked, ()) = tokio::join!(issuer.check(&rotated), async { drop(slow) });
+        assert!(checked.is_ok());
+        assert_eq!(issuer.key_reads.load(Ordering::SeqCst), 2);
+        assert!(invalid(issuer.check(&token).await).contains("not known"));
+
+        // After a long pause a request waits, so a withdrawn key is refused.
+        *issuer.keys.lock().unwrap() = vec![key.jwk.clone()];
+        age_keys(&issuer, KEYS_MAX_UNCHECKED * 2);
+        assert!(invalid(issuer.check(&rotated).await).contains("not known"));
+        assert!(issuer.check(&token).await.is_ok());
+        assert_eq!(issuer.key_reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn the_right_key_decides_what_is_wrong_with_a_token() {
+        // Two keys with the same ID, and tokens that name no key at all.
+        let (key, other) = (TestKey::new("k1"), TestKey::new("k1"));
+        let issuer = TestIssuer::start(&[&key, &other]).await;
+        let mut claims = issuer.claims(AUDIENCE);
+        assert!(issuer.check(&other.sign(&claims)).await.is_ok());
+        claims["exp"] = json!(jsonwebtoken::get_current_timestamp() - 120);
+        for token in [key.sign(&claims), key.sign_as(&claims, None, None)] {
+            assert!(invalid(issuer.check(&token).await).contains("has expired"));
+        }
+
+        // A key that is replaced under the same ID is read again.
+        let replaced = TestKey::new("k1");
+        *issuer.keys.lock().unwrap() = vec![replaced.jwk.clone()];
+        let token = replaced.sign(&issuer.claims(AUDIENCE));
+        assert!(invalid(issuer.check(&token).await).contains("signature"));
+        age_keys(&issuer, REFRESH_INTERVAL * 2);
+        assert!(issuer.check(&token).await.is_ok());
+        assert_eq!(issuer.key_reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn other_kinds_of_jwt_are_not_access_tokens() {
+        let key = TestKey::new("k1");
+        let issuer = TestIssuer::start(&[&key]).await;
+        let claims = issuer.claims(AUDIENCE);
+        for typ in [
+            None,
+            Some("JWT"),
+            Some("at+jwt"),
+            Some("application/AT+JWT"),
+        ] {
+            let token = key.sign_as(&claims, Some("k1"), typ);
+            assert!(issuer.check(&token).await.is_ok(), "{typ:?}");
+        }
+        for typ in ["logout+jwt", "application/secevent+jwt", "DPoP+JWT"] {
+            let token = key.sign_as(&claims, Some("k1"), Some(typ));
+            assert!(
+                invalid(issuer.check(&token).await).contains("not an access token"),
+                "{typ}"
+            );
+        }
     }
 }

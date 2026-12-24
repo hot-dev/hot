@@ -34,16 +34,6 @@ pub(crate) struct Client {
     pub published_by: Option<String>,
 }
 
-impl Client {
-    /// Only sends the browser back to the client's own machine, which any
-    /// program there can claim to be.
-    pub(crate) fn is_local_only(&self) -> bool {
-        self.redirect_uris
-            .iter()
-            .all(|uri| Url::parse(uri).is_ok_and(|uri| is_loopback(&uri)))
-    }
-}
-
 /// What a client says about itself, in a registration or its own document.
 /// Unknown fields are ignored, as both specifications ask.
 #[derive(Debug, Default, Deserialize)]
@@ -115,6 +105,12 @@ impl ClientMetadata {
 fn is_invisible(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Whether an answer sent to `uri` stays on the user's machine, where any
+/// program can claim to be the client.
+pub(crate) fn is_local(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|uri| is_loopback(&uri))
 }
 
 fn is_loopback(uri: &Url) -> bool {
@@ -243,13 +239,33 @@ async fn fetch_document(url: &Url, conf: &Val) -> Result<(Client, Duration), Str
     Ok((read_document(url, &body)?, lifetime))
 }
 
-static DOCUMENTS: std::sync::LazyLock<Mutex<HashMap<String, (Client, Instant)>>> =
-    std::sync::LazyLock::new(Mutex::default);
+type Documents = HashMap<String, (Client, Instant)>;
+
+static DOCUMENTS: std::sync::LazyLock<Mutex<Documents>> = std::sync::LazyLock::new(Mutex::default);
+
+fn documents() -> std::sync::MutexGuard<'static, Documents> {
+    DOCUMENTS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Keep a client until `expires_at`. A full cache lets go of the one that
+/// expires next, so nobody can fill it and keep others out.
+fn keep(documents: &mut Documents, client: &Client, expires_at: Instant) {
+    if documents.len() >= MAX_CACHED_DOCUMENTS && !documents.contains_key(&client.id) {
+        let next = documents
+            .iter()
+            .min_by_key(|(_, (_, expires_at))| *expires_at)
+            .map(|(id, _)| id.clone());
+        if let Some(next) = next {
+            documents.remove(&next);
+        }
+    }
+    documents.insert(client.id.clone(), (client.clone(), expires_at));
+}
 
 async fn published_client(client_id: &str, conf: &Val) -> Result<Client, String> {
     let url = check_document_url(client_id)?;
     let now = Instant::now();
-    if let Some((client, expires_at)) = DOCUMENTS.lock().unwrap().get(client_id)
+    if let Some((client, expires_at)) = documents().get(client_id)
         && *expires_at > now
     {
         return Ok(client.clone());
@@ -261,12 +277,8 @@ async fn published_client(client_id: &str, conf: &Val) -> Result<Client, String>
         );
         "The app's client metadata could not be read".to_string()
     })?;
-    let mut documents = DOCUMENTS.lock().unwrap();
-    if documents.len() >= MAX_CACHED_DOCUMENTS {
-        documents.retain(|_, (_, expires_at)| *expires_at > now);
-    }
-    if documents.len() < MAX_CACHED_DOCUMENTS && !lifetime.is_zero() {
-        documents.insert(client_id.to_string(), (client.clone(), now + lifetime));
+    if !lifetime.is_zero() {
+        keep(&mut documents(), &client, now + lifetime);
     }
     Ok(client)
 }
@@ -326,13 +338,26 @@ mod tests {
     }
 
     #[test]
+    fn a_full_cache_lets_go_of_what_expires_next() {
+        let mut documents = Documents::new();
+        let now = Instant::now();
+        let mut client = read(document()).unwrap();
+        for n in 0..=MAX_CACHED_DOCUMENTS {
+            client.id = n.to_string();
+            keep(&mut documents, &client, now + Duration::from_secs(n as u64));
+        }
+        assert_eq!(documents.len(), MAX_CACHED_DOCUMENTS);
+        assert!(!documents.contains_key("0"));
+        assert!(documents.contains_key(&client.id));
+    }
+
+    #[test]
     fn a_published_client_is_read_from_its_document() {
         let client = read(document()).unwrap();
         assert_eq!(client.id, DOCUMENT);
         assert_eq!(client.name, "Example");
         assert_eq!(client.published_by.as_deref(), Some("app.example.com"));
         assert!(client.refreshable);
-        assert!(!client.is_local_only());
 
         // ChatGPT prefers a key, and lists what else it can do.
         let mut both = document();

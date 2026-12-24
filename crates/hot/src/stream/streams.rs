@@ -26,7 +26,7 @@ use redis::aio::MultiplexedConnection;
 use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection as AsyncClusterConnection;
 use redis::streams::{StreamRangeReply, StreamReadReply};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -1310,7 +1310,8 @@ impl StreamReader {
 
 /// Whether a stream still has every entry added after the one at `position`.
 /// Entries go from the oldest on, so it has as long as it has that one. An
-/// empty stream's position is `0-0`, and nothing is gone until it is full.
+/// empty stream's position is `0-0`. Nothing is gone before the stream is full,
+/// and then its counter of added entries says so, as Redis trims in blocks.
 async fn keeps_entries_after(
     conn: &mut SubscriberConnection,
     stream_key: &str,
@@ -1320,7 +1321,18 @@ async fn keeps_entries_after(
     if position == "0-0" {
         let length = conn.cmd(redis::cmd("XLEN").arg(stream_key)).await?;
         let length: usize = redis::from_redis_value(length).map_err(decode)?;
-        return Ok(length < STREAM_MAXLEN);
+        if length < STREAM_MAXLEN {
+            return Ok(true);
+        }
+        let info = conn
+            .cmd(redis::cmd("XINFO").arg("STREAM").arg(stream_key))
+            .await?;
+        let info: HashMap<String, redis::Value> = redis::from_redis_value(info).map_err(decode)?;
+        let count =
+            |field: &str| -> Option<u64> { redis::from_redis_value(info.get(field)?.clone()).ok() };
+        // Servers before Redis 7 have no such counter.
+        let added = count("entries-added");
+        return Ok(added.is_some() && added == count("length"));
     }
     let entry = conn
         .cmd(
@@ -2457,6 +2469,35 @@ mod tests {
             .unwrap();
         assert!(!trimmed.complete);
         assert_eq!(next_payload(&mut trimmed.subscriber).await, 3);
+
+        // From before the first event of a stream that is full: complete until
+        // the first is gone.
+        let full = Uuid::now_v7();
+        let full_key = channel_name(&env_id, &full);
+        let mut pipe = redis::pipe();
+        for _ in 0..STREAM_MAXLEN {
+            pipe.cmd("XADD").arg(&full_key).arg("*").arg("n").arg("1");
+        }
+        let _: Vec<String> = pipe.query_async(&mut admin).await.unwrap();
+        for complete in [true, false] {
+            let resumed = pubsub
+                .subscribe_in_env_after(env_id, full, &empty)
+                .await
+                .unwrap();
+            assert_eq!(resumed.complete, complete);
+            drop(resumed);
+            let _: String = redis::cmd("XADD")
+                .arg(&full_key)
+                .arg("MAXLEN")
+                .arg(STREAM_MAXLEN)
+                .arg("*")
+                .arg("n")
+                .arg("1")
+                .query_async(&mut admin)
+                .await
+                .unwrap();
+        }
+        delete_key(&client, &full_key).await;
 
         // Not a position of this stream: only new events.
         for (n, unknown) in [(5, "nonsense"), (6, "99999999999999-0")] {

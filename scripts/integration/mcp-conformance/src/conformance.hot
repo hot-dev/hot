@@ -75,7 +75,7 @@ verified-state fn (): Any {
         is-null(state) => { null }
         => {
             body slice(state, 65)
-            if(eq(slice(state, 0, 64), hmac-sha256(state-key, body)),
+            if(secure-compare(slice(state, 0, 64), hmac-sha256(state-key, body)),
                 from-json(body),
                 fail("requestState failed integrity verification"))
         }

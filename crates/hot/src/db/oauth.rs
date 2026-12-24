@@ -105,12 +105,16 @@ impl OAuthClient {
         .fetch_optional(pool))
     }
 
+    /// Record a use, at most once a day.
     pub async fn touch(db: &DatabasePool, client_id: &Uuid) -> Result<(), sqlx::Error> {
+        let now = Utc::now();
         on_pool!(db, |pool| sqlx::query(
-            "UPDATE oauth_client SET last_used_at = $2 WHERE client_id = $1",
+            "UPDATE oauth_client SET last_used_at = $2
+             WHERE client_id = $1 AND (last_used_at IS NULL OR last_used_at < $3)",
         )
         .bind(client_id)
-        .bind(Utc::now())
+        .bind(now)
+        .bind(now - Duration::days(1))
         .execute(pool) => rows)?;
         Ok(())
     }
@@ -496,6 +500,8 @@ impl OAuthGrant {
         };
         let known = [
             &grant.refresh_hash,
+            // The client may not have seen the answer to its last refresh.
+            &grant.previous_refresh_hash,
             &grant.access_hash,
             &grant.previous_access_hash,
         ]
@@ -695,6 +701,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_refresh_token_before_the_newest_can_end_the_grant() {
+        let db = test_db().await;
+        let first = exchange(&db, &code(&db, true).await).await.unwrap();
+        let old = first.refresh_token.unwrap();
+        let second = refresh(&db, &old).await.unwrap();
+        OAuthGrant::revoke_token(&db, &old, CLIENT).await.unwrap();
+        assert!(!is_live(&db, &second.access_token).await);
+    }
+
+    #[tokio::test]
     async fn tokens_and_grants_run_out() {
         let db = test_db().await;
         let tokens = exchange(&db, &code(&db, false).await).await.unwrap();
@@ -726,6 +742,19 @@ mod tests {
             .await
             .unwrap();
         OAuthClient::touch(&db, &used.client_id).await.unwrap();
+        let used_at = async || -> Option<DateTime<Utc>> {
+            on_pool!(&db, |pool| sqlx::query_scalar(
+                "SELECT last_used_at FROM oauth_client WHERE client_id = $1",
+            )
+            .bind(used.client_id)
+            .fetch_one(pool))
+            .unwrap()
+        };
+        // Once a day is enough.
+        let first = used_at().await;
+        assert!(first.is_some());
+        OAuthClient::touch(&db, &used.client_id).await.unwrap();
+        assert_eq!(used_at().await, first);
         on_pool!(&db, |pool| sqlx::query("UPDATE oauth_client SET created_at = $1")
             .bind(Utc::now() - Duration::days(31))
             .execute(pool) => rows)

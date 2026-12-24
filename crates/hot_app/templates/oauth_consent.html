@@ -33,7 +33,7 @@
         </dl>
 
         <div class="mb-6 p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-sm">
-            {% if is_local_only %}
+            {% if stays_local %}
             <strong>{{ client_name }} says it runs on this computer.</strong>
             Hot can't check that. Continue only if you just started connecting from it.
             {% else if let Some(site) = published_by %}
