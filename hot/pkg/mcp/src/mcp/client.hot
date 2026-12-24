@@ -10,6 +10,7 @@ same Streamable HTTP endpoint.
 ::rpc ::json-rpc::client
 ::rpc-types ::json-rpc::types
 ::types ::mcp::types
+::auth ::mcp::auth
 ::base64 ::hot::base64
 ::regex ::hot::regex
 
@@ -330,25 +331,25 @@ fn (params: Map?, client-info: ::types/ClientInfo, capabilities: ::types/ClientC
 
 connect-legacy
 meta {no-doc: true}
-fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map): ::types/Session {
+fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, auth: ::types/AuthOptions?): ::types/Session {
   req ::rpc/request("initialize", {
     protocolVersion: LEGACY-PROTOCOL-VERSION,
     capabilities: or(untype(capabilities), {}),
     clientInfo: untype(client-info)
   })
-  raw ::rpc/send-raw(url, base-headers, req)
+  raw ::auth/send(url, auth, base-headers, req)
   cond {
     is-err(raw) => { raw }
     => {
       response ::rpc/parse-http-response(raw)
-      if(is-err(response), response, legacy-session(url, client-info, capabilities, base-headers, raw, response))
+      if(is-err(response), response, legacy-session(url, client-info, capabilities, base-headers, auth, raw, response))
     }
   }
 }
 
 legacy-session
 meta {no-doc: true}
-fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, raw: HttpResponse, response: ::rpc-types/Response): ::types/Session {
+fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, auth: ::types/AuthOptions?, raw: HttpResponse, response: ::rpc-types/Response): ::types/Session {
   result response.result
   selected-version or(result.protocolVersion, LEGACY-PROTOCOL-VERSION)
   session-id or(
@@ -359,11 +360,7 @@ fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapab
   headers merge(base-headers, {"Mcp-Protocol-Version": selected-version})
     |> assoc-some("Mcp-Session-Id", session-id)
 
-  ::rpc/notify(
-    url,
-    headers,
-    ::rpc/notification("notifications/initialized", null)
-  )
+  ::auth/notify(url, auth, headers, ::rpc/notification("notifications/initialized", null))
 
   ::types/Session({
     url: url,
@@ -377,13 +374,14 @@ fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapab
     client-capabilities: capabilities,
     base-headers: base-headers,
     discovery: null,
-    log-level: null
+    log-level: null,
+    auth: auth
   })
 }
 
 modern-session
 meta {no-doc: true}
-fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, log-level: Str?, discovery: Map): ::types/Session {
+fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, log-level: Str?, auth: ::types/AuthOptions?, discovery: Map): ::types/Session {
   supported get(discovery, "supportedVersions", [])
   cond {
     not(in(MODERN-PROTOCOL-VERSION, supported)) => {
@@ -408,7 +406,8 @@ fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapab
         client-capabilities: capabilities,
         base-headers: base-headers,
         discovery: discovery,
-        log-level: log-level
+        log-level: log-level,
+        auth: auth
       })
     }
   }
@@ -447,14 +446,14 @@ fn (response: HttpResponse): Map? {
 
 modern-probe
 meta {no-doc: true}
-fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, log-level: Str?): Map {
+fn (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, base-headers: Map, log-level: Str?, auth: ::types/AuthOptions?): Map {
   params modern-params({}, client-info, capabilities, MODERN-PROTOCOL-VERSION, log-level)
   req ::rpc/request("server/discover", params)
   headers merge(base-headers, {
     "MCP-Protocol-Version": MODERN-PROTOCOL-VERSION,
     "Mcp-Method": "server/discover"
   })
-  raw ::rpc/send-raw(url, headers, req)
+  raw ::auth/send(url, auth, headers, req)
   if(is-err(raw), raw, classify-probe(raw))
 }
 
@@ -496,6 +495,10 @@ meta {
     with `mode: "modern"` to pin modern behavior or `mode: "legacy"` to skip the
     probe. Caller headers are retained on every request.
 
+    For a server that asks for OAuth access tokens, pass `auth` (see
+    `::mcp::auth`). When a user has to sign in first, this and every later call
+    return an Err with a `::mcp::types/SignInRequired`.
+
     **Example**
 
     ```hot
@@ -524,13 +527,14 @@ fn
   mode get(opts, "mode", "auto")
   base-headers or(get(opts, "headers", null), {})
   log-level get(opts, "log-level", null)
+  auth if(is-null(options), null, options.auth)
   cond {
     eq(mode, "legacy") => {
-      connect-legacy(url, client-info, capabilities, base-headers)
+      connect-legacy(url, client-info, capabilities, base-headers, auth)
     }
 
     or(eq(mode, "auto"), eq(mode, "modern")) => {
-      probe modern-probe(url, client-info, capabilities, base-headers, log-level)
+      probe modern-probe(url, client-info, capabilities, base-headers, log-level, auth)
       cond {
         is-err(probe) => { probe }
         eq(probe.kind, "modern") => {
@@ -540,13 +544,14 @@ fn
             capabilities,
             base-headers,
             log-level,
+            auth,
             probe.discovery
           )
         }
 
         eq(probe.kind, "modern-error") => { err(probe.error) }
         eq(mode, "auto") => {
-          connect-legacy(url, client-info, capabilities, base-headers)
+          connect-legacy(url, client-info, capabilities, base-headers, auth)
         }
         => {
           err(::rpc-types/Error({
@@ -591,10 +596,10 @@ meta {
 }
 fn
 (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?): ::types/Session {
-  connect-legacy(url, client-info, capabilities, {})
+  connect-legacy(url, client-info, capabilities, {}, null)
 },
 (url: Str, client-info: ::types/ClientInfo, capabilities: ::types/ClientCapabilities?, headers: Map): ::types/Session {
-  connect-legacy(url, client-info, capabilities, headers)
+  connect-legacy(url, client-info, capabilities, headers, null)
 }
 
 // ============================================================================
@@ -735,7 +740,7 @@ meta {
 fn (session: ::types/Session, method: Str, params: Map?, tool: ::types/Tool?): Map {
   context request-context(session, method, params, tool)
   req ::rpc/request(method, context.params)
-  response-result(session, ::rpc/send(session.url, context.headers, req))
+  response-result(session, ::rpc/parse-http-response(::auth/send(session.url, session.auth, context.headers, req)))
 }
 
 session-request
@@ -779,7 +784,7 @@ meta {
 fn (session: ::types/Session, method: Str, params: Map?, tool: ::types/Tool?): StreamingHttpResponse {
   context request-context(session, method, params, tool)
   req ::rpc/request(method, context.params)
-  ::rpc/send-stream(session.url, context.headers, req)
+  ::auth/send-stream(session.url, session.auth, context.headers, req)
 }
 
 session-request-stream

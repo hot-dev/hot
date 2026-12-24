@@ -10,7 +10,7 @@ meta {
     **Server configs**
 
     A server is described by a Map with a required `url` field and
-    optional `headers`, `mode`, and `log-level` fields:
+    optional `headers`, `mode`, `log-level`, and `auth` fields:
 
     ```hot
     {url: "https://mcp.weather.example.com/mcp",
@@ -122,12 +122,12 @@ fn (spec: Any): Map {
 validate-config
 meta {
     doc: """
-    Extract the `{url, headers, mode, log-level}` slice the rest of the
+    Extract the `{url, headers, mode, log-level, auth}` slice the rest of the
     bridge needs.
 
     Requires a non-empty Str `url`. `headers` defaults to `{}`, `mode`
-    to `"auto"`, and `log-level` to null. Other keys on the input config
-    are silently ignored.
+    to `"auto"`, and `log-level` and `auth` to null. Other keys on the input
+    config are silently ignored.
 
     Fails with a single error pointing at the server label when the
     required shape isn't met.
@@ -162,7 +162,8 @@ fn (resolved: Map): Map {
                 url: url,
                 headers: or(get(config, "headers"), {}),
                 mode: get(config, "mode", "auto"),
-                log-level: get(config, "log-level", null)
+                log-level: get(config, "log-level", null),
+                auth: get(config, "auth", null)
             }
         }
     }
@@ -225,14 +226,33 @@ fn (session: ::mcp-types/Session, remote: ::mcp-types/Tool): ::ai-tool/Tool {
 // Top-level entry points
 // ============================================================================
 
+server-tools
+meta {no-doc: true}
+fn (validated: Map): Vec<::ai-tool/Tool> {
+    session ::client/connect(
+        validated.url,
+        CLIENT-INFO,
+        null,
+        ::mcp-types/ConnectionOptions({
+            mode: validated.mode,
+            headers: validated.headers,
+            log-level: validated.log-level,
+            auth: validated.auth
+        })
+    )
+    remote-tools if(is-err(session), session, ::mcp-tools/list-all(session))
+    if(is-err(remote-tools), remote-tools, map(remote-tools, (rt) { wrap-remote-tool(session, rt) }))
+}
+
 from-server
 meta {
     doc: """
     Connect to a single MCP server (lazy: this performs the network
     handshake) and return its tool list as `Vec<::ai::tool/Tool>`.
 
-    `config` must contain a `url` and may contain `headers`, `mode`, and
-    `log-level`; other keys are ignored (see `validate-config`).
+    `config` must contain a `url` and may contain `headers`, `mode`,
+    `log-level`, and `auth` (an `::mcp::types/AuthOptions`); other keys are
+    ignored (see `validate-config`).
 
     **Example**
 
@@ -246,28 +266,17 @@ meta {
     """
 }
 fn (config: Map): Vec<::ai-tool/Tool> {
-    validated validate-config({ name: null, config: config })
-    session ::client/connect(
-        validated.url,
-        CLIENT-INFO,
-        null,
-        ::mcp-types/ConnectionOptions({
-            mode: validated.mode,
-            headers: validated.headers,
-            log-level: validated.log-level
-        })
-    )
-    remote-tools ::mcp-tools/list-all(session)
-    map(remote-tools, (rt) { wrap-remote-tool(session, rt) })
+    server-tools(validate-config({name: null, config: config}))
 }
 
 for-agent
 meta {
     doc: """
     Resolve every entry in `specs` to a remote tool list and concatenate
-    the results. Empty `specs` returns `[]`. Errors from individual
-    servers propagate as failures so the agent operator sees the
-    misconfiguration immediately rather than silently dropping tools.
+    the results. Empty `specs` returns `[]`. When a server can't be used, its
+    Err is returned instead, so a missing tool is never silent. With `auth`,
+    that can be an Err that asks for a user to sign in: see
+    `::mcp::auth/is-sign-in-required`.
 
     **Example**
 
@@ -286,23 +295,11 @@ meta {
 fn (specs: Vec<Any>?): Vec<::ai-tool/Tool> {
     cond {
         or(is-null(specs), is-empty(specs)) => { [] }
-        => { reduce(specs, (acc, spec) {
-            resolved resolve-spec(spec)
-            validated validate-config(resolved)
-            session ::client/connect(
-                validated.url,
-                CLIENT-INFO,
-                null,
-                ::mcp-types/ConnectionOptions({
-                    mode: validated.mode,
-                    headers: validated.headers,
-                    log-level: validated.log-level
-                })
-            )
-            remote-tools ::mcp-tools/list-all(session)
-            wrapped map(remote-tools, (rt) { wrap-remote-tool(session, rt) })
-            concat(acc, wrapped)
-        }, []) }
+        => {
+            tools server-tools(validate-config(resolve-spec(first(specs))))
+            others if(is-err(tools), tools, for-agent(rest(specs)))
+            if(is-err(others), others, concat(tools, others))
+        }
     }
 }
 
@@ -323,7 +320,8 @@ meta {
     The MCP handshake happens here, not inside `::ai::chat/run-loop`, so
     callers can decide when to pay the network cost (typically once per
     agent invocation) and surface connection failures in their own
-    error path rather than mid-conversation.
+    error path rather than mid-conversation. A server that can't be used
+    is returned as its Err, as `for-agent` does.
 
     **Example**
 
@@ -354,8 +352,13 @@ fn (opts: ::ai-chat/ChatOptions, mcp-servers: Vec<Any>?): ::ai-chat/ChatOptions 
             local or(opts.tools, [])
             local-names map(local, %.name)
             remote for-agent(mcp-servers)
-            deduped filter(remote, not(in(%.name, local-names)))
-            ::ai-chat/ChatOptions({...untype(opts), tools: concat(local, deduped)})
+            cond {
+                is-err(remote) => { remote }
+                => {
+                    deduped filter(remote, not(in(%.name, local-names)))
+                    ::ai-chat/ChatOptions({...untype(opts), tools: concat(local, deduped)})
+                }
+            }
         }
     }
 }

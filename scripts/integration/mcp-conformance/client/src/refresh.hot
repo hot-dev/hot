@@ -1,0 +1,118 @@
+::mcp-conformance::refresh ns
+meta {
+    doc: """
+How the MCP client keeps a sign-in going: refresh, several runs at once, a
+revoked token, an authorization server that is down, more scopes, and the end of
+a sign-in. ../refresh.mjs has the server.
+"""
+}
+
+::auth ::mcp::auth
+::client ::mcp::client
+::http ::hot::http
+::tools ::mcp::tools
+::types ::mcp::types
+
+BASE ::hot::env/get("MCP_REFRESH_SERVER", "")
+SERVER `${BASE}/mcp`
+USER {redirect-uri: `${BASE}/callback`, token-store: "refresh"}
+
+set fn (changes: Map): Any { ::http/request("POST", `${BASE}/set`, {}, changes) }
+
+// The authorization server's requests since the last call.
+log fn (): Vec<Str> { ::http/request("GET", `${BASE}/log`, {}, null).body }
+
+expect fn (what: Str, expected: Any, actual: Any): Any {
+  if(eq(expected, actual), println(`ok   ${what}`), fail(`${what}: expected ${to-json(expected)}, got ${to-json(actual)}`))
+}
+
+connect fn (auth: Map): Any {
+  ::client/connect(SERVER, ::types/ClientInfo({name: "refresh", version: "1.0.0"}), null, ::types/ConnectionOptions({auth: auth}))
+}
+
+expire fn (): Any {
+  auth ::auth/check-options(USER)
+  ::auth/save-entry(SERVER, auth, assoc(::auth/load-entry(SERVER, auth), "expires-at", 1))
+}
+
+sign-in fn (result: Result): Any {
+  required err-value(result)
+  ::auth/finish-sign-in(USER, ::http/request("GET", required.url, {}, null).body, required.state)
+}
+
+outcome fn (result: Result): Str {
+  cond {
+    ::auth/is-sign-in-required(result) => { "sign in" }
+    is-err(result) => { err-value(result).code }
+    => { "ok" }
+  }
+}
+
+main fn () {
+  first-try connect(USER)
+  expect("asks to sign in", "sign in", outcome(first-try))
+  expect("gives the same link again", err-value(first-try).url, err-value(connect(USER)).url)
+  sign-in(first-try)
+  session connect(USER)
+  expect("registers and signs in once", ["register", "authorize read", "authorization_code"], log())
+
+  expire()
+  expect("an expired token", "ok", outcome(::tools/list(session)))
+  expect("is refreshed", ["refresh_token"], log())
+
+  expire()
+  set({delay: 1000})
+  together parallel {
+    a outcome(::tools/list(session))
+    b outcome(::tools/list(session))
+    c outcome(::tools/list(session))
+  }
+
+  set({delay: 0})
+  expect("of several calls at once, one refreshes", ["refresh_token"], log())
+  expect("and the others can try again", ["ok", "refresh_in_progress", "refresh_in_progress"], sort(vals(together)))
+
+  set({revoke: true})
+  expect("a revoked access token", "ok", outcome(::tools/list(session)))
+  expect("is refreshed too", ["refresh_token"], log())
+
+  expire()
+  set({failure: 503})
+  expect("an authorization server that is down", "server_error", outcome(::tools/list(session)))
+  set({failure: null})
+  expect("doesn't end the sign-in", "ok", outcome(::tools/list(session)))
+  log()
+
+  more ::tools/call(session, "save", {})
+  expect("a call that needs another scope", "sign in", outcome(more))
+  expect("leaves the sign-in as it is", "ok", outcome(::tools/list(session)))
+  sign-in(more)
+  expect("works after the user allows it", "ok", outcome(::tools/call(session, "save", {})))
+  expect("and keeps the scopes there were", ["authorize read write", "authorization_code"], log())
+
+  expire()
+  set({failure: 400})
+  over ::tools/list(session)
+  expect("a refresh token that has ended", "sign in", outcome(over))
+  set({failure: null})
+  sign-in(over)
+  expect("needs a new sign-in", "ok", outcome(::tools/list(session)))
+  expect("with the same scopes", ["refresh_token", "authorize read write", "authorization_code"], log())
+
+  ::auth/forget-tokens(SERVER, USER)
+  expect("forgotten tokens need one too", "sign in", outcome(::tools/list(session)))
+  log()
+
+  program {issuer: BASE, client-id: "agent", client-secret: "test-secret-agent"}
+  agent connect(program)
+  expect("a program signs in as itself", "ok", outcome(::tools/list(agent)))
+  expect("and gets more scopes by itself", "ok", outcome(::tools/call(agent, "save", {})))
+  expect("with one request each", ["client_credentials", "client_credentials"], log())
+  set({revoke: true})
+  expect("also after its token is revoked", "ok", outcome(::tools/call(agent, "save", {})))
+  set({revoke: true})
+  events collect(::tools/call-stream(agent, "save", {}))
+  expect("and for a call that streams", ["saved"], map(events, first(%.data.result.content).text))
+  elsewhere connect({...program, issuer: "https://other.example.com"})
+  expect("but gives its secret to its own issuer only", "issuer_mismatch", outcome(elsewhere))
+}

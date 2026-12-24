@@ -1,0 +1,28 @@
+::hot::conf ns
+
+::env ::hot::env
+
+// The Hot MCP client that ../run.sh runs against the conformance suite's
+// servers. Everything it writes stays under the script's state directory.
+
+state-dir ::env/get("MCP_CONFORMANCE_STATE", ".hot")
+
+// A new database accepts only this identity.
+hot.set.profile "local-dev"
+hot.set.project "mcp-conformance-client"
+
+hot.profile.local-dev.user.email "local@hot.dev"
+hot.profile.local-dev.org.slug "local"
+hot.profile.local-dev.env.name "development"
+
+hot.project.mcp-conformance-client.src.paths ["./scripts/integration/mcp-conformance/client/src"]
+hot.project.mcp-conformance-client.deps {
+    "hot.dev/mcp":      { "local": "./hot/pkg/mcp" },
+    "hot.dev/hot-ai":   { "local": "./hot/pkg/hot-ai" },
+    "hot.dev/json-rpc": { "local": "./hot/pkg/json-rpc" },
+    "hot.dev/oauth2":   { "local": "./hot/pkg/oauth2" }
+}
+
+hot.db.uri `sqlite:${state-dir}/client.db`
+hot.log.level "warn"
+hot.log.target "stdout"

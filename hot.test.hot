@@ -36,6 +36,7 @@ hot.project.hot-dev.deps {
     // MCP packages
     "hot.dev/json-rpc": { "local": "./hot/pkg/json-rpc" },
     "hot.dev/mcp": { "local": "./hot/pkg/mcp" },
+    "hot.dev/oauth2": { "local": "./hot/pkg/oauth2" },
 
     // AI packages used by checked demos
     "hot.dev/anthropic": { "local": "./hot/pkg/anthropic" },
@@ -133,7 +134,8 @@ hot.project.pkg-test-mcp.test.paths ["./hot/pkg/mcp/test"]
 hot.project.pkg-test-mcp.test.capture true
 hot.project.pkg-test-mcp.deps {
     "hot.dev/hot-ai":   { "local": "./hot/pkg/hot-ai" },
-    "hot.dev/json-rpc": { "local": "./hot/pkg/json-rpc" }
+    "hot.dev/json-rpc": { "local": "./hot/pkg/json-rpc" },
+    "hot.dev/oauth2":   { "local": "./hot/pkg/oauth2" }
 }
 
 // PersonalAgent demo tests

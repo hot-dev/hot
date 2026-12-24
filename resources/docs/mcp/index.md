@@ -956,6 +956,81 @@ fn (data: Map): Map {
 }
 ```
 
+## Calling MCP Servers from Hot {#client}
+
+The [`hot.dev/mcp`](/pkg/hot.dev/mcp) package connects your Hot code to any MCP server, and its `::mcp::ai` namespace gives a server's tools to an agent. The [discovery example](#example-modern-discovery-with-curl) above shows a connection with an API key.
+
+For a server that asks for OAuth access tokens, pass `auth` instead. The client reads from the server which authorization server to use, adds the token to every request, refreshes it, and asks for more scopes when a call needs them.
+
+### Signing a User In
+
+With a `redirect-uri`, a person signs in. A call that needs them returns an Err with the URL to send them to. The sign-in page sends them back to a webhook of yours, which stores the tokens:
+
+```hot
+::auth ::mcp::auth
+::mcp ::mcp::client
+::tools ::mcp::tools
+::types ::mcp::types
+HttpRequest ::hot::http/HttpRequest
+HttpResponse ::hot::http/HttpResponse
+
+auth-for fn (user-id: Str): ::types/AuthOptions {
+  ::types/AuthOptions({
+    redirect-uri: ::hot::ctx/get("mcp.redirect-uri"),
+    token-store: "mcp-sign-ins",
+    token-store-key: user-id
+  })
+}
+
+// {tools: [...]}, or {sign-in: "https://..."} for your page to send the user to
+list-tools fn (user-id: Str): Map {
+  options ::types/ConnectionOptions({auth: auth-for(user-id)})
+  info ::types/ClientInfo({name: "my-app", version: "1.0.0"})
+  session ::mcp/connect("https://mcp.example.com/mcp", info, null, options)
+  tools if(is-err(session), session, ::tools/list(session))
+  cond {
+    ::auth/is-sign-in-required(tools) => { {sign-in: err-value(tools).url} }
+    is-err(tools) => { tools }
+    => { {tools: map(tools, %.name)} }
+  }
+}
+
+signed-in
+meta {webhook: {service: "mcp", path: "/signed-in", method: "GET"}}
+fn (request: HttpRequest): HttpResponse {
+  done ::auth/finish-sign-in(auth-for("any"), request.query)
+  page if(is-err(done), "sign-in-failed", "connected")
+  HttpResponse({status: 302, headers: {Location: `https://app.example.com/${page}`}})
+}
+```
+
+The `redirect-uri` is the complete URL of that webhook, with the token at its end. Copy it from the **Webhooks** view, or from `hot webhooks --local` during development, into a [context variable](/docs/app#context-variables).
+
+A few things to know:
+
+- **Whoever opens the URL connects their account** to the `token-store-key` it was made for, so give it only to that user. If your callback can recognize their browser, keep the `state` from the Err in their session and pass it to `finish-sign-in` as a third argument.
+- **Your app needs no registration** with servers that support dynamic client registration or Client ID Metadata Documents (set `client-metadata-url`). For others, register it by hand and set `client-id`, `client-secret`, and the `issuer` they belong to.
+- **Tokens are masked in call records**, but the store holds them as they are. `forget-tokens` removes them.
+- **Two runs that need a new token at once** don't both ask for one. If the old token has already expired, the second gets an Err with the code `refresh_in_progress`; try again shortly.
+
+### Signing In as a Program
+
+Without a `redirect-uri`, the client signs in as itself with the client credentials grant:
+
+```hot
+::types ::mcp::types
+
+options ::types/ConnectionOptions({
+  auth: ::types/AuthOptions({
+    issuer: "https://auth.example.com",
+    client-id: "my-agent",
+    client-secret: ::hot::ctx/get("mcp.client.secret")
+  })
+})
+```
+
+See [`::mcp::auth`](/pkg/hot.dev/mcp/mcp/auth) for all options and errors.
+
 ## Best Practices
 
 **Write clear descriptions.** AI models rely on tool descriptions to decide which tool to use. Be specific about what the tool does, what it returns, and any side effects.

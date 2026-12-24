@@ -140,11 +140,16 @@ fn (session: ::types/Session, filter: ::types/SubscriptionFilter): Iter {
     "subscriptions/listen",
     {notifications: notifications}
   )
-  Iter(map(collect(response.body), (frame) {
-    ::types/StreamEvent({
-      event: frame.event,
-      data: from-json(frame.data),
-      id: frame.id
-    })
-  }))
+  cond {
+    is-err(response) => { response }
+    => {
+      Iter(map(collect(response.body), (frame) {
+        ::types/StreamEvent({
+          event: frame.event,
+          data: frame.data,
+          id: frame.id
+        })
+      }))
+    }
+  }
 }

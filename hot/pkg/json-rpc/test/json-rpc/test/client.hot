@@ -61,3 +61,10 @@ fn () {
     assert-eq("HTTP 502", error.message)
     assert-eq("upstream unavailable", error.data)
 }
+
+test-send-to-a-closed-port-is-an-err
+meta ["test"]
+fn () {
+    sent ::client/send("http://127.0.0.1:1/rpc", {}, ::client/request("ping", {}))
+    assert(is-err(sent), "the caller can check it")
+}

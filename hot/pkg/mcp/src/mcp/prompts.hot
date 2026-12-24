@@ -17,6 +17,7 @@ meta {
 List prompts available on the MCP server (first page).
 
 Returns a Vec of Prompt, each with `name`, `description`, and `arguments` fields.
+Returns err() when the request fails.
 
 **Example**
 
@@ -32,7 +33,12 @@ first(prompts).name // => "code-review"
 }
 fn (session: ::types/Session): Vec<::types/Prompt> {
   result ::client/session-request(session, "prompts/list", {})
-  map(get(result, "prompts", []), ::types/Prompt(%))
+  cond {
+    is-err(result) => { result }
+    => {
+      map(get(result, "prompts", []), ::types/Prompt(%))
+    }
+  }
 }
 
 // List prompts with explicit cursor for manual pagination.
@@ -42,6 +48,7 @@ meta {
 List prompts with an explicit cursor for manual pagination.
 
 Returns a Map with `prompts` (Vec of Prompt) and `next-cursor` (Str or null).
+Returns err() when the request fails.
 Pass null as the cursor for the first page.
 
 **Example**
@@ -59,13 +66,18 @@ page.next-cursor // => "cursor-abc" or null
 fn (session: ::types/Session, cursor: Str?): Map {
   params {} |> assoc-some("cursor", cursor)
   result ::client/session-request(session, "prompts/list", params)
-  {
-    prompts: map(get(result, "prompts", []), ::types/Prompt(%)),
-    next-cursor: get(result, "nextCursor", null),
-    result-type: get(result, "resultType", "complete"),
-    ttl-ms: get(result, "ttlMs", null),
-    cache-scope: get(result, "cacheScope", null),
-    meta: get(result, "_meta", null)
+  cond {
+    is-err(result) => { result }
+    => {
+      {
+        prompts: map(get(result, "prompts", []), ::types/Prompt(%)),
+        next-cursor: get(result, "nextCursor", null),
+        result-type: get(result, "resultType", "complete"),
+        ttl-ms: get(result, "ttlMs", null),
+        cache-scope: get(result, "cacheScope", null),
+        meta: get(result, "_meta", null)
+      }
+    }
   }
 }
 
@@ -96,14 +108,17 @@ fn (session: ::types/Session): Vec<::types/Prompt> {
 // Recursive pagination helper (TCO).
 collect-pages
 meta {no-doc: true}
-fn cond (session: ::types/Session, cursor: Str?, acc: Vec): Vec {
-  => {
-    params {} |> assoc-some("cursor", cursor)
-    result ::client/session-request(session, "prompts/list", params)
-    items map(get(result, "prompts", []), ::types/Prompt(%))
-    combined concat(acc, items)
-    next-cursor get(result, "nextCursor", null)
-    if(is-null(next-cursor), combined, collect-pages(session, next-cursor, combined))
+fn (session: ::types/Session, cursor: Str?, acc: Vec): Vec {
+  params {} |> assoc-some("cursor", cursor)
+  result ::client/session-request(session, "prompts/list", params)
+  cond {
+    is-err(result) => { result }
+    => {
+      items map(get(result, "prompts", []), ::types/Prompt(%))
+      combined concat(acc, items)
+      next-cursor get(result, "nextCursor", null)
+      if(is-null(next-cursor), combined, collect-pages(session, next-cursor, combined))
+    }
   }
 }
 
@@ -132,13 +147,18 @@ fn (session: ::types/Session, name: Str, arguments: Map?): Map {
     name: name,
     arguments: or(arguments, {})
   })
-  {
-    description: get(result, "description", null),
-    messages: map(get(result, "messages", []), ::types/PromptMessage(%)),
-    result-type: get(result, "resultType", "complete"),
-    input-requests: get(result, "inputRequests", null),
-    request-state: get(result, "requestState", null),
-    meta: get(result, "_meta", null)
+  cond {
+    is-err(result) => { result }
+    => {
+      {
+        description: get(result, "description", null),
+        messages: map(get(result, "messages", []), ::types/PromptMessage(%)),
+        result-type: get(result, "resultType", "complete"),
+        input-requests: get(result, "inputRequests", null),
+        request-state: get(result, "requestState", null),
+        meta: get(result, "_meta", null)
+      }
+    }
   }
 }
 
@@ -168,7 +188,8 @@ messages ::prompts/get-prompt(session, "greeting", {})
 """
 }
 fn (session: ::types/Session, name: Str, arguments: Map?): Vec<::types/PromptMessage> {
-  get-result(session, name, arguments).messages
+  result get-result(session, name, arguments)
+  if(is-err(result), result, result.messages)
 }
 
 get-with-input
@@ -195,5 +216,5 @@ fn (session: ::types/Session, name: Str, arguments: Map?, handler: Fn, max-round
     handler,
     max-rounds
   )
-  map(get(result, "messages", []), ::types/PromptMessage(%))
+  if(is-err(result), result, map(get(result, "messages", []), ::types/PromptMessage(%)))
 }

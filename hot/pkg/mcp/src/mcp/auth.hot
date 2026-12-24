@@ -1,0 +1,1502 @@
+::mcp::auth ns
+meta {
+    doc: """
+    OAuth sign-in for MCP servers that protect their tools, following the
+    authorization rules of MCP 2026-07-28.
+
+    Put an `::mcp::types/AuthOptions` in the `auth` field of
+    `::mcp::types/ConnectionOptions`. The client then adds an access token to
+    every request, gets a new one before it expires or when the server answers
+    `401`, and asks for more scopes when the server says a call needs them.
+
+    **For a program.** Without a `redirect-uri` the client signs in as itself,
+    with the client credentials grant:
+
+    ```hot
+    ::client ::mcp::client
+    ::types ::mcp::types
+
+    options ::types/ConnectionOptions({
+      auth: ::types/AuthOptions({
+        issuer: "https://auth.example.com",
+        client-id: "my-agent",
+        client-secret: ::hot::ctx/get("mcp.client.secret")
+      })
+    })
+    info ::types/ClientInfo({name: "my-agent", version: "1.0.0"})
+    session ::client/connect("https://mcp.example.com/mcp", info, null, options)
+    ```
+
+    **For a user.** With a `redirect-uri`, a person signs in on the server's
+    sign-in page. Any call that needs it returns an Err with a
+    `::mcp::types/SignInRequired`: send the user to its `url`. The page sends
+    them back to your `redirect-uri`, where `finish-sign-in` stores the tokens.
+    From then on, runs with the same options are signed in.
+
+    ```hot
+    ::auth ::mcp::auth
+    ::client ::mcp::client
+    ::tools ::mcp::tools
+    ::types ::mcp::types
+    HttpRequest ::hot::http/HttpRequest
+    HttpResponse ::hot::http/HttpResponse
+
+    auth-for fn (user-id: Str): ::types/AuthOptions {
+      ::types/AuthOptions({
+        redirect-uri: ::hot::ctx/get("mcp.redirect-uri"),
+        token-store: "mcp-sign-ins",
+        token-store-key: user-id
+      })
+    }
+
+    // {tools: [...]}, or {sign-in: "https://..."} for your page to send the user to
+    list-tools fn (user-id: Str): Map {
+      options ::types/ConnectionOptions({auth: auth-for(user-id)})
+      info ::types/ClientInfo({name: "my-app", version: "1.0.0"})
+      session ::client/connect("https://mcp.example.com/mcp", info, null, options)
+      tools if(is-err(session), session, ::tools/list(session))
+      cond {
+        ::auth/is-sign-in-required(tools) => { {sign-in: err-value(tools).url} }
+        is-err(tools) => { tools }
+        => { {tools: map(tools, %.name)} }
+      }
+    }
+
+    signed-in
+    meta {webhook: {service: "mcp", path: "/signed-in", method: "GET"}}
+    fn (request: HttpRequest): HttpResponse {
+      done ::auth/finish-sign-in(auth-for("any"), request.query)
+      page if(is-err(done), "sign-in-failed", "connected")
+      HttpResponse({status: 302, headers: {Location: `https://app.example.com/${page}`}})
+    }
+    ```
+
+    The `redirect-uri` is the complete URL of that webhook, with the token at
+    its end: copy it from the **Webhooks** view, or from `hot webhooks --local`
+    during development, into a context variable.
+
+    **Whose account it is.** Whoever opens a sign-in URL connects *their*
+    account to the `token-store-key` it was made for, so give the URL only to
+    that user. When you can recognize their browser, let `finish-sign-in` check
+    it: keep the `state` of the `SignInRequired` in the user's session or a
+    cookie, and pass it as `expected-state`.
+
+    **Which client this is.** The server's authorization server has to know your
+    app. In this order, the client uses the `client-id` you registered there, a
+    `client-metadata-url` if the authorization server reads those, or it
+    registers itself. A `client-id` needs its `issuer`: credentials go to that
+    authorization server alone, whatever the MCP server names.
+
+    **Where tokens are.** In the `::hot::store` Map named by `token-store`, or,
+    without one, in the run's context until the run ends. A user's sign-in needs
+    a store. Tokens are masked in call records, but a store holds them as they
+    are, so restrict who can read it. Two runs that need a new token at once
+    don't both ask for one: authorization servers may end a sign-in when a
+    refresh token is used twice.
+    """
+}
+
+::b64 ::hot::base64
+::ctx ::hot::ctx
+::hash ::hot::hash
+::http ::hot::http
+::oauth2 ::oauth2
+::regex ::hot::regex
+::rpc ::json-rpc::client
+::rpc-types ::json-rpc::types
+::store ::hot::store
+::time ::hot::time
+::types ::mcp::types
+::uri ::hot::uri
+
+HttpResponse ::hot::http/HttpResponse
+StreamingHttpResponse ::hot::http/StreamingHttpResponse
+
+CACHE_PREFIX "mcp.token-cache."
+
+// A token is replaced this long before it expires.
+EXPIRY_MARGIN_MS 60000
+
+// How long one run may take to refresh before another may try.
+LEASE_MS 30000
+
+// A sign-in URL is given again while younger than this, so a run that repeats
+// every minute doesn't invalidate the link a user is about to open ...
+SIGN_IN_REUSE_MS 300000
+
+// ... and works until this age.
+SIGN_IN_LIFETIME_MS 600000
+
+now-ms
+meta {no-doc: true}
+fn (): Int {
+  ::time/epoch-millis(::time/now())
+}
+
+// Parts of a message can come from another server or a callback's query, and an
+// app may show it on a page, so it never has markup.
+auth-error
+meta {no-doc: true}
+fn (code: Str, message: Str): ::types/AuthError {
+  ::types/AuthError({
+    code: ::regex/replace-all(code, "[^A-Za-z0-9_.:/-]", ""),
+    message: `mcp: ${::regex/replace-all(message, "[<>]", "")}`
+  })
+}
+
+is-sign-in-required
+meta {
+    doc: """
+    Whether a result is an Err that asks for a user to sign in. Its
+    `err-value` is then a `::mcp::types/SignInRequired`.
+
+    **Example**
+
+    ```hot
+    required ::mcp::types/SignInRequired({
+      message: "Sign in to https://mcp.example.com/mcp",
+      url: "https://auth.example.com/authorize?client_id=my-app",
+      state: "af0ifjsldkj",
+      server: "https://mcp.example.com/mcp"
+    })
+    ::mcp::auth/is-sign-in-required(err(required))  // true
+    ::mcp::auth/is-sign-in-required(err("timed out"))  // false
+    ```
+    """
+}
+fn (result: Result): Bool {
+  and(is-err(result), is-type(err-value(result), ::types/SignInRequired))
+}
+
+// ============================================================================
+// Scopes and challenges
+// ============================================================================
+
+scope-list
+meta {no-doc: true}
+fn (scope: Str?): Vec<Str> {
+  filter(split(or(scope, ""), " "), not(is-empty(%)))
+}
+
+join-scopes
+meta {no-doc: true}
+fn (scopes: Vec): Str? {
+  if(is-empty(scopes), null, join(distinct(scopes), " "))
+}
+
+scope-union
+meta {
+    doc: """
+    Every scope of two space-separated lists once, or null when there is none.
+
+    **Example**
+
+    ```hot
+    ::mcp::auth/scope-union("files:read", "files:write files:read")  // "files:read files:write"
+    ::mcp::auth/scope-union(null, "")  // null
+    ```
+    """
+}
+fn (first-scopes: Str?, second-scopes: Str?): Str? {
+  join-scopes(concat(scope-list(first-scopes), scope-list(second-scopes)))
+}
+
+parse-challenge
+meta {
+    doc: """
+    Read the `WWW-Authenticate` header of a `401` or `403`: the URL of the
+    server's `resource-metadata`, the `scope` the call needs, and the `error`.
+    A part the server left out is null.
+
+    **Example**
+
+    ```hot
+    challenge ::mcp::auth/parse-challenge({
+      "www-authenticate": "Bearer error=\"insufficient_scope\", scope=\"files:write\""
+    })
+    challenge.scope  // "files:write"
+    challenge.error  // "insufficient_scope"
+    challenge.resource-metadata  // null
+    ```
+    """
+}
+fn (headers: Map?): Map {
+  header or(
+    get(or(headers, {}), "www-authenticate", null),
+    get(or(headers, {}), "WWW-Authenticate", null),
+    ""
+  )
+  bearer ::regex/is-match(header, "(?i)(^|,\\s*)bearer(\\s|$)")
+  read (name) {
+    found if(
+      bearer,
+      ::regex/find-all(header, `(?i)[\\s,]${name}\\s*=\\s*("[^"]*"|[^\\s,"]+)`),
+      []
+    )
+    cond {
+      is-empty(found) => { null }
+      => {
+        value ::regex/replace(first(found).match, "^[^=]*=\\s*", "")
+        bare ::regex/replace-all(value, "^\"|\"$", "")
+        if(is-empty(bare), null, bare)
+      }
+    }
+  }
+  {
+    resource-metadata: read("resource_metadata"),
+    scope: read("scope"),
+    error: read("error")
+  }
+}
+
+// ============================================================================
+// Discovery
+// ============================================================================
+
+// The parts of a URL, or null: these come from other servers, and `uri/parse`
+// stops the run on text that isn't a URL.
+url-parts
+meta {no-doc: true}
+fn (url: Any): Map? {
+  parts if(and(is-str(url), ::uri/is-valid(url)), ::uri/parse(url), null)
+  if(is-null(get(or(parts, {}), "host", null)), null, parts)
+}
+
+is-secure-url
+meta {
+    doc: """
+    Whether a URL may receive credentials: `https`, or this machine during
+    development.
+
+    **Example**
+
+    ```hot
+    ::mcp::auth/is-secure-url("https://auth.example.com/token")  // true
+    ::mcp::auth/is-secure-url("http://localhost:4681/token")  // true
+    ::mcp::auth/is-secure-url("http://auth.example.com/token")  // false
+    ```
+    """
+}
+fn (url: Any): Bool {
+  parts url-parts(url)
+  or(eq(get(or(parts, {}), "scheme", null), "https"), and(is-local(url), eq(parts.scheme, "http")))
+}
+
+// Whether a URL is on this machine.
+is-local
+meta {no-doc: true}
+fn (url: Any): Bool {
+  host lowercase(or(get(or(url-parts(url), {}), "host", null), ""))
+  or(in(host, ["localhost", "127.0.0.1", "::1", "[::1]"]), ends-with(host, ".localhost"))
+}
+
+// Whether to follow a URL that a server named. One on the internet can't send
+// the client to this machine.
+may-follow
+meta {no-doc: true}
+fn (url: Any, source: Str): Bool {
+  and(is-secure-url(url), or(is-local(source), not(is-local(url))))
+}
+
+origin
+meta {no-doc: true}
+fn (url: Str): Str {
+  parsed ::uri/parse(url)
+  scheme lowercase(parsed.scheme)
+  standard-port if(eq(scheme, "https"), 443, 80)
+  port or(parsed.port, standard-port)
+  suffix if(eq(port, standard-port), "", `:${port}`)
+  `${scheme}://${lowercase(or(parsed.host, ""))}${suffix}`
+}
+
+path-of
+meta {no-doc: true}
+fn (url: Str): Str {
+  ::regex/replace(or(::uri/parse(url).path, ""), "/+$", "")
+}
+
+resource-metadata-urls
+meta {
+    doc: """
+    Where the metadata of a protected MCP server can be, in the order to try,
+    when its challenge doesn't say (RFC 9728).
+
+    **Example**
+
+    ```hot
+    ::mcp::auth/resource-metadata-urls("https://mcp.example.com/public/mcp")
+    // ["https://mcp.example.com/.well-known/oauth-protected-resource/public/mcp",
+    //  "https://mcp.example.com/.well-known/oauth-protected-resource"]
+    ```
+    """
+}
+fn (server: Str): Vec<Str> {
+  root `${origin(server)}/.well-known/oauth-protected-resource`
+  distinct([`${root}${path-of(server)}`, root])
+}
+
+issuer-metadata-urls
+meta {
+    doc: """
+    Where the metadata of an authorization server can be, in the order to try:
+    OAuth 2.0 first, then OpenID Connect.
+
+    **Example**
+
+    ```hot
+    ::mcp::auth/issuer-metadata-urls("https://auth.example.com/tenant1")
+    // ["https://auth.example.com/.well-known/oauth-authorization-server/tenant1",
+    //  "https://auth.example.com/.well-known/openid-configuration/tenant1",
+    //  "https://auth.example.com/tenant1/.well-known/openid-configuration"]
+    ```
+    """
+}
+fn (issuer: Str): Vec<Str> {
+  base origin(issuer)
+  path path-of(issuer)
+  distinct([
+    `${base}/.well-known/oauth-authorization-server${path}`,
+    `${base}/.well-known/openid-configuration${path}`,
+    `${base}${path}/.well-known/openid-configuration`
+  ])
+}
+
+fetch-metadata
+meta {no-doc: true}
+fn cond (urls: Vec<Str>, what: Str): Map {
+  is-empty(urls) => { err(auth-error("metadata_not_found", `${what} was not found`)) }
+  => {
+    url first(urls)
+    response ::http/request("GET", url, {Accept: "application/json"}, null)
+    cond {
+      is-err(response) => {
+        err(auth-error("metadata_unavailable", `${what} could not be read from ${url}: ${err-message(response)}`))
+      }
+
+      and(eq(response.status, 200), is-map(response.body)) => { response.body }
+      or(lt(response.status, 500), eq(response.status, 502)) => { fetch-metadata(rest(urls), what) }
+      => {
+        err(auth-error("metadata_unavailable", `${what} could not be read from ${url}: HTTP ${response.status}`))
+      }
+    }
+  }
+}
+
+covers-server
+meta {
+    doc: """
+    Whether the `resource` in a server's metadata stands for the server: the
+    same origin, and the same path or one above it. Tokens for any other
+    resource must not be sent to it.
+
+    **Example**
+
+    ```hot
+    ::mcp::auth/covers-server("https://mcp.example.com/mcp", "https://mcp.example.com/mcp")  // true
+    ::mcp::auth/covers-server("https://mcp.example.com", "https://mcp.example.com/mcp")  // true
+    ::mcp::auth/covers-server("https://other.example.com/mcp", "https://mcp.example.com/mcp")  // false
+    ```
+    """
+}
+fn (resource: Any, server: Str): Bool {
+  and(
+    is-some(url-parts(resource)),
+    eq(origin(resource), origin(server)),
+    starts-with(`${path-of(server)}/`, `${path-of(resource)}/`)
+  )
+}
+
+same-issuer
+meta {no-doc: true}
+fn (named: Any, issuer: Str): Bool {
+  // A final slash is the one difference tolerated, as in the TypeScript SDK:
+  // resource metadata often adds or drops it.
+  and(is-str(named), eq(::regex/replace(named, "/$", ""), ::regex/replace(issuer, "/$", "")))
+}
+
+check-issuer-metadata
+meta {no-doc: true}
+fn cond (issuer: Str, metadata: Map): Map {
+  not(same-issuer(get(metadata, "issuer", null), issuer)) => {
+    err(auth-error("issuer_mismatch", `the metadata of ${issuer} names another issuer, ${get(metadata, "issuer", null)}`))
+  }
+
+  not(may-follow(get(metadata, "token_endpoint", null), issuer)) => {
+    err(auth-error("insecure_endpoint", `the token endpoint of ${issuer} is not an https URL that can be used`))
+  }
+  => { metadata }
+}
+
+// Servers from before MCP 2025-06-18 have no resource metadata: they are their
+// own authorization server.
+discover-at-origin
+meta {no-doc: true}
+fn (server: Str, missing: Result): Map {
+  issuer origin(server)
+  metadata fetch-metadata(issuer-metadata-urls(issuer), `the metadata of ${issuer}`)
+  checked if(is-err(metadata), missing, check-issuer-metadata(issuer, metadata))
+  if(is-err(checked), checked, {resource: null, scopes: null, issuer: checked.issuer, metadata: checked})
+}
+
+discover
+meta {
+    doc: """
+    Find out how to sign in to an MCP server: its `resource` identifier, the
+    `scopes` it lists, the `issuer` of its tokens and that authorization
+    server's `metadata`. Returns an Err when a document is missing or names
+    another server.
+
+    `challenge` is what `parse-challenge` read from a `401`, or null to look at
+    the well-known addresses.
+
+    **Example**
+
+    ```hot
+    found ::mcp::auth/discover("https://mcp.example.com/mcp", null)
+    found.issuer  // "https://auth.example.com"
+    found.metadata.token_endpoint
+    ```
+    """
+}
+fn (server: Str, challenge: Map?): Map {
+  named get(or(challenge, {}), "resource-metadata", null)
+  resource cond {
+    is-null(url-parts(server)) => { err(auth-error("invalid_options", `${server} is not a URL`)) }
+    and(is-some(named), not(may-follow(named, server))) => {
+      err(auth-error("insecure_endpoint", `${server} names metadata that is not at an https URL that can be used`))
+    }
+    => {
+      fetch-metadata(
+        if(is-some(named), [named], resource-metadata-urls(server)),
+        `the protected resource metadata of ${server}`
+      )
+    }
+  }
+
+  cond {
+    and(is-null(named), is-err(resource), eq(err-value(resource).code, "metadata_not_found")) => {
+      discover-at-origin(server, resource)
+    }
+
+    is-err(resource) => { resource }
+    not(covers-server(get(resource, "resource", null), server)) => {
+      err(auth-error("resource_mismatch", `the metadata of ${server} is for another resource, ${get(resource, "resource", null)}`))
+    }
+
+    is-empty(or(get(resource, "authorization_servers", null), [])) => {
+      err(auth-error("metadata_not_found", `the metadata of ${server} names no authorization server`))
+    }
+
+    not(may-follow(first(resource.authorization_servers), server)) => {
+      err(auth-error("insecure_endpoint", `the authorization server of ${server} is not an https URL that can be used`))
+    }
+    => {
+      issuer first(resource.authorization_servers)
+      metadata fetch-metadata(issuer-metadata-urls(issuer), `the metadata of the authorization server ${issuer}`)
+      checked if(is-err(metadata), metadata, check-issuer-metadata(issuer, metadata))
+      cond {
+        is-err(checked) => { checked }
+        => {
+          {
+            resource: resource.resource,
+            scopes: join-scopes(or(get(resource, "scopes_supported", null), [])),
+            issuer: checked.issuer,
+            metadata: checked
+          }
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Options and stored sign-ins
+// ============================================================================
+
+for-user
+meta {no-doc: true}
+fn (auth: Map): Bool {
+  is-some(get(auth, "redirect-uri", null))
+}
+
+check-options
+meta {no-doc: true}
+fn (auth: ::types/AuthOptions | Map): Map {
+  options filter-vals(untype(auth), is-some)
+  ::ctx/mark-secret(get(options, "client-secret", null))
+  missing (names) { filter(names, is-null(get(options, %, null))) }
+  cond {
+    and(in("client-id", keys(options)), not(in("issuer", keys(options)))) => {
+      err(auth-error("invalid_options", "`client-id` needs the `issuer` it is registered with"))
+    }
+
+    not(for-user(options)) => {
+      absent missing(["client-id", "client-secret", "issuer"])
+      if(
+        is-empty(absent),
+        options,
+        err(auth-error("invalid_options", `without a \`redirect-uri\` the client signs in as itself and needs \`${join(absent, "`, `")}\``))
+      )
+    }
+
+    is-null(get(options, "token-store", null)) => {
+      err(auth-error("invalid_options", "a user's sign-in needs a `token-store`, because it ends in another run"))
+    }
+
+    not(is-secure-url(options.redirect-uri)) => {
+      err(auth-error("invalid_options", "`redirect-uri` must be an https URL, or on localhost"))
+    }
+    => { options }
+  }
+}
+
+store-map
+meta {no-doc: true}
+fn (auth: Map) {
+  ::store/Map({name: auth.token-store})
+}
+
+entry-key
+meta {no-doc: true}
+fn (server: Str, auth: Map): Str {
+  client [get(auth, "issuer", null), get(auth, "client-id", null)]
+  `tokens ${to-json([server, get(auth, "token-store-key", "default"), ...client])}`
+}
+
+cache-key
+meta {no-doc: true}
+fn (server: Str, auth: Map): Str {
+  `${CACHE_PREFIX}${::hash/sha256(entry-key(server, auth))}`
+}
+
+mark-entry
+meta {no-doc: true}
+fn (entry: Any): Any {
+  if(is-map(entry), ::ctx/mark-secret([
+    get(entry, "access-token", null),
+    get(entry, "refresh-token", null)
+  ]))
+  entry
+}
+
+load-entry
+meta {no-doc: true}
+fn (server: Str, auth: Map): Map? {
+  mark-entry(if(
+    is-some(get(auth, "token-store", null)),
+    ::store/get(store-map(auth), entry-key(server, auth)),
+    ::ctx/get(cache-key(server, auth))
+  ))
+}
+
+save-entry
+meta {no-doc: true}
+fn (server: Str, auth: Map, entry: Map): Bool {
+  if(
+    is-some(get(auth, "token-store", null)),
+    ::store/put(store-map(auth), entry-key(server, auth), entry),
+    ::ctx/set-secret(cache-key(server, auth), entry)
+  )
+  true
+}
+
+// Write an entry unless another run changed it since `expected` was read.
+replace-entry
+meta {no-doc: true}
+fn (server: Str, auth: Map, expected: Map, entry: Map): Bool {
+  if(
+    is-some(get(auth, "token-store", null)),
+    ::store/put-if(store-map(auth), entry-key(server, auth), expected, entry),
+    save-entry(server, auth, entry)
+  )
+}
+
+token-entry
+meta {
+    doc: """
+    The stored form of a token endpoint's reply: the tokens, when they expire,
+    the scopes they have, and what a refresh needs, without the app's secret. A
+    reply without a refresh token keeps the one that was used, and one without a scope has the scopes
+    that were asked for.
+
+    **Example**
+
+    ```hot
+    grant {client: {client-id: "my-app"}, issuer: "https://auth.example.com", scope: "files:read"}
+    entry ::mcp::auth/token-entry(grant, {access_token: "test-token", expires_in: 3600}, 1000)
+    entry.expires-at  // 3601000
+    entry.scope  // "files:read"
+    ```
+    """
+}
+fn (grant: Map, reply: Map, now: Int): Map {
+  expires-in get(reply, "expires_in", null)
+  seconds if(is-str(expires-in), Int(expires-in), expires-in)
+  filter-vals({
+    access-token: reply.access_token,
+    refresh-token: or(get(reply, "refresh_token", null), get(grant, "refresh-token", null)),
+    expires-at: if(is-null(seconds), null, add(now, mul(Int(seconds), 1000))),
+    scope: or(get(reply, "scope", null), get(grant, "scope", null)),
+    client: grant.client,
+    issuer: grant.issuer,
+    token-endpoint: get(grant, "token-endpoint", null),
+    resource: get(grant, "resource", null),
+    updated-at: now
+  }, is-some)
+}
+
+// The entry's access token if it is good for at least `margin` more.
+usable-token
+meta {no-doc: true}
+fn (entry: Map?, now: Int, margin: Int): Str? {
+  token get(or(entry, {}), "access-token", null)
+  expires-at get(or(entry, {}), "expires-at", null)
+  cond {
+    is-null(token) => { null }
+    is-null(expires-at) => { token }
+    lt(add(now, margin), expires-at) => { token }
+    => { null }
+  }
+}
+
+// ============================================================================
+// Clients and the token endpoint
+// ============================================================================
+
+client-auth-method
+meta {
+    doc: """
+    How a client proves itself at the token endpoint: the method it was
+    registered with, else the first that the authorization server supports of
+    `client_secret_basic` and `client_secret_post`, or `none` for a client
+    without a secret.
+
+    **Example**
+
+    ```hot
+    secret-client {client-id: "my-app", client-secret: "test-secret"}
+    ::mcp::auth/client-auth-method(secret-client, {token_endpoint_auth_methods_supported: ["client_secret_post"]})
+    // "client_secret_post"
+    ::mcp::auth/client-auth-method({client-id: "my-app"}, {})  // "none"
+    ```
+    """
+}
+fn (client: Map, metadata: Map): Str {
+  registered get(client, "auth-method", null)
+  supported or(get(metadata, "token_endpoint_auth_methods_supported", null), ["client_secret_basic"])
+  cond {
+    is-null(get(client, "client-secret", null)) => { "none" }
+    in(registered, ["client_secret_basic", "client_secret_post"]) => { registered }
+    in("client_secret_basic", supported) => { "client_secret_basic" }
+    => { "client_secret_post" }
+  }
+}
+
+token-request
+meta {
+    doc: """
+    The request for a grant at a token endpoint: `{url, headers, body}`, with
+    the client's credentials where its `auth-method` puts them.
+
+    **Example**
+
+    ```hot
+    client {client-id: "my-app", client-secret: "test-secret", auth-method: "client_secret_basic"}
+    request ::mcp::auth/token-request("https://auth.example.com/token", client, {grant_type: "client_credentials"})
+    request.headers.Authorization  // "Basic bXktYXBwOnRlc3Qtc2VjcmV0"
+    request.body  // "grant_type=client_credentials"
+    ```
+    """
+}
+fn (endpoint: Str, client: Map, grant: Map): Map {
+  secret ::ctx/mark-secret(get(client, "client-secret", null))
+  method get(client, "auth-method", "none")
+  basic eq(method, "client_secret_basic")
+  credentials cond {
+    basic => { {} }
+    eq(method, "client_secret_post") => { {client_id: client.client-id, client_secret: secret} }
+    => { {client_id: client.client-id} }
+  }
+
+  headers {Content-Type: "application/x-www-form-urlencoded", Accept: "application/json"}
+  pair if(basic, ::ctx/mark-secret(::b64/encode(Bytes(`${::uri/encode(client.client-id)}:${::uri/encode(or(secret, ""))}`))), "")
+  {
+    url: endpoint,
+    headers: if(basic, assoc(headers, "Authorization", `Basic ${pair}`), headers),
+    body: ::uri/encode-query(filter-vals(
+      {...filter-keys(grant, not(in(%, ["client_id", "client_secret"]))), ...credentials},
+      is-some
+    ))
+  }
+}
+
+// Ask for tokens. Returns the reply, or an AuthError with the provider's code.
+request-tokens
+meta {no-doc: true}
+fn (endpoint: Str, client: Map, grant: Map): Map {
+  request token-request(endpoint, client, grant)
+  reply ::oauth2/token-result(::http/request("POST", request.url, request.headers, request.body))
+  cond {
+    not(is-err(reply)) => {
+      if(
+        and(is-map(reply), is-str(get(reply, "access_token", null))),
+        reply,
+        err(auth-error("invalid_token_response", `${endpoint} answered without an access token`))
+      )
+    }
+    => {
+      failure err-value(reply)
+      body if(is-map(failure), get(failure, "body", null), null)
+      code if(is-map(body), get(body, "error", null), null)
+      reason if(is-map(body), get(body, "error_description", null), null)
+      cond {
+        is-str(code) => {
+          err(auth-error(code, `${endpoint} refused: ${code}${if(is-str(reason), ` (${reason})`, "")}`))
+        }
+
+        is-map(failure) => {
+          err(auth-error("token_request_failed", `${endpoint} answered HTTP ${get(failure, "status", null)}`))
+        }
+        => { err(auth-error("token_request_failed", `${endpoint} could not be reached: ${err-message(reply)}`)) }
+      }
+    }
+  }
+}
+
+register-client
+meta {no-doc: true}
+fn (auth: Map, found: Map, scope: Str?): Map {
+  supported or(get(found.metadata, "token_endpoint_auth_methods_supported", null), ["client_secret_basic"])
+  method or(
+    first(filter(["client_secret_basic", "client_secret_post", "none"], in(%, supported))),
+    "client_secret_basic"
+  )
+  endpoint found.metadata.registration_endpoint
+  local not(eq(::uri/parse(auth.redirect-uri).scheme, "https"))
+  response if(
+    may-follow(endpoint, found.issuer),
+    ::http/request("POST", endpoint, {Accept: "application/json"}, filter-vals({
+      client_name: get(auth, "client-name", "Hot app"),
+      redirect_uris: [auth.redirect-uri],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: method,
+      application_type: if(local, "native", "web"),
+      scope: scope
+    }, is-some)),
+    err("its registration endpoint is not an https URL that can be used")
+  )
+  body if(is-err(response), null, response.body)
+  cond {
+    is-err(response) => {
+      err(auth-error("registration_failed", `could not register with ${found.issuer}: ${err-message(response)}`))
+    }
+
+    and(::http/is-ok-response(response), is-map(body), is-str(get(body, "client_id", null))) => {
+      expires get(body, "client_secret_expires_at", null)
+      filter-vals({
+        client-id: body.client_id,
+        client-secret: ::ctx/mark-secret(get(body, "client_secret", null)),
+        auth-method: get(body, "token_endpoint_auth_method", method),
+        expires-at: if(or(is-null(expires), eq(expires, 0)), null, mul(Int(expires), 1000))
+      }, is-some)
+    }
+    => {
+      detail if(is-map(body), or(get(body, "error_description", null), get(body, "error", null)), null)
+      err(auth-error(
+        "registration_failed",
+        `${found.issuer} refused to register this app: HTTP ${response.status}${if(is-some(detail), ` (${detail})`, "")}`
+      ))
+    }
+  }
+}
+
+is-current
+meta {no-doc: true}
+fn (registration: Map?, now: Int): Bool {
+  expires-at get(or(registration, {}), "expires-at", null)
+  and(is-map(registration), or(is-null(expires-at), gt(or(expires-at, 0), now)))
+}
+
+registration-key
+meta {no-doc: true}
+fn (auth: Map, issuer: Str): Str {
+  `client ${to-json([issuer, auth.redirect-uri])}`
+}
+
+// The client to sign users in with at the authorization server that was found.
+client-for
+meta {no-doc: true}
+fn (auth: Map, found: Map, scope: Str?): Map {
+  own-id get(auth, "client-id", null)
+  metadata-url get(auth, "client-metadata-url", null)
+  store store-map(auth)
+  key registration-key(auth, found.issuer)
+  cond {
+    is-some(own-id) => { {client-id: own-id, client-secret: get(auth, "client-secret", null)} }
+    and(is-some(metadata-url), eq(get(found.metadata, "client_id_metadata_document_supported", null), true)) => {
+      {client-id: metadata-url}
+    }
+    => {
+      known ::store/get(store, key)
+      if(is-map(known), ::ctx/mark-secret(get(known, "client-secret", null)))
+      cond {
+        is-current(known, now-ms()) => { known }
+        is-null(get(found.metadata, "registration_endpoint", null)) => {
+          err(auth-error("client_required", `${found.issuer} doesn't let apps register themselves. Register yours there, then set \`client-id\` and \`issuer\``))
+        }
+        => {
+          registered register-client(auth, found, scope)
+          // When two runs register at once, both go on with the same client.
+          kept or(is-err(registered), ::store/put-if(store, key, known, registered))
+          if(kept, registered, ::store/get(store, key))
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Signing a user in
+// ============================================================================
+
+authorization-url
+meta {
+    doc: """
+    The address where a user signs in, for the authorization code grant with
+    PKCE. Parameters the endpoint already has are kept.
+
+    **Example**
+
+    ```hot
+    ::mcp::auth/authorization-url("https://auth.example.com/authorize?tenant=t1", {
+      client-id: "my-app",
+      redirect-uri: "https://app.example.com/callback",
+      state: "af0ifjsldkj"
+    })
+    // "https://auth.example.com/authorize?response_type=code&client_id=my-app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&state=af0ifjsldkj&tenant=t1"
+    ```
+    """
+}
+fn (endpoint: Str, request: Map): Str {
+  parts split(endpoint, "?")
+  own if(gt(length(parts), 1), ::uri/decode-query(join(rest(parts), "?")), {})
+  offline in("offline_access", scope-list(get(request, "scope", null)))
+  ::oauth2/authorize-url({
+    ...request,
+    authorize-url: first(parts),
+    extra: filter-vals({
+      ...own,
+      resource: get(request, "resource", null),
+      prompt: if(offline, "consent", null)
+    }, is-some)
+  })
+}
+
+sign-in-scope
+meta {no-doc: true}
+fn (found: Map, needed: Str?, held: Str?): Str? {
+  scope scope-union(held, or(needed, found.scopes))
+  offers-refresh in("offline_access", or(get(found.metadata, "scopes_supported", null), []))
+  if(and(is-some(scope), offers-refresh), scope-union(scope, "offline_access"), scope)
+}
+
+check-user-sign-in
+meta {no-doc: true}
+fn cond (auth: Map, found: Map): Map {
+  and(is-some(get(auth, "issuer", null)), not(same-issuer(found.issuer, auth.issuer))) => {
+    err(auth-error("issuer_mismatch", `the server now uses the authorization server ${found.issuer}, but \`client-id\` belongs to ${auth.issuer}`))
+  }
+
+  not(in("S256", or(get(found.metadata, "code_challenge_methods_supported", null), []))) => {
+    err(auth-error("pkce_unsupported", `${found.issuer} doesn't say that it supports PKCE with S256 (\`code_challenge_methods_supported\`), which MCP requires`))
+  }
+
+  not(may-follow(get(found.metadata, "authorization_endpoint", null), found.issuer)) => {
+    err(auth-error("insecure_endpoint", `the sign-in page of ${found.issuer} is not an https URL that can be used`))
+  }
+  => { found }
+}
+
+sign-in-key
+meta {no-doc: true}
+fn (state: Str): Str {
+  `sign-in ${state}`
+}
+
+sign-in-required
+meta {no-doc: true}
+fn (pending: Map): ::types/SignInRequired {
+  ::types/SignInRequired({
+    message: `Sign in to ${pending.server}`,
+    url: pending.url,
+    state: pending.state,
+    server: pending.server,
+    scope: get(pending, "scope", null)
+  })
+}
+
+begin-sign-in
+meta {no-doc: true}
+fn (server: Str, auth: Map, found: Map, scope: Str?, now: Int): ::types/SignInRequired {
+  client client-for(auth, found, scope)
+  store store-map(auth)
+  waiting-key `waiting ${entry-key(server, auth)}`
+  waiting ::store/get(store, waiting-key)
+  fits and(
+    not(is-err(client)),
+    is-map(waiting),
+    eq(get(waiting, "issuer", null), found.issuer),
+    eq(get(waiting, "scope", null), scope),
+    eq(get(waiting, "redirect-uri", null), auth.redirect-uri),
+    eq(get(waiting, "client-id", null), if(is-err(client), null, client.client-id)),
+    lt(sub(now, or(get(waiting, "created-at", null), 0)), SIGN_IN_REUSE_MS)
+  )
+  pending if(fits, ::store/get(store, sign-in-key(waiting.state)), null)
+  cond {
+    is-err(client) => { client }
+    is-map(pending) => { sign-in-required(pending) }
+    => {
+      state random-string(40)
+      verifier ::oauth2/pkce-verifier()
+      url authorization-url(found.metadata.authorization_endpoint, {
+        client-id: client.client-id,
+        redirect-uri: auth.redirect-uri,
+        scope: scope,
+        state: state,
+        code-challenge: ::oauth2/pkce-challenge(verifier),
+        resource: found.resource
+      })
+      started filter-vals({
+        server: server,
+        entry-key: entry-key(server, auth),
+        token-store-key: get(auth, "token-store-key", "default"),
+        url: url,
+        state: state,
+        verifier: verifier,
+        scope: scope,
+        resource: found.resource,
+        issuer: found.issuer,
+        sends-issuer: eq(get(found.metadata, "authorization_response_iss_parameter_supported", null), true),
+        token-endpoint: found.metadata.token_endpoint,
+        redirect-uri: auth.redirect-uri,
+        client: filter-vals(
+          {...filter-keys(client, ne(%, "client-secret")), auth-method: client-auth-method(client, found.metadata)},
+          is-some
+        ),
+        created-at: now
+      }, is-some)
+      // One sign-in waits per user and server, so links nobody opens don't pile up.
+      if(is-map(waiting), ::store/delete(store, sign-in-key(waiting.state)))
+      ::store/put(store, sign-in-key(state), started)
+      ::store/put(store, waiting-key, filter-vals({
+        state: state,
+        issuer: found.issuer,
+        scope: scope,
+        redirect-uri: auth.redirect-uri,
+        client-id: client.client-id,
+        created-at: now
+      }, is-some))
+      sign-in-required(started)
+    }
+  }
+}
+
+// `needed` are the scopes of a challenge, `held` those to keep.
+sign-in
+meta {no-doc: true}
+fn (server: Str, auth: Map, found: Map, needed: Str?, held: Str?): ::types/SignInRequired {
+  checked check-user-sign-in(auth, found)
+  cond {
+    is-err(checked) => { checked }
+    => { begin-sign-in(server, auth, found, sign-in-scope(found, or(needed, found.scopes, get(auth, "scope", null)), held), now-ms()) }
+  }
+}
+
+start-sign-in
+meta {
+    doc: """
+    Start a user's sign-in to an MCP server before any call needs it, for a
+    "Connect" button. Returns a `::mcp::types/SignInRequired`: send the user to
+    its `url`, which works for 10 minutes.
+
+    You don't need this to handle a call that fails: such an Err already has a
+    `SignInRequired`.
+
+    **Example**
+
+    ```hot
+    HttpResponse ::hot::http/HttpResponse
+    auth ::mcp::types/AuthOptions({
+      redirect-uri: ::hot::ctx/get("mcp.redirect-uri"),
+      token-store: "mcp-sign-ins",
+      token-store-key: "user-42"
+    })
+    start ::mcp::auth/start-sign-in("https://mcp.example.com/mcp", auth)
+    HttpResponse({status: 302, headers: {Location: start.url}})
+    ```
+    """
+}
+fn (server: Str, auth: ::types/AuthOptions | Map): ::types/SignInRequired {
+  options check-options(auth)
+  cond {
+    is-err(options) => { options }
+    not(for-user(options)) => { err(auth-error("invalid_options", "a user's sign-in needs a `redirect-uri`")) }
+    => {
+      found discover(server, null)
+      held get(or(load-entry(server, options), {}), "scope", null)
+      if(is-err(found), found, sign-in(server, options, found, null, held))
+    }
+  }
+}
+
+check-callback
+meta {
+    doc: """
+    Check what the sign-in page sent back against the sign-in it answers, and
+    return the authorization code. The issuer is compared first (RFC 9207):
+    after a mismatch nothing else in the answer can be trusted, not even its
+    error.
+
+    **Example**
+
+    ```hot
+    pending {issuer: "https://auth.example.com", sends-issuer: true}
+    ::mcp::auth/check-callback(pending, {code: "test-code", iss: "https://auth.example.com"})  // "test-code"
+    is-err(::mcp::auth/check-callback(pending, {code: "test-code", iss: "https://evil.example.com"}))  // true
+    ```
+    """
+}
+fn (pending: Map, query: Map): Str {
+  issuer get(query, "iss", null)
+  problem get(query, "error", null)
+  code ::ctx/mark-secret(get(query, "code", null))
+  cond {
+    and(is-null(issuer), eq(get(pending, "sends-issuer", null), true)) => {
+      err(auth-error("issuer_mismatch", "the sign-in page left out the issuer it always sends"))
+    }
+
+    and(is-some(issuer), ne(issuer, pending.issuer)) => {
+      err(auth-error("issuer_mismatch", "the answer comes from another authorization server"))
+    }
+
+    is-some(problem) => {
+      reason get(query, "error_description", null)
+      err(auth-error(Str(problem), `the sign-in ended with ${problem}${if(is-some(reason), ` (${reason})`, "")}`))
+    }
+
+    or(is-null(code), eq(code, "")) => { err(auth-error("invalid_callback", "the sign-in page sent no code")) }
+    => { Str(code) }
+  }
+}
+
+// The secret isn't in a pending sign-in or a token entry: it comes from the
+// options or the app's registration.
+pending-client
+meta {no-doc: true}
+fn (auth: Map, pending: Map): Map {
+  registered if(
+    is-some(get(auth, "client-id", null)),
+    auth,
+    ::store/get(store-map(auth), registration-key(pending, pending.issuer))
+  )
+  secret if(
+    and(is-map(registered), eq(get(registered, "client-id", null), pending.client.client-id)),
+    get(registered, "client-secret", null),
+    null
+  )
+  filter-vals({...pending.client, client-secret: ::ctx/mark-secret(secret)}, is-some)
+}
+
+exchange-code
+meta {no-doc: true}
+fn (auth: Map, pending: Map, code: Str): Map {
+  client pending-client(auth, pending)
+  grant ::oauth2/build-exchange-body({
+    client-id: client.client-id,
+    code: code,
+    redirect-uri: pending.redirect-uri,
+    code-verifier: pending.verifier
+  })
+  reply request-tokens(pending.token-endpoint, client, assoc(grant, "resource", pending.resource))
+  cond {
+    is-err(reply) => { reply }
+    => {
+      ::store/put(store-map(auth), pending.entry-key, token-entry(pending, reply, now-ms()))
+      {server: pending.server, token-store-key: pending.token-store-key}
+    }
+  }
+}
+
+finish-sign-in
+meta {
+    doc: """
+    Finish a user's sign-in in the handler of your `redirect-uri`. `query` is
+    the query of the request that the sign-in page sent there. Checks the
+    answer, gets the tokens and stores them.
+
+    Returns the `server` and the `token-store-key` that are signed in now, or an
+    Err when the user declined, the sign-in is older than 10 minutes, or it was
+    already finished. `auth` needs the options the sign-in was started with, but
+    not its `token-store-key`.
+
+    Pass the `state` of the `SignInRequired` as `expected-state` when you kept it
+    in the user's session or a cookie: the sign-in then has to end in the browser
+    where it started. On Hot Cloud, a webhook can set cookies only on a custom
+    domain.
+
+    **Example**
+
+    ```hot
+    HttpRequest ::hot::http/HttpRequest
+    HttpResponse ::hot::http/HttpResponse
+
+    signed-in
+    meta {webhook: {service: "mcp", path: "/signed-in", method: "GET"}}
+    fn (request: HttpRequest): HttpResponse {
+      auth ::mcp::types/AuthOptions({
+        redirect-uri: ::hot::ctx/get("mcp.redirect-uri"),
+        token-store: "mcp-sign-ins"
+      })
+      done ::mcp::auth/finish-sign-in(auth, request.query)
+      cond {
+        is-err(done) => { HttpResponse({status: 400, body: {error: err-message(done)}}) }
+        => { HttpResponse({status: 200, body: {signed-in: done.server}}) }
+      }
+    }
+    ```
+    """
+}
+fn
+(auth: ::types/AuthOptions | Map, query: Map?): Map {
+  finish-sign-in(auth, query, get(or(query, {}), "state", ""))
+},
+(auth: ::types/AuthOptions | Map, query: Map?, expected-state: Str?): Map {
+  options check-options(auth)
+  state get(or(query, {}), "state", null)
+  cond {
+    is-err(options) => { options }
+    or(not(is-str(state)), is-empty(or(state, ""))) => {
+      err(auth-error("invalid_callback", "the request has no `state`, so it doesn't come from a sign-in"))
+    }
+
+    not(secure-compare(or(expected-state, ""), state)) => {
+      err(auth-error("invalid_callback", "the sign-in was started in another browser"))
+    }
+    => {
+      store store-map(options)
+      key sign-in-key(state)
+      pending ::store/get(store, key)
+      if(is-map(pending), ::ctx/mark-secret(pending.verifier))
+      // Only the request that deletes the sign-in may use it.
+      claimed and(is-map(pending), ::store/delete(store, key))
+      cond {
+        or(not(claimed), gt(sub(now-ms(), pending.created-at), SIGN_IN_LIFETIME_MS)) => {
+          err(auth-error("sign_in_expired", "this sign-in was already used or is too old. Start again"))
+        }
+        => {
+          code check-callback(pending, query)
+          if(is-err(code), code, exchange-code(options, pending, code))
+        }
+      }
+    }
+  }
+}
+
+forget-tokens
+meta {
+    doc: """
+    Forget the tokens for an MCP server, for a "Disconnect" button. The next call
+    asks the user to sign in again. Returns whether there were any.
+
+    **Example**
+
+    ```hot
+    auth ::mcp::types/AuthOptions({
+      redirect-uri: ::hot::ctx/get("mcp.redirect-uri"),
+      token-store: "mcp-sign-ins",
+      token-store-key: "user-42"
+    })
+    ::mcp::auth/forget-tokens("https://mcp.example.com/mcp", auth)
+    ```
+    """
+}
+fn (server: Str, auth: ::types/AuthOptions | Map): Bool {
+  options check-options(auth)
+  cond {
+    is-err(options) => { options }
+    is-some(get(options, "token-store", null)) => { ::store/delete(store-map(options), entry-key(server, options)) }
+    => {
+      had is-map(load-entry(server, options))
+      ::ctx/set-secret(cache-key(server, options), null)
+      had
+    }
+  }
+}
+
+// ============================================================================
+// Tokens for requests
+// ============================================================================
+
+busy
+meta {no-doc: true}
+fn (server: Str, entry: Map?, now: Int): Str {
+  // Refreshing starts before the old token expires, so it often still works.
+  or(
+    usable-token(entry, now, 0),
+    err(auth-error("refresh_in_progress", `another run is refreshing the token for ${server}. Try again shortly`))
+  )
+}
+
+// A new access token from the entry's refresh token, null when the sign-in has
+// ended, or an Err when the authorization server couldn't be asked.
+refresh-entry
+meta {no-doc: true}
+fn (server: Str, auth: Map, entry: Map): Str? {
+  now now-ms()
+  claimed {...entry, lease-until: add(now, LEASE_MS), lease-id: Str(Uuid())}
+  cond {
+    gt(or(get(entry, "lease-until", null), 0), now) => { busy(server, entry, now) }
+    not(replace-entry(server, auth, entry, claimed)) => {
+      latest load-entry(server, auth)
+      or(usable-token(latest, now, EXPIRY_MARGIN_MS), busy(server, latest, now))
+    }
+    => {
+      client pending-client(auth, {...entry, redirect-uri: get(auth, "redirect-uri", "")})
+      grant ::oauth2/build-refresh-body({client-id: client.client-id, refresh-token: entry.refresh-token})
+      reply request-tokens(entry.token-endpoint, client, assoc(grant, "resource", get(entry, "resource", null)))
+      code if(is-err(reply), err-value(reply).code, null)
+      cond {
+        not(is-err(reply)) => {
+          fresh token-entry(entry, reply, now)
+          replace-entry(server, auth, claimed, fresh)
+          fresh.access-token
+        }
+
+        in(code, ["invalid_grant", "invalid_client", "unauthorized_client"]) => {
+          // Only what a new sign-in needs is kept: the scopes to ask for again.
+          replace-entry(server, auth, claimed, {scope: get(entry, "scope", null), issuer: entry.issuer})
+          if(
+            and(ne(code, "invalid_grant"), is-null(get(auth, "client-id", null))),
+            ::store/delete(store-map(auth), registration-key(auth, entry.issuer))
+          )
+          null
+        }
+        => {
+          replace-entry(server, auth, claimed, entry)
+          reply
+        }
+      }
+    }
+  }
+}
+
+// The token to send, or null when there is none. The server then says what it needs.
+current-token
+meta {no-doc: true}
+fn (server: Str, auth: Map): Str? {
+  entry load-entry(server, auth)
+  token usable-token(entry, now-ms(), EXPIRY_MARGIN_MS)
+  cond {
+    is-some(token) => { token }
+    is-some(get(or(entry, {}), "refresh-token", null)) => { refresh-entry(server, auth, entry) }
+    => { null }
+  }
+}
+
+// A token for the client itself.
+mint-token
+meta {no-doc: true}
+fn (server: Str, auth: Map, found: Map, scope: Str?): Str {
+  cond {
+    not(same-issuer(found.issuer, auth.issuer)) => {
+      err(auth-error("issuer_mismatch", `${server} uses the authorization server ${found.issuer}, but \`client-secret\` belongs to ${auth.issuer}`))
+    }
+    => {
+      own {client-id: auth.client-id, client-secret: auth.client-secret}
+      client assoc(own, "auth-method", client-auth-method(own, found.metadata))
+      grant ::oauth2/build-client-credentials-body({
+        client-id: auth.client-id,
+        client-secret: auth.client-secret,
+        scope: scope
+      })
+      reply request-tokens(found.metadata.token_endpoint, client, assoc(grant, "resource", found.resource))
+      cond {
+        is-err(reply) => { reply }
+        => {
+          // Without the secret, and without a refresh token: it is asked for anew.
+          entry token-entry({
+            client: {client-id: auth.client-id},
+            issuer: found.issuer,
+            scope: scope
+          }, filter-keys(reply, ne(%, "refresh_token")), now-ms())
+          save-entry(server, auth, entry)
+          entry.access-token
+        }
+      }
+    }
+  }
+}
+
+// After a 401: a token to try next, or an Err.
+renew
+meta {no-doc: true}
+fn (server: Str, auth: Map, challenge: Map, rejected: Str?, renewed: Bool): Str {
+  entry or(load-entry(server, auth), {})
+  current usable-token(entry, now-ms(), 0)
+  cond {
+    // Another run got a new token in the meantime.
+    and(is-some(current), ne(current, rejected)) => { current }
+    => {
+      found discover(server, challenge)
+      same and(not(is-err(found)), eq(get(entry, "issuer", null), if(is-err(found), null, found.issuer)))
+      held if(same, get(entry, "scope", null), null)
+      refreshed cond {
+        is-err(found) => { found }
+        and(same, not(renewed), is-some(rejected), is-some(get(entry, "refresh-token", null))) => {
+          refresh-entry(server, auth, entry)
+        }
+        => { null }
+      }
+
+      cond {
+        is-err(refreshed) => { refreshed }
+        is-some(refreshed) => { refreshed }
+        for-user(auth) => {
+          required sign-in(server, auth, found, challenge.scope, held)
+          if(is-err(required), required, err(required))
+        }
+        => { mint-token(server, auth, found, scope-union(held, or(challenge.scope, found.scopes, get(auth, "scope", null)))) }
+      }
+    }
+  }
+}
+
+// After a 403: a token with the scopes the call needs, an Err, or null when
+// the token already has them and asking again can't help.
+step-up
+meta {no-doc: true}
+fn (server: Str, auth: Map, challenge: Map, rejected: Str?): Str? {
+  entry or(load-entry(server, auth), {})
+  held get(entry, "scope", null)
+  lacking filter(scope-list(challenge.scope), not(in(%, scope-list(held))))
+  cond {
+    or(ne(challenge.error, "insufficient_scope"), is-null(rejected), is-empty(lacking)) => { null }
+    => {
+      found discover(server, challenge)
+      cond {
+        is-err(found) => { found }
+        for-user(auth) => {
+          required sign-in(server, auth, found, challenge.scope, held)
+          if(is-err(required), required, err(required))
+        }
+        => { mint-token(server, auth, found, scope-union(held, challenge.scope)) }
+      }
+    }
+  }
+}
+
+without-authorization
+meta {no-doc: true}
+fn (headers: Map): Map {
+  filter-keys(headers, ne(lowercase(Str(%)), "authorization"))
+}
+
+attempt-with
+meta {no-doc: true}
+fn (server: Str, auth: Map, headers: Map, attempt: Fn, token: Str?, tried: Map): Any {
+  response attempt(if(is-null(token), headers, assoc(headers, "Authorization", `Bearer ${::ctx/mark-secret(token)}`)))
+  status if(is-err(response), null, response.status)
+  // One new token and one set of new scopes per request, so a server that
+  // keeps refusing can't keep the client busy.
+  next cond {
+    and(eq(status, 401), or(not(tried.renewed), for-user(auth))) => {
+      renew(server, auth, parse-challenge(response.headers), token, tried.renewed)
+    }
+
+    and(eq(status, 403), not(tried.stepped-up)) => {
+      step-up(server, auth, parse-challenge(response.headers), token)
+    }
+    => { null }
+  }
+
+  cond {
+    is-err(next) => { next }
+    or(is-null(next), gt(tried.count, 3)) => { response }
+    => {
+      attempt-with(server, auth, headers, attempt, next, {
+        renewed: or(tried.renewed, eq(status, 401)),
+        stepped-up: or(tried.stepped-up, eq(status, 403)),
+        count: add(tried.count, 1)
+      })
+    }
+  }
+}
+
+authorized
+meta {
+    doc: """
+    Make a request with an access token for an MCP server. `attempt` gets the
+    headers to send and returns the HTTP response. It runs again after a `401` or
+    a `403` that a new token can fix, so it must be a request that is safe to
+    repeat: the server refused it before doing anything.
+
+    Without `auth`, this is just `attempt(headers)`. The functions of
+    `::mcp::client` call this for you.
+
+    **Example**
+
+    ```hot
+    auth ::mcp::types/AuthOptions({
+      issuer: "https://auth.example.com",
+      client-id: "my-agent",
+      client-secret: ::hot::ctx/get("mcp.client.secret")
+    })
+    url "https://mcp.example.com/mcp"
+    body {jsonrpc: "2.0", id: "1", method: "tools/list"}
+    response ::mcp::auth/authorized(url, auth, {}, (headers) {
+      ::hot::http/request("POST", url, headers, body)
+    })
+    response.status
+    ```
+    """
+}
+fn (server: Str, auth: Any, headers: Map, attempt: Fn): Any {
+  cond {
+    is-null(auth) => { attempt(headers) }
+    => {
+      options check-options(auth)
+      token if(is-err(options), options, current-token(server, options))
+      cond {
+        is-err(token) => { token }
+        => {
+          attempt-with(server, options, without-authorization(headers), attempt, token, {
+            renewed: false,
+            stepped-up: false,
+            count: 0
+          })
+        }
+      }
+    }
+  }
+}
+
+send
+meta {no-doc: true}
+fn (server: Str, auth: Any, headers: Map, request: ::rpc-types/Request): HttpResponse {
+  authorized(server, auth, headers, (sent) { ::rpc/send-raw(server, sent, request) })
+}
+
+notify
+meta {no-doc: true}
+fn (server: Str, auth: Any, headers: Map, notification: ::rpc-types/Notification): HttpResponse {
+  authorized(server, auth, headers, (sent) {
+    ::http/request("POST", server, {Content-Type: "application/json", ...sent}, to-json(untype(notification)))
+  })
+}
+
+send-stream
+meta {no-doc: true}
+fn (server: Str, auth: Any, headers: Map, request: ::rpc-types/Request): StreamingHttpResponse {
+  authorized(server, auth, headers, (sent) { ::rpc/send-stream(server, sent, request) })
+}
