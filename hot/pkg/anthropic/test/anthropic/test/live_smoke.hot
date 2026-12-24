@@ -25,7 +25,7 @@ meta {
 
 LIVE_TESTS_ENV "HOT_LIVE_TESTS"
 ANTHROPIC_KEY_ENV "ANTHROPIC_API_KEY"
-SMOKE_MODEL "claude-3-5-haiku-latest"
+SMOKE_MODEL "claude-haiku-5-5"
 
 is-live-enabled fn (): Bool {
     flag ::env/get(LIVE_TESTS_ENV, "")

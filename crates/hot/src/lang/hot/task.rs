@@ -116,10 +116,14 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
         Val::Null
     };
 
-    // Extract options (default empty)
+    // Extract options (default empty). A typed `TaskOptions({...})` is stored
+    // as its plain fields, which is where the task worker reads `retry`.
     let options = if args.len() > 2 {
         match &args[2] {
-            Val::Map(_) => args[2].clone(),
+            Val::Map(_) => match crate::lang::hot::r#type::untype_recursive(&args[2]) {
+                HotResult::Ok(options) => options,
+                HotResult::Err(error) => return HotResult::Err(error),
+            },
             Val::Null => Val::map_empty(),
             _ => {
                 return HotResult::Err(err_val(
@@ -2882,6 +2886,61 @@ mod tests {
                 panic!("::hot::task/start accepted type {task_type:?}");
             };
             assert!(error.to_string().contains("::hot::box/start"), "{error}");
+        }
+    }
+
+    /// The task worker reads `retry` from the stored options, so a typed
+    /// `TaskOptions({...})` is stored like the plain map with its fields.
+    #[test]
+    fn typed_task_options_are_stored_as_plain_fields() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (db, data) = runtime.block_on(async {
+            let db = crate::db::test_db().await;
+            let data = crate::db::insert_test_data(&db).await.unwrap();
+            (db, data)
+        });
+        let _entered = runtime.enter();
+        let mut vm = create_test_vm();
+        vm.set_database_pool(Arc::new(db.clone()));
+        vm.set_execution_context(crate::lang::event::ExecutionContext::new(
+            Uuid::now_v7(),
+            data.stream_id,
+            crate::db::run::RunType::Run.as_id(),
+            Some(data.env_id),
+            Some(data.user_id),
+            Some(data.org_id),
+            Some(data.build_id),
+        ));
+        vm.set_task_queue(Arc::new(
+            crate::queue::ProcessingQueue::new(
+                crate::queue::QueueType::Memory,
+                "hot:task".to_string(),
+                None,
+                crate::data::serialization::Serialization::Json,
+            )
+            .unwrap(),
+        ));
+        let fields = crate::val!({"timeout": 60000, "retry": {"attempts": 5, "delay": 7000}});
+        let typed = crate::val!({"$type": "::hot::task/TaskOptions", "$val": fields.clone()});
+        for options in [fields.clone(), typed] {
+            let started = start(
+                &mut vm,
+                &[Val::from("::app/work"), Val::Null, options.clone()],
+            );
+            let HotResult::Ok(info) = started else {
+                panic!("{options:?} did not start a task: {started:?}");
+            };
+            let Some(Val::Str(id)) = info.get("id") else {
+                panic!("no task ID in {info:?}");
+            };
+            let task_id = Uuid::parse_str(&id).unwrap();
+            let task = runtime
+                .block_on(crate::db::Task::get(&db, &task_id))
+                .unwrap();
+            assert_eq!(task.options, Some((&fields).into()), "{options:?}");
+            assert_eq!(task.timeout_ms, 60000);
+            let retry = crate::env::retry::RetryConfig::from_meta(task.options.as_ref());
+            assert_eq!((retry.max_retries, retry.delay_ms), (5, 7000));
         }
     }
 

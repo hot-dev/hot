@@ -89,6 +89,8 @@ fn
     invoke-model(model_id, body, content_type, accept, {})
 }
 
+DEFAULT_CLAUDE_MODEL "global.anthropic.claude-haiku-5-5"
+
 // Invoke Claude models via Bedrock
 invoke-claude
 meta {
@@ -98,16 +100,18 @@ meta {
     **Example**
 
     ```hot
-    // Simple prompt with default model (Claude 3 Haiku)
+    // Simple prompt with the default model, Claude Haiku 5.5. It runs through
+    // the global inference profile: name a model to keep calls in one geography.
     result ::aws::bedrock::invoke/invoke-claude("What is 2+2?")
-    text first(result.content).text
+    // Claude may think first, so read the text blocks, not the first block
+    text filter(result.content, eq(%.type, "text")) |> map(%.text) |> join("")
     // => "4"
 
     // With specific model and system prompt
     result ::aws::bedrock::invoke/invoke-claude(
-        "anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "us.anthropic.claude-sonnet-5-6",
         [{role: "user", content: "Explain quantum computing"}],
-        1024,
+        8192,
         "You are a physics teacher"
     )
     ```
@@ -167,7 +171,7 @@ fn
 },
 (prompt: Str, opts: Map): ClaudeResponse | AwsError {
     invoke-claude(
-        "anthropic.claude-3-haiku-20240307-v1:0",
+        DEFAULT_CLAUDE_MODEL,
         [{role: "user", content: prompt}],
         4096,
         null,
@@ -191,7 +195,7 @@ fn
 // Simple string prompt convenience
 (prompt: Str): ClaudeResponse | AwsError {
     invoke-claude(
-        "anthropic.claude-3-haiku-20240307-v1:0",
+        DEFAULT_CLAUDE_MODEL,
         [{role: "user", content: prompt}],
         4096,
         null,

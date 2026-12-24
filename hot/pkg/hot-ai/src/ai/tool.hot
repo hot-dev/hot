@@ -98,8 +98,9 @@ meta {
     - `input` — JSON-decoded input map matching the tool's
       `input-schema`.
     - `meta` — optional provider data the adapter needs back on the
-      next turn, such as Gemini's `thoughtSignature`. `run-loop`
-      carries it untouched from the reply into the next request, and
+      next turn, such as Claude's thinking blocks or Gemini's
+      `thoughtSignature`. Keep it when you save a conversation, or the
+      model loses that reasoning. `run-loop` carries it untouched from the reply into the next request, and
       it is left out of the token estimate. Other adapters ignore it.
     """
 }

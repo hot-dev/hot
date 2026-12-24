@@ -46,7 +46,7 @@ ContentBlock type {
     input: Any?
 }
 
-// Model ID string (e.g. "claude-sonnet-4-20250514")
+// Model ID string (e.g. "claude-sonnet-5-6")
 Model type Str
 
 ErrorResponse type {
@@ -111,8 +111,8 @@ meta {
     ```hot
     // Basic prompt caching with a system prompt
     request PromptCachingBetaMessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         system: [
             {
                 type: "text",
@@ -123,12 +123,12 @@ meta {
         messages: [{role: "user", content: "Say hello!"}]
     })
     response ::anthropic::prompt::caching/beta-messages-post(request)
-    response.content[0].text
+    filter(response.content, eq(%.type, "text")) |> map(%.text) |> join("")
 
     // Multi-turn conversation with cached system prompt
     request PromptCachingBetaMessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         system: [
             {
                 type: "text",

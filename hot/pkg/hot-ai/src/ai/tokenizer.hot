@@ -81,7 +81,7 @@ meta {
 
     ```hot
     ::ai::tokenizer/encoding-for-model("gpt-4o-mini")  // "o200k_base"
-    ::ai::tokenizer/encoding-for-model("claude-sonnet-4-5")  // null
+    ::ai::tokenizer/encoding-for-model("claude-sonnet-5-6")  // null
     ```
     """
 }
@@ -124,7 +124,7 @@ meta {
 
     ```hot
     ::ai::tokenizer/is-supported-model("gpt-4o-mini")  // true
-    ::ai::tokenizer/is-supported-model("claude-sonnet-4-5")  // false
+    ::ai::tokenizer/is-supported-model("claude-sonnet-5-6")  // false
     ```
     """
 }
@@ -172,7 +172,7 @@ meta {
     ::ai::tokenizer/count("hello world", "gpt-4o-mini")  // 2
 
     // No BPE encoding for this model, so chars/4
-    ::ai::tokenizer/count("hello", "claude-sonnet-4-5")  // 2
+    ::ai::tokenizer/count("hello", "claude-sonnet-5-6")  // 2
     ```
     """
 }
@@ -257,7 +257,7 @@ meta {
     **Example**
 
     ```hot
-    ::ai::tokenizer/count-message({role: "user", content: "Hi"}, "claude-sonnet-4-5")  // 6
+    ::ai::tokenizer/count-message({role: "user", content: "Hi"}, "claude-sonnet-5-6")  // 6
     ```
     """
 }
@@ -274,7 +274,7 @@ meta {
     directly:
 
     ```hot
-    ::ai::tokenizer/count-messages([{role: "user", content: "Hi"}], "claude-sonnet-4-5")  // 6
+    ::ai::tokenizer/count-messages([{role: "user", content: "Hi"}], "claude-sonnet-5-6")  // 6
 
     // As the counter for a run
     opts ::ai::chat/ChatOptions({

@@ -403,7 +403,7 @@ meta { on-event: "chat:message" }
 fn (event) {
   // Call a streaming AI API (requires the hot.dev/anthropic package)
   request ::messages/MessagesPostRequest({
-    model: "claude-sonnet-4-20250514",
+    model: "claude-sonnet-5-6",
     max_tokens: 4096,
     messages: [{role: "user", content: event.data.message}]
   })

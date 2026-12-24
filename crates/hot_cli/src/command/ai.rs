@@ -43,8 +43,8 @@ enum InstalledSkillManifestState {
 }
 
 /// Skill folders agents read, relative to a project root or the home folder.
-/// `.agents/skills` is the shared location: Codex, Cursor, Gemini CLI, GitHub
-/// Copilot and OpenCode read it. Claude Code reads only `.claude/skills`.
+/// `.agents/skills` is the shared location: Antigravity, Codex, Gemini CLI,
+/// GitHub Copilot, Grok Build and OpenCode read it. Claude Code reads only `.claude/skills`.
 pub(crate) const SKILL_DIRS: &[&str] = &[".agents/skills", ".claude/skills"];
 
 /// Where Hot 3.0.12 and earlier installed skills. No agent reads it, so

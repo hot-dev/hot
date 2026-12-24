@@ -4,6 +4,9 @@ meta ["test"]
 ::ct      ::anthropic::chat-tools
 ::ai-chat ::ai::chat
 ::ai-tool ::ai::tool
+::messages ::anthropic::messages
+
+HttpError ::anthropic::api/HttpError
 
 // ============================================================================
 // Outbound conversions
@@ -263,7 +266,7 @@ fn () {
         },
         (delta) { null },
     )
-    reply ::ct/finalize-state(state)
+    reply ::ct/finalize-state(state, "prefix")
     assert-eq(1000, reply.usage.input-tokens)
     assert-eq(900, reply.usage.cache-read-tokens)
     assert-eq(90, reply.usage.cache-write-tokens)
@@ -299,7 +302,7 @@ fn () {
         {event: "content_block_delta", data: {index: 0, delta: {type: "text_delta", text: "Hello"}}},
         {event: "message_delta", data: {delta: {stop_reason: "max_tokens"}, usage: {output_tokens: 7}}},
     ])
-    reply ::ct/finalize-state(::ct/drain-stream(frames, ::ai-chat/noop-on-delta, ::ct/EMPTY_STATE))
+    reply ::ct/finalize-state(::ct/drain-stream(frames, ::ai-chat/noop-on-delta, ::ct/EMPTY_STATE), "prefix")
     assert-eq("Hello", reply.text)
     assert-eq("max_tokens", reply.stop-reason)
     assert-eq(11, reply.usage.input-tokens, "message_start, the first frame, carries the input tokens")
@@ -318,4 +321,186 @@ fn () {
     assert(is-err(result), "an error event is an Err, not an empty reply")
     assert-eq("Overloaded", err-value(result).body.error.message)
     assert-eq("ping", next(frames).value.event, "nothing after the error is read")
+}
+
+// ============================================================================
+// Thinking between tool calls
+// ============================================================================
+
+SIGNED {type: "thinking", thinking: "", signature: "sig-1"}
+REDACTED {type: "redacted_thinking", data: "opaque"}
+LOOKUP {type: "tool_use", id: "toolu_1", name: "lookup", input: {city: "Paris"}}
+DONE [{type: "text", text: "Sunny."}]
+
+BOUND {
+    type: "error",
+    error: {
+        type: "invalid_request_error",
+        message: "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+    }
+}
+
+lookup-tool fn (name: Str): ::ai-tool/Tool {
+    ::ai-tool/Tool({name: name, description: "Look it up.", input-schema: {type: "object"}, fn: (input) { "sunny" }})
+}
+
+message-of fn (content: Vec): ::messages/MessagesPostResponse {
+    ::messages/MessagesPostResponse({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "claude-sonnet-5-6",
+        content: content,
+        stop_reason: if(some(content, (b) { eq(b.type, "tool_use") }), "tool_use", "end_turn"),
+        usage: {input_tokens: 1, output_tokens: 1}
+    })
+}
+
+frames-of fn (content: Vec): Map {
+    blocks map(range(length(content)), (i) {
+        block content[i]
+        cond {
+            eq(block.type, "thinking") => {
+                [
+                    {event: "content_block_start", data: {index: i, content_block: {type: "thinking", thinking: "", signature: ""}}},
+                    {event: "content_block_delta", data: {index: i, delta: {type: "thinking_delta", thinking: block.thinking}}},
+                    {event: "content_block_delta", data: {index: i, delta: {type: "signature_delta", signature: block.signature}}},
+                    {event: "content_block_stop", data: {index: i}}
+                ]
+            }
+
+            eq(block.type, "tool_use") => {
+                [
+                    {event: "content_block_start", data: {index: i, content_block: {...block, input: {}}}},
+                    {event: "content_block_delta", data: {index: i, delta: {type: "input_json_delta", partial_json: to-json(block.input)}}},
+                    {event: "content_block_stop", data: {index: i}}
+                ]
+            }
+
+            eq(block.type, "text") => {
+                [
+                    {event: "content_block_start", data: {index: i, content_block: {type: "text", text: ""}}},
+                    {event: "content_block_delta", data: {index: i, delta: {type: "text_delta", text: block.text}}}
+                ]
+            }
+            => { [{event: "content_block_start", data: {index: i, content_block: block}}, {event: "content_block_stop", data: {index: i}}] }
+        }
+    })
+    {body: Iter(reduce(blocks, (acc, events) { concat(acc, events) }, []))}
+}
+
+// The turn with the tool call, as a request sends it back.
+sent-turn fn (request: Any): Vec {
+    find-first(request.messages, (m) { eq(m.role, "assistant") }).content
+}
+
+// Asks for `content` in one reply, and returns that turn as the next request sends it back.
+replayed
+fn (content: Vec, system-after: Str, tools-after: Vec<::ai-tool/Tool>): Vec {
+    ask [::ai-chat/user-message("Weather?")]
+    reply ::ct/complete("claude-sonnet-5-6", ask, "Be brief.", [lookup-tool("lookup")], ::ct/DEFAULT_REQUEST_OPTIONS, (request) { message-of(content) })
+    history concat(ask, [::ai-chat/assistant-message(reply.text, reply.tool-calls), ::ai-chat/Message({role: "tool", content: "sunny", tool-call-id: "toolu_1"})])
+    sent-turn(::ct/send-conversation("claude-sonnet-5-6", history, system-after, tools-after, ::ct/DEFAULT_REQUEST_OPTIONS, (request) { request }).response)
+}
+
+test-thinking-goes-back-first-and-unchanged
+meta ["test"]
+fn () {
+    sent replayed([SIGNED, REDACTED, {type: "text", text: "Checking."}, LOOKUP], "Be brief.", [lookup-tool("lookup")])
+    assert-eq([SIGNED, REDACTED, {type: "text", text: "Checking."}, LOOKUP], sent)
+}
+
+test-a-reply-with-no-thinking-goes-back-as-before
+meta ["test"]
+fn () {
+    assert-eq([LOOKUP], replayed([LOOKUP], "Be brief.", [lookup-tool("lookup")]))
+}
+
+test-thinking-is-left-out-once-the-conversation-changes
+meta {
+    test: true,
+    doc: """Claude refuses a thinking block when the system prompt, the tools or an earlier message has changed since."""
+}
+fn () {
+    assert-eq([LOOKUP], replayed([SIGNED, LOOKUP], "Be thorough.", [lookup-tool("lookup")]), "new system prompt")
+    assert-eq([LOOKUP], replayed([SIGNED, LOOKUP], "Be brief.", [lookup-tool("lookup"), lookup-tool("search")]), "new tool")
+}
+
+test-refused-thinking-is-sent-again-without-it
+meta ["test"]
+fn () {
+    ask [::ai-chat/user-message("Weather?")]
+    options ::ct/DEFAULT_REQUEST_OPTIONS
+    first-reply ::ct/complete("claude-sonnet-5-6", ask, null, null, options, (request) { message-of([SIGNED, LOOKUP]) })
+    history concat(ask, [::ai-chat/assistant-message(null, first-reply.tool-calls), ::ai-chat/Message({role: "tool", content: "sunny", tool-call-id: "toolu_1"})])
+
+    picky (request) {
+        cond {
+            eq(sent-turn(request)[0].type, "thinking") => { err(HttpError({status: 400, headers: {}, body: BOUND})) }
+            => { message-of(DONE) }
+        }
+    }
+
+    assert-eq("Sunny.", ::ct/complete("claude-sonnet-5-6", history, null, null, options, picky).text)
+
+    // Any other refusal is returned as it is.
+    overloaded ::ct/complete("claude-sonnet-5-6", history, null, null, options, (request) { err(HttpError({status: 529, headers: {}, body: OVERLOADED})) })
+    assert(is-err(overloaded))
+    assert-eq(529, err-value(overloaded).status)
+}
+
+// Answers in two steps, thinking before each, and refuses a request that lost the thinking so far.
+two-step-reply fn (request: Any): Vec {
+    turns filter(request.messages, (m) { eq(m.role, "assistant") })
+    kept map(turns, (m) { m.content[0] })
+    second {...LOOKUP, id: "toolu_2"}
+    cond {
+        is-empty(turns) => { [SIGNED, LOOKUP] }
+        and(eq(length(turns), 1), eq(kept, [SIGNED])) => { [{...SIGNED, signature: "sig-2"}, REDACTED, second] }
+        eq(kept, [SIGNED, {...SIGNED, signature: "sig-2"}]) => { DONE }
+        => { [{type: "text", text: `Thinking was lost: ${to-json(kept)}`}] }
+    }
+}
+
+test-run-loop-keeps-thinking-on-every-turn
+meta ["test"]
+fn () {
+    opts ::ai-chat/ChatOptions({
+        chat-fn: (model, messages, system, tools) {
+            ::ct/complete(model, messages, system, tools, ::ct/DEFAULT_REQUEST_OPTIONS, (request) { message-of(two-step-reply(request)) })
+        },
+        model: "claude-sonnet-5-6",
+        system: "Be brief.",
+        tools: [lookup-tool("lookup")],
+        max-iterations: 4
+    })
+    assert-eq("Sunny.", ::ai-chat/run-loop(opts, "Weather?"))
+}
+
+test-run-loop-stream-keeps-thinking-on-every-turn
+meta ["test"]
+fn () {
+    opts ::ai-chat/ChatOptions({
+        chat-stream-fn: (model, messages, system, tools, on-delta) {
+            ::ct/complete-stream(model, messages, system, tools, on-delta, ::ct/DEFAULT_REQUEST_OPTIONS, (request) { frames-of(two-step-reply(request)) })
+        },
+        model: "claude-sonnet-5-6",
+        system: "Be brief.",
+        tools: [lookup-tool("lookup")],
+        max-iterations: 4
+    })
+    assert-eq("Sunny.", ::ai-chat/run-loop-stream(opts, "Weather?"))
+}
+
+test-kept-thinking-survives-a-round-trip-through-json
+meta {
+    test: true,
+    doc: """An app that saves its messages still sends the thinking back."""
+}
+fn () {
+    ask [::ai-chat/user-message("Weather?")]
+    reply ::ct/complete("claude-sonnet-5-6", ask, null, null, ::ct/DEFAULT_REQUEST_OPTIONS, (request) { message-of([SIGNED, LOOKUP]) })
+    saved from-json(to-json(first(reply.tool-calls)))
+    history concat(ask, [::ai-chat/assistant-message(null, [::ai-tool/ToolCall(saved)])])
+    assert-eq([SIGNED, LOOKUP], sent-turn(::ct/send-conversation("claude-sonnet-5-6", history, null, null, ::ct/DEFAULT_REQUEST_OPTIONS, (request) { request }).response))
 }
