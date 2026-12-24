@@ -740,9 +740,7 @@ meta {
 fn (session: ::types/Session, method: Str, params: Map?, tool: ::types/Tool?): Map {
   context request-context(session, method, params, tool)
   req ::rpc/request(method, context.params)
-  raw ::auth/send(session.url, session.auth, context.headers, req)
-  // An Err is returned before parsing, which would read its body.
-  if(is-err(raw), raw, response-result(session, ::rpc/parse-http-response(raw)))
+  response-result(session, ::rpc/parse-http-response(::auth/send(session.url, session.auth, context.headers, req)))
 }
 
 session-request

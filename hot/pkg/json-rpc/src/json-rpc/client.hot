@@ -188,7 +188,7 @@ meta {
 }
 fn (response: Result): ::types/Response {
   sse-message if(
-    and(is-str(response.body), eq(response-media-type(response), "text/event-stream")),
+    and(not(is-err(response)), is-str(response.body), eq(response-media-type(response), "text/event-stream")),
     sse-json-rpc-response(response.body),
     null
   )
