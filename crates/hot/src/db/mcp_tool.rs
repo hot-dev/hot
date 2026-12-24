@@ -1,28 +1,35 @@
+use crate::mcp_auth::McpAuth;
 use serde_json::Value as JsonValue;
 use sqlx::{FromRow, Pool, Sqlite};
 use thiserror::Error;
 use uuid::Uuid;
 
-fn normalize_auth_mode(auth_mode: Option<&str>) -> &'static str {
-    match auth_mode {
-        Some("none") => "none",
-        _ => "required",
+fn auth_setting(meta: Option<&JsonValue>) -> Option<&JsonValue> {
+    meta?.get("mcp")?.get("auth")
+}
+
+/// A setting that cannot be read is `Required`, so a mistake never opens a tool.
+fn auth_from_meta(meta: Option<&JsonValue>) -> McpAuth {
+    McpAuth::parse(auth_setting(meta)).unwrap_or(McpAuth::Required)
+}
+
+/// The setting to store for a compiled tool. `mode` is what the compiler made
+/// of it and wins. For `oauth` that is only the name; the tool's meta has the
+/// details.
+fn compiled_auth(mode: Option<&str>, meta: Option<&JsonValue>) -> McpAuth {
+    match mode {
+        None => auth_from_meta(meta),
+        Some("none") => McpAuth::None,
+        Some("oauth") => match auth_from_meta(meta) {
+            McpAuth::OAuth(oauth) => McpAuth::OAuth(oauth),
+            _ => McpAuth::Required,
+        },
+        Some(_) => McpAuth::Required,
     }
 }
 
-fn auth_mode_from_meta(meta: Option<&JsonValue>) -> &'static str {
-    normalize_auth_mode(
-        meta.and_then(|m| m.get("mcp"))
-            .and_then(|mcp| mcp.get("auth"))
-            .and_then(|a| a.as_str()),
-    )
-}
-
-fn with_normalized_auth_mode(
-    meta: Option<JsonValue>,
-    auth_mode: &'static str,
-) -> Option<JsonValue> {
-    if meta.is_none() && auth_mode == "required" {
+fn with_auth(meta: Option<JsonValue>, auth: &McpAuth) -> Option<JsonValue> {
+    if meta.is_none() && *auth == McpAuth::Required {
         return None;
     }
 
@@ -40,7 +47,7 @@ fn with_normalized_auth_mode(
         })
         .unwrap_or_default();
 
-    mcp_obj.insert("auth".to_string(), JsonValue::String(auth_mode.to_string()));
+    mcp_obj.insert("auth".to_string(), auth.to_json());
     meta_obj.insert("mcp".to_string(), JsonValue::Object(mcp_obj));
 
     Some(JsonValue::Object(meta_obj))
@@ -137,17 +144,15 @@ pub struct McpTool {
 }
 
 impl McpTool {
-    /// Extract auth_mode from the meta JSON. Defaults to "required".
-    ///
-    /// Only exact `none` is public. Missing, malformed, or unknown values fail
-    /// closed as `required`.
-    pub fn auth_mode(&self) -> &'static str {
-        auth_mode_from_meta(self.meta.as_ref())
+    /// Who may call this tool. Only exact `none` is public. Missing, malformed,
+    /// or unknown values fail closed as `Required`.
+    pub fn auth(&self) -> McpAuth {
+        auth_from_meta(self.meta.as_ref())
     }
 
     /// Returns true if this tool allows unauthenticated access.
     pub fn is_public(&self) -> bool {
-        self.auth_mode() == "none"
+        self.auth().is_public()
     }
 
     /// The tool's parameter names in declaration order, when recorded.
@@ -195,12 +200,9 @@ pub struct McpToolWithProject {
 }
 
 impl McpToolWithProject {
-    /// Extract auth_mode from the meta JSON. Defaults to "required".
-    ///
-    /// Only exact `none` is public. Missing, malformed, or unknown values fail
-    /// closed as `required`.
-    pub fn auth_mode(&self) -> &'static str {
-        auth_mode_from_meta(self.meta.as_ref())
+    /// Who may call this tool, as `McpTool::auth`.
+    pub fn auth(&self) -> McpAuth {
+        auth_from_meta(self.meta.as_ref())
     }
 }
 
@@ -1059,14 +1061,8 @@ impl McpTool {
             Val::Str(s) => Some(s.as_ref()),
             _ => None,
         });
-        let normalized_auth_mode = normalize_auth_mode(top_level_auth_mode.or_else(|| {
-            raw_meta
-                .as_ref()
-                .and_then(|m| m.get("mcp"))
-                .and_then(|mcp| mcp.get("auth"))
-                .and_then(|a| a.as_str())
-        }));
-        let meta = with_normalized_auth_mode(raw_meta, normalized_auth_mode);
+        let auth = compiled_auth(top_level_auth_mode, raw_meta.as_ref());
+        let meta = with_auth(raw_meta, &auth);
         let meta = with_param_order(
             meta,
             input_schema_param_order(tool_map.get(&Val::from("input_schema"))),
@@ -1192,35 +1188,40 @@ mod tests {
     }
 
     #[test]
-    fn auth_mode_allows_only_exact_none_to_be_public() {
-        let public = tool_with_meta(Some(serde_json::json!({
-            "mcp": {"auth": "none"}
-        })));
-        assert_eq!(public.auth_mode(), "none");
-        assert!(public.is_public());
-
-        for value in ["required", "optional", "Required", ""] {
-            let tool = tool_with_meta(Some(serde_json::json!({
-                "mcp": {"auth": value}
-            })));
-            assert_eq!(tool.auth_mode(), "required");
-            assert!(!tool.is_public());
+    fn only_exact_none_is_public() {
+        let auth = |value: serde_json::Value| {
+            tool_with_meta(Some(serde_json::json!({"mcp": {"auth": value}}))).auth()
+        };
+        assert_eq!(auth(serde_json::json!("none")), McpAuth::None);
+        for value in [
+            serde_json::json!("required"),
+            serde_json::json!("optional"),
+            serde_json::json!("Required"),
+            serde_json::json!(""),
+            serde_json::json!({"issuer": "http://auth.example.com"}),
+        ] {
+            assert_eq!(auth(value), McpAuth::Required);
         }
-
         let missing = tool_with_meta(None);
-        assert_eq!(missing.auth_mode(), "required");
+        assert_eq!(missing.auth(), McpAuth::Required);
         assert!(!missing.is_public());
     }
 
     #[test]
-    fn normalized_auth_mode_overrides_raw_meta_on_insert_path() {
-        let meta = Some(serde_json::json!({
-            "mcp": {"auth": "optional"},
-            "other": true
-        }));
-        let normalized = with_normalized_auth_mode(meta, "required").unwrap();
-
-        assert_eq!(normalized["mcp"]["auth"], "required");
-        assert_eq!(normalized["other"], true);
+    fn stored_auth_is_what_the_compiler_accepted() {
+        let store = |mode: Option<&str>, setting: serde_json::Value| {
+            let meta = Some(serde_json::json!({"mcp": {"auth": setting}, "other": true}));
+            let auth = compiled_auth(mode, meta.as_ref());
+            let meta = with_auth(meta, &auth).unwrap();
+            assert_eq!(meta["other"], true);
+            meta["mcp"]["auth"].clone()
+        };
+        assert_eq!(store(Some("required"), "optional".into()), "required");
+        assert_eq!(store(None, "none".into()), "none");
+        let oauth = serde_json::json!({"issuer": "https://auth.example.com/", "scopes": ["a"]});
+        assert_eq!(store(Some("oauth"), oauth.clone()), oauth);
+        // Compiled by a version that did not know the form.
+        assert_eq!(store(Some("required"), oauth), "required");
+        assert_eq!(store(Some("oauth"), "none".into()), "required");
     }
 }

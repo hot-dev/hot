@@ -154,6 +154,17 @@ impl DestinationPolicy {
         }
     }
 
+    /// The policy for reading the keys of an identity provider that an MCP
+    /// tool's code names. On a developer's own machine it may run there too,
+    /// as anything the code itself calls may.
+    pub fn for_identity_provider(conf: &crate::val::Val) -> Self {
+        if crate::env::is_local_dev() && !conf.get_bool_or_default("engine.isolation", false) {
+            Self::without_isolation(conf)
+        } else {
+            Self::for_alert_delivery(conf)
+        }
+    }
+
     /// Resolve and validate immediately before delivery, then pin the validated
     /// addresses into a no-redirect client. This closes DNS rebinding and
     /// redirect-to-private-address gaps.

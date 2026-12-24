@@ -130,6 +130,8 @@
                                 <td class="px-6 py-4 whitespace-nowrap text-sm">
                                     {% if tool.auth_mode == "none" %}
                                     <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400">Public</span>
+                                    {% else if tool.auth_mode == "oauth" %}
+                                    <span class="badge badge-pending">OAuth</span>
                                     {% else %}
                                     <span class="badge badge-pending">Required</span>
                                     {% endif %}
@@ -186,6 +188,8 @@
                     </div>
                     {% if tool.auth_mode == "none" %}
                     <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400">Public</span>
+                    {% else if tool.auth_mode == "oauth" %}
+                    <span class="badge badge-pending">OAuth</span>
                     {% endif %}
                 </div>
 
