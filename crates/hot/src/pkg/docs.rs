@@ -3191,6 +3191,139 @@ pub fn load_versioned_pkg_docs(
     Ok((pkg_docs, target_version.to_string(), versions_index))
 }
 
+// =============================================================================
+// Project Documentation (for user's source code, not packages)
+// =============================================================================
+
+/// Documentation for a project (user's src_paths, not a package)
+///
+/// Similar to PkgDocs but simpler - no pkg.hot metadata required.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectDocs {
+    /// Project name
+    pub name: String,
+    /// Namespaces discovered from src_paths
+    pub namespaces: Vec<DocNamespace>,
+    /// Type index for cross-namespace linking
+    #[serde(default)]
+    pub type_index: AHashMap<String, String>,
+}
+
+/// Build documentation bundle - project docs + dependency docs
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BuildDocs {
+    /// Documentation for the project's own code
+    pub project: Option<ProjectDocs>,
+    /// Documentation for each dependency (keyed by package name)
+    pub deps: AHashMap<String, PkgDocs>,
+}
+
+impl BuildDocs {
+    /// Create an empty BuildDocs
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serialize to JSON string
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize build docs: {}", e))
+    }
+
+    /// Deserialize from JSON string
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        serde_json::from_str(json).map_err(|e| format!("Failed to parse build docs: {}", e))
+    }
+}
+
+/// Generate documentation for a project from its source paths
+///
+/// This parses all .hot files in the given src_paths and extracts
+/// namespace documentation, similar to how package docs are generated.
+pub fn generate_project_docs(
+    project_name: &str,
+    src_paths: &[String],
+) -> Result<ProjectDocs, String> {
+    let mut all_namespaces = Vec::new();
+
+    for src_path in src_paths {
+        let path = Path::new(src_path);
+        if path.exists() {
+            let namespaces = discover_namespaces(path)?;
+            all_namespaces.extend(namespaces);
+        }
+    }
+
+    normalize_doc_aliases(&mut all_namespaces);
+
+    // Build type index
+    let type_index = build_type_index(&all_namespaces);
+
+    Ok(ProjectDocs {
+        name: project_name.to_string(),
+        namespaces: all_namespaces,
+        type_index,
+    })
+}
+
+/// Generate documentation for all resolved dependencies
+///
+/// For each dependency:
+/// - If it has a local path with source, parse dynamically
+/// - If it has cached docs.json, load from cache
+/// - Otherwise, try to parse from the resolved path
+pub fn generate_dependency_docs(
+    resolved_deps: &[crate::lang::project::ResolvedDependency],
+) -> AHashMap<String, PkgDocs> {
+    let mut dep_docs = AHashMap::new();
+
+    for dep in resolved_deps {
+        // Skip hot-std (it's always available and handled separately)
+        if dep.name == "hot-std" {
+            continue;
+        }
+
+        tracing::debug!("Generating docs for dependency: {}", dep.name);
+
+        // Try to load docs from the resolved path
+        match load_pkg_docs(&dep.resolved_path) {
+            Ok(docs) => {
+                dep_docs.insert(dep.name.clone(), docs);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to generate docs for dependency '{}': {}",
+                    dep.name,
+                    e
+                );
+            }
+        }
+    }
+
+    dep_docs
+}
+
+/// Generate complete build documentation (project + dependencies)
+pub fn generate_build_docs(
+    project_name: &str,
+    src_paths: &[String],
+    resolved_deps: &[crate::lang::project::ResolvedDependency],
+) -> Result<BuildDocs, String> {
+    // Generate project docs
+    let project = match generate_project_docs(project_name, src_paths) {
+        Ok(docs) => Some(docs),
+        Err(e) => {
+            tracing::warn!("Failed to generate project docs: {}", e);
+            None
+        }
+    };
+
+    // Generate dependency docs
+    let deps = generate_dependency_docs(resolved_deps);
+
+    Ok(BuildDocs { project, deps })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3874,137 +4007,4 @@ Response meta { doc: "response type" } type {
             Some("::aws::core/AwsError")
         );
     }
-}
-
-// =============================================================================
-// Project Documentation (for user's source code, not packages)
-// =============================================================================
-
-/// Documentation for a project (user's src_paths, not a package)
-///
-/// Similar to PkgDocs but simpler - no pkg.hot metadata required.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectDocs {
-    /// Project name
-    pub name: String,
-    /// Namespaces discovered from src_paths
-    pub namespaces: Vec<DocNamespace>,
-    /// Type index for cross-namespace linking
-    #[serde(default)]
-    pub type_index: AHashMap<String, String>,
-}
-
-/// Build documentation bundle - project docs + dependency docs
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct BuildDocs {
-    /// Documentation for the project's own code
-    pub project: Option<ProjectDocs>,
-    /// Documentation for each dependency (keyed by package name)
-    pub deps: AHashMap<String, PkgDocs>,
-}
-
-impl BuildDocs {
-    /// Create an empty BuildDocs
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Serialize to JSON string
-    pub fn to_json(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize build docs: {}", e))
-    }
-
-    /// Deserialize from JSON string
-    pub fn from_json(json: &str) -> Result<Self, String> {
-        serde_json::from_str(json).map_err(|e| format!("Failed to parse build docs: {}", e))
-    }
-}
-
-/// Generate documentation for a project from its source paths
-///
-/// This parses all .hot files in the given src_paths and extracts
-/// namespace documentation, similar to how package docs are generated.
-pub fn generate_project_docs(
-    project_name: &str,
-    src_paths: &[String],
-) -> Result<ProjectDocs, String> {
-    let mut all_namespaces = Vec::new();
-
-    for src_path in src_paths {
-        let path = Path::new(src_path);
-        if path.exists() {
-            let namespaces = discover_namespaces(path)?;
-            all_namespaces.extend(namespaces);
-        }
-    }
-
-    normalize_doc_aliases(&mut all_namespaces);
-
-    // Build type index
-    let type_index = build_type_index(&all_namespaces);
-
-    Ok(ProjectDocs {
-        name: project_name.to_string(),
-        namespaces: all_namespaces,
-        type_index,
-    })
-}
-
-/// Generate documentation for all resolved dependencies
-///
-/// For each dependency:
-/// - If it has a local path with source, parse dynamically
-/// - If it has cached docs.json, load from cache
-/// - Otherwise, try to parse from the resolved path
-pub fn generate_dependency_docs(
-    resolved_deps: &[crate::lang::project::ResolvedDependency],
-) -> AHashMap<String, PkgDocs> {
-    let mut dep_docs = AHashMap::new();
-
-    for dep in resolved_deps {
-        // Skip hot-std (it's always available and handled separately)
-        if dep.name == "hot-std" {
-            continue;
-        }
-
-        tracing::debug!("Generating docs for dependency: {}", dep.name);
-
-        // Try to load docs from the resolved path
-        match load_pkg_docs(&dep.resolved_path) {
-            Ok(docs) => {
-                dep_docs.insert(dep.name.clone(), docs);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to generate docs for dependency '{}': {}",
-                    dep.name,
-                    e
-                );
-            }
-        }
-    }
-
-    dep_docs
-}
-
-/// Generate complete build documentation (project + dependencies)
-pub fn generate_build_docs(
-    project_name: &str,
-    src_paths: &[String],
-    resolved_deps: &[crate::lang::project::ResolvedDependency],
-) -> Result<BuildDocs, String> {
-    // Generate project docs
-    let project = match generate_project_docs(project_name, src_paths) {
-        Ok(docs) => Some(docs),
-        Err(e) => {
-            tracing::warn!("Failed to generate project docs: {}", e);
-            None
-        }
-    };
-
-    // Generate dependency docs
-    let deps = generate_dependency_docs(resolved_deps);
-
-    Ok(BuildDocs { project, deps })
 }

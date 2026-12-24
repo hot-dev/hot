@@ -843,6 +843,48 @@ pub async fn event_type_timeline_handler(
     }
 }
 
+/// GET /data/event-handling-status - Get handled vs unhandled event counts
+#[derive(Serialize)]
+pub struct EventHandlingStatusData {
+    handled: i64,
+    unhandled: i64,
+}
+
+pub async fn event_handling_status_handler(
+    State(db): State<Arc<DatabasePool>>,
+    axum::extract::Extension(session): axum::extract::Extension<Session>,
+) -> impl IntoResponse {
+    let env_id = match session.current_env_id() {
+        Some(id) => id,
+        None => {
+            return Json(EventHandlingStatusData {
+                handled: 0,
+                unhandled: 0,
+            })
+            .into_response();
+        }
+    };
+
+    // Get handled and unhandled counts
+    let handled = match Event::get_handled_count_by_env(&db, &env_id).await {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::error!("Failed to get handled events count: {}", e);
+            0
+        }
+    };
+
+    let unhandled = match Event::get_unhandled_count_by_env(&db, &env_id).await {
+        Ok(count) => count,
+        Err(e) => {
+            tracing::error!("Failed to get unhandled events count: {}", e);
+            0
+        }
+    };
+
+    Json(EventHandlingStatusData { handled, unhandled }).into_response()
+}
+
 #[cfg(test)]
 mod dashboard_filter_tests {
     use super::*;
@@ -991,46 +1033,4 @@ mod dashboard_filter_tests {
         assert_eq!(event_types["series"].as_array().unwrap().len(), 1);
         assert_eq!(event_types["series"][0]["name"], "selected:event");
     }
-}
-
-/// GET /data/event-handling-status - Get handled vs unhandled event counts
-#[derive(Serialize)]
-pub struct EventHandlingStatusData {
-    handled: i64,
-    unhandled: i64,
-}
-
-pub async fn event_handling_status_handler(
-    State(db): State<Arc<DatabasePool>>,
-    axum::extract::Extension(session): axum::extract::Extension<Session>,
-) -> impl IntoResponse {
-    let env_id = match session.current_env_id() {
-        Some(id) => id,
-        None => {
-            return Json(EventHandlingStatusData {
-                handled: 0,
-                unhandled: 0,
-            })
-            .into_response();
-        }
-    };
-
-    // Get handled and unhandled counts
-    let handled = match Event::get_handled_count_by_env(&db, &env_id).await {
-        Ok(count) => count,
-        Err(e) => {
-            tracing::error!("Failed to get handled events count: {}", e);
-            0
-        }
-    };
-
-    let unhandled = match Event::get_unhandled_count_by_env(&db, &env_id).await {
-        Ok(count) => count,
-        Err(e) => {
-            tracing::error!("Failed to get unhandled events count: {}", e);
-            0
-        }
-    };
-
-    Json(EventHandlingStatusData { handled, unhandled }).into_response()
 }
