@@ -1011,7 +1011,9 @@ A few things to know:
 - **Whoever opens the URL connects their account** to the `token-store-key` it was made for, so give it only to that user. If your callback can recognize their browser, keep the `state` from the Err in their session and pass it to `finish-sign-in` as a third argument.
 - **Your app needs no registration** with servers that support dynamic client registration or Client ID Metadata Documents (set `client-metadata-url`). For others, register it by hand and set `client-id`, `client-secret`, and the `issuer` they belong to.
 - **Tokens are masked in call records**, but the store holds them as they are. `forget-tokens` removes them.
-- **Two runs that need a new token at once** don't both ask for one. If the old token has already expired, the second gets an Err with the code `refresh_in_progress`; try again shortly.
+- **Two runs that need a new token at once** don't both ask for one. If the old token no longer works, the second gets an Err with the code `refresh_in_progress`; try again shortly.
+- **An agent's model reads the errors of its tools**, and with them the sign-in URL. When it talks to anybody but that user, call `start-sign-in` or list the tools first, so that the user is signed in before the agent starts.
+- **Scopes that were refused** are not asked for again by a call: it gets the server's `403`. `start-sign-in` asks for them once more.
 
 ### Signing In as a Program
 

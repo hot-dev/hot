@@ -9,7 +9,10 @@ import { copyFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 
 const access = new Map(), refresh = new Map(), codes = new Map();
-const state = { delay: 0, failure: null };
+// delay: before a token answer. failure: its status. hidden: only a 401 says
+// where the metadata is. most: the scopes that are given, whatever is asked.
+const state = { delay: 0, failure: null, hidden: false, most: null };
+const errors = { 400: 'invalid_grant', 401: 'invalid_client', 503: 'server_error' };
 let log = [], base;
 
 const body = async (request) => { let text = ''; for await (const part of request) text += part; return text; };
@@ -43,6 +46,9 @@ const server = createServer(async (request, reply) => {
     }
     case '/callback': return json(200, Object.fromEntries(url.searchParams));
     case '/.well-known/oauth-protected-resource/mcp':
+      if (state.hidden) return json(404, {});
+    // falls through
+    case '/hidden-metadata':
       return json(200, { resource: `${base}/mcp`, authorization_servers: [base], scopes_supported: ['read'] });
     case '/.well-known/oauth-authorization-server':
       return json(200, {
@@ -62,8 +68,8 @@ const server = createServer(async (request, reply) => {
       const form = new URLSearchParams(text);
       log.push(form.get('grant_type'));
       if (state.delay) await new Promise((done) => setTimeout(done, state.delay));
-      if (state.failure) return json(state.failure, { error: state.failure === 400 ? 'invalid_grant' : 'server_error' });
-      const scope = grant(form);
+      if (state.failure) return json(state.failure, { error: errors[state.failure] });
+      const asked = grant(form), scope = state.most ? asked?.split(' ').filter((one) => state.most.includes(one)).join(' ') : asked;
       if (!scope) return json(400, { error: 'invalid_grant', error_description: 'unknown or used' });
       const token = { access_token: randomUUID(), refresh_token: randomUUID(), expires_in: 3600, scope };
       access.set(token.access_token, scope.split(' '));
@@ -74,7 +80,8 @@ const server = createServer(async (request, reply) => {
       const { id, method } = JSON.parse(text);
       const scopes = access.get(request.headers.authorization?.slice('Bearer '.length));
       const result = (value) => json(200, { jsonrpc: '2.0', id, result: { resultType: 'complete', ...value } });
-      if (!scopes) return json(401, {}, { 'www-authenticate': 'Bearer' });
+      const where = state.hidden ? ` resource_metadata="${base}/hidden-metadata"` : '';
+      if (!scopes) return json(401, {}, { 'www-authenticate': `Bearer${where}` });
       if (method === 'tools/list') return result({ tools: [{ name: 'save', inputSchema: { type: 'object' } }] });
       if (method === 'tools/call' && !scopes.includes('write'))
         return json(403, {}, { 'www-authenticate': 'Bearer error="insufficient_scope", scope="write"' });

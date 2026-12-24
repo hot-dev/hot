@@ -238,6 +238,21 @@ fn () {
   assert-eq(null, get(::auth/token-entry(grant, {access_token: "test-access"}, 1000), "expires-at", null))
 }
 
+test-token-entry-refused-scope
+meta ["test"]
+fn () {
+  grant {client: {client-id: "a"}, issuer: ISSUER, scope: "files:read files:write"}
+  all ::auth/token-entry(grant, {access_token: "test-access"}, 1000)
+  assert-eq(null, get(all, "refused-scope", null))
+  some ::auth/token-entry(grant, {access_token: "test-access", scope: "files:read"}, 1000)
+  assert-eq("files:write", some.refused-scope)
+  // A refresh asks for what there is, and keeps in mind what was refused.
+  refreshed ::auth/token-entry(some, {access_token: "test-access-2", scope: "files:read"}, 2000)
+  assert-eq("files:write", refreshed.refused-scope)
+  given ::auth/token-entry(some, {access_token: "test-access-2", scope: "files:read files:write"}, 2000)
+  assert-eq(null, get(given, "refused-scope", null))
+}
+
 test-usable-token
 meta ["test"]
 fn () {
@@ -307,6 +322,34 @@ fn () {
   assert-eq("pkce_unsupported", code({}, {...found, metadata: {authorization_endpoint: "https://auth.example.com/authorize"}}))
   assert-eq("pkce_unsupported", code({}, {...found, metadata: {...metadata, code_challenge_methods_supported: ["plain"]}}))
   assert-eq("insecure_endpoint", code({}, {...found, metadata: {...metadata, authorization_endpoint: "javascript:alert(1)"}}))
+}
+
+test-begin-sign-in-keeps-open-links
+meta ["test"]
+fn () {
+  auth {...::auth/check-options(user-auth("mcp-test-links")), client-id: "a", issuer: ISSUER}
+  store ::store/Map({name: "mcp-test-links"})
+  found {
+    issuer: ISSUER,
+    resource: SERVER,
+    metadata: {authorization_endpoint: `${ISSUER}/authorize`, token_endpoint: `${ISSUER}/token`}
+  }
+
+  link (scope, now) { ::auth/begin-sign-in(SERVER, auth, found, scope, now).state }
+  works (state) { is-map(::store/get(store, ::auth/sign-in-key(state))) }
+  minute 60000
+
+  one link("a", 0)
+  other link("a b", minute)
+  assert(works(one), "a call with other scopes leaves the first link alone")
+  assert-eq(one, link("a", mul(2, minute)), "and the same call gets the same link")
+  assert-eq(other, link("a b", mul(2, minute)))
+  newer link("a", mul(6, minute))
+  assert(ne(one, newer))
+  assert(works(one), "an older link works until it is too old")
+  link("a b", mul(10, minute))
+  assert(not(works(one)), "and is gone after that")
+  assert(works(other))
 }
 
 test-check-callback
@@ -425,6 +468,23 @@ fn () {
 
   assert-eq(403, refused("Bearer error=\"insufficient_scope\", scope=\"a\"").status, "already has the scope")
   assert-eq(403, refused("Bearer").status, "no reason given")
+
+  ::auth/save-entry(SERVER, auth, {access-token: "test-access", scope: "a", refused-scope: "c"})
+  assert-eq(403, refused("Bearer error=\"insufficient_scope\", scope=\"a c\"").status, "refused before")
+}
+
+test-authorized-403-uses-token-of-another-run
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-403-renewed"))
+  ::auth/save-entry(SERVER, auth, {access-token: "test-access-1", scope: "a"})
+  response ::auth/authorized(SERVER, auth, {}, (headers) {
+    old eq(headers.Authorization, "Bearer test-access-1")
+    if(old, ::auth/save-entry(SERVER, auth, {access-token: "test-access-2", scope: "a b"}))
+    answer(if(old, 403, 200), if(old, {"www-authenticate": "Bearer error=\"insufficient_scope\", scope=\"b\""}, headers))
+  })
+  assert-eq(200, response.status)
+  assert-eq("Bearer test-access-2", response.headers.Authorization)
 }
 
 test-busy-refresh
@@ -437,6 +497,19 @@ fn () {
   assert-eq("test-access", ::auth/current-token(SERVER, auth), "works until it expires")
   ::auth/save-entry(SERVER, auth, {...entry, expires-at: sub(now, 1)})
   assert-eq("refresh_in_progress", error-code(::auth/current-token(SERVER, auth)))
+}
+
+test-busy-refresh-of-a-rejected-token
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-rejected"))
+  entry {access-token: "test-access", refresh-token: "test-refresh", expires-at: add(::auth/now-ms(), 3600000)}
+  claimed {...entry, lease-until: add(::auth/now-ms(), 20000)}
+  ::auth/save-entry(SERVER, auth, claimed)
+  assert-eq("refresh_in_progress", error-code(::auth/refresh-entry(SERVER, auth, claimed, "test-access")))
+  // This run read the entry before the other one claimed it.
+  assert-eq("refresh_in_progress", error-code(::auth/refresh-entry(SERVER, auth, entry, "test-access")))
+  assert-eq("test-access", ::auth/refresh-entry(SERVER, auth, claimed, "test-older"))
 }
 
 test-registration-is-current
