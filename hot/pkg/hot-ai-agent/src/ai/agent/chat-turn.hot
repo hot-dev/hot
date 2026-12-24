@@ -282,7 +282,7 @@ meta {
         rt: ::runtime/create-runtime("team-agent"),
         agent-name: "team-agent",
         stream-label: "team-agent",
-        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-4-5"}),
+        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-5-6"}),
         system-base: "You are a helpful teammate.",
     })
     input ::chat-turn/TurnInput({
@@ -341,7 +341,7 @@ meta {
         rt: ::runtime/create-runtime("team-agent"),
         agent-name: "team-agent",
         stream-label: "team-agent",
-        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-4-5"}),
+        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-5-6"}),
         system-base: "You are a helpful teammate.",
     })
     input ::chat-turn/TurnInput({
@@ -395,7 +395,7 @@ meta {
         rt: ::runtime/create-runtime("team-agent"),
         agent-name: "team-agent",
         stream-label: "team-agent",
-        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-4-5"}),
+        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-5-6"}),
         system-base: "You are a helpful teammate.",
     })
     input ::chat-turn/TurnInput({
@@ -466,7 +466,7 @@ meta {
         rt: ::runtime/create-runtime("team-agent"),
         agent-name: "team-agent",
         stream-label: "team-agent",
-        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-4-5"}),
+        chat-opts: ::ai::chat/ChatOptions({model: "claude-sonnet-5-6"}),
         system-base: "You are a helpful teammate.",
     })
     result ::chat-turn/run-chat-turn(cfg, ::chat-turn/TurnInput({

@@ -78,7 +78,7 @@ hot version
 For syntax highlighting, autocomplete, and diagnostics, install the Hot extension:
 
 - **VS Code** — Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=hot-dev.hot), or search for "Hot" by `hot-dev` in the Extensions panel (Cmd+Shift+X / Ctrl+Shift+X)
-- **Cursor, Windsurf & other VS Code-compatible editors** — Search for "Hot" by `hot-dev` in the Extensions panel ([also on Open VSX](https://open-vsx.org/extension/hot-dev/hot))
+- **Grok Build (formerly Cursor), Windsurf & other VS Code-compatible editors** — Search for "Hot" by `hot-dev` in the Extensions panel ([also on Open VSX](https://open-vsx.org/extension/hot-dev/hot))
 
 Or install from the command line:
 
@@ -140,7 +140,7 @@ hot ai add --global     # Install skills in your home folder (available in all p
 This creates an `AGENTS.md` file and installs the skills bundled with your Hot
 release under `.agents/skills/` and `.claude/skills/`. Current bundles include Hot language guidance and may
 include specialized guidance such as Hot AI agents and SDK integrations. Works
-with Cursor, Claude Code, GitHub Copilot, Windsurf, and many other AI coding
+with Claude Code, Codex, Grok Build, Antigravity, GitHub Copilot, and many other AI coding
 tools.
 
 `hot ai add` uses the skill snapshots bundled with your installed Hot release;

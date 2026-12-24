@@ -7,7 +7,7 @@ meta ["test"]
 // Requires ctx: openai-compatible.url (+ openai-compatible.api.key unless the
 // server is keyless) and OPENAI_COMPATIBLE_MODEL, a model id the server
 // serves without the `custom/` prefix (e.g. "llama3.2" on Ollama,
-// "anthropic/claude-haiku-4.5" on OpenRouter). Read-only: lists models and
+// "anthropic/claude-haiku-5.5" on OpenRouter). Read-only: lists models and
 // sends short chat completions. Every test skips when the URL is unset.
 // Run with: hot test --project pkg-integration-openai-compatible
 

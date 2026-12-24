@@ -10,11 +10,13 @@ and binding syntax without `=`.
 ## Quick Start Commands
 
 ```bash
+hot init my-app     # Create a project in my-app/ (no name: this directory)
 hot dev             # Start dev server (watches for changes)
 hot run file.hot    # Run a Hot file
 hot check           # Type check the project
 hot test            # Run tests (functions with meta ["test"])
 hot repl            # Interactive REPL
+hot webhooks --local  # List the webhook URLs of your local projects
 hot deploy          # Deploy to Hot cloud
 ```
 

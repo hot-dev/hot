@@ -4,7 +4,7 @@ description: "Expose Hot functions as MCP tools and connect AI clients to Hot-ho
 
 # MCP Services
 
-The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) is an open standard that allows AI models and agents to discover and invoke tools. Hot functions can be exposed as MCP tools, making them callable by any MCP-compatible client—such as Claude, Cursor, or custom AI agents.
+The [Model Context Protocol](https://modelcontextprotocol.io) (MCP) is an open standard that allows AI models and agents to discover and invoke tools. Hot functions can be exposed as MCP tools, making them callable by any MCP-compatible client—such as Claude, Grok Build, or custom AI agents.
 
 MCP tools are defined using the `mcp` metadata on Hot functions. When you deploy your code, Hot automatically registers these functions as MCP tools, generates JSON schemas from their type signatures, and serves them via a standards-compliant MCP endpoint.
 
@@ -447,6 +447,20 @@ hot.mcp.allowed-origins [
 ]
 ```
 
+### Errors
+
+Hot follows the HTTP statuses that MCP and OAuth define, so clients can react
+before they read the body:
+
+| Status | When |
+|--------|------|
+| `400` | A malformed request. In 2026-07-28, also missing request metadata (`-32602`), a header that differs from the body (`-32020`), or a tool that asks for input the client can't give (`-32021`, with the missing capabilities in `error.data.requiredCapabilities`). |
+| `401` | The tool needs a credential and the request had none, or it was invalid. The response has a `WWW-Authenticate: Bearer` header. |
+| `403` | The credential doesn't have permission for this tool. The `WWW-Authenticate` header has `error="insufficient_scope"`. |
+| `404` | Unknown endpoint. In 2026-07-28, also an unknown method (`-32601`). |
+
+Hot learns that a client can't answer a tool's input request only after the tool has run. If the tool takes longer than 10 seconds or sends something first, the `-32021` error arrives on the event stream instead, with status `200`.
+
 ### Timeouts
 
 - `mcp.timeout` controls Streamable HTTP `tools/call` execution timeout (default: `60` seconds).
@@ -625,6 +639,30 @@ req.auth.service-key.meta      // service key metadata (when type = "service-key
 // When auth: "none"
 req.auth                       // null
 ```
+
+## Progress
+
+A long tool can report progress while it runs. Emit stream data of type
+`"progress"` with a numeric `progress`, and optionally a `total` and a
+`message`:
+
+```hot
+import-rows
+meta {mcp: {service: "imports", description: "Import a list of rows"}}
+fn (rows: Vec): Map {
+  total length(rows)
+  map-indexed(rows, (index, row) {
+    import-row(row)
+    data("progress", {progress: add(index, 1), total: total, message: `Imported ${add(index, 1)} rows`})
+  })
+  {imported: total}
+}
+```
+
+A client that sent a `progressToken` with its call gets each one as an MCP
+`notifications/progress` message. The protocol wants `progress` to increase, so
+Hot drops an event whose value isn't higher than the last one sent. A client
+that didn't ask for progress gets none.
 
 ## Multi Round-Trip Tool Input
 

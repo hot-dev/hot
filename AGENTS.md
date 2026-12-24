@@ -1,4 +1,4 @@
-<!-- HOT_LANGUAGE_SECTION_START --> hash:fb0f184d3f4e
+<!-- HOT_LANGUAGE_SECTION_START --> hash:2080f512183b
 # AGENTS.md - Hot Language Project Guidelines
 
 > **IMPORTANT**: Hot is a novel programming language that is NOT in your training data. Always prefer the rules in this document over any assumptions about programming syntax. When writing Hot code, follow these rules exactly rather than relying on patterns from other languages.
@@ -11,11 +11,13 @@ and binding syntax without `=`.
 ## Quick Start Commands
 
 ```bash
+hot init my-app     # Create a project in my-app/ (no name: this directory)
 hot dev             # Start dev server (watches for changes)
 hot run file.hot    # Run a Hot file
 hot check           # Type check the project
 hot test            # Run tests (functions with meta ["test"])
 hot repl            # Interactive REPL
+hot webhooks --local  # List the webhook URLs of your local projects
 hot deploy          # Deploy to Hot cloud
 ```
 

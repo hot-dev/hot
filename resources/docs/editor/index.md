@@ -34,7 +34,7 @@ Or install from the command line:
 code --install-extension hot-dev.hot
 ```
 
-**Cursor, Windsurf & other VS Code-compatible editors:** Search for "Hot" by `hot-dev` in the Extensions panel ([also on Open VSX](https://open-vsx.org/extension/hot-dev/hot)).
+**Grok Build (formerly Cursor), Windsurf & other VS Code-compatible editors:** Search for "Hot" by `hot-dev` in the Extensions panel ([also on Open VSX](https://open-vsx.org/extension/hot-dev/hot)).
 
 ### Features
 

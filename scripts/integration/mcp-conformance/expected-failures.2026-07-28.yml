@@ -1,0 +1,20 @@
+# Checks of the MCP 2026-07-28 server suite that Hot does not pass, and why. The run
+# fails when anything else fails, and when one of these starts to pass.
+server:
+  # Hot serves tools. It has no resources, prompts, completion.
+  - completion-complete
+  - prompts-get-embedded-resource
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-with-image
+  - prompts-list
+  - resources-list
+  - resources-read-binary
+  - resources-read-text
+  - resources-templates-read
+  - input-required-result-non-tool-request
+  - caching
+  - sep-2164-resource-not-found
+  # The suite wants a JSON-RPC error for a changed requestState. The fixture tool
+  # rejects it, which Hot reports as any failed tool: a result with isError.
+  - input-required-result-tampered-state

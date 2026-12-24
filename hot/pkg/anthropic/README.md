@@ -7,7 +7,7 @@ anthropic API bindings for Hot.
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/anthropic": "1.4.5"
+"hot.dev/anthropic": "1.5.0"
 ```
 
 ## API Base URL
@@ -29,7 +29,7 @@ Every typed function takes a trailing `opts` Map that wins over ctx for that cal
 | `api-version` | `anthropic.api.version` | The `anthropic-version` header. Default `2023-06-01` |
 
 ```hot
-answer ::anthropic::messages/chat("claude-sonnet-4-5", "Hello!", {api-key: tenant-key})
+answer ::anthropic::messages/chat("claude-sonnet-5-6", "Hello!", {api-key: tenant-key})
 models ::anthropic::models/list({api-key: tenant-key})
 ```
 
@@ -43,7 +43,7 @@ To use a per-call key in `::ai::chat/run-loop`, which needs `hot.dev/hot-ai` 1.9
 opts ::ai::chat/ChatOptions({
     chat-opts-fn: ::anthropic::chat-tools/chat-with-tools,
     chat-stream-opts-fn: ::anthropic::chat-tools/chat-with-tools-stream,
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-5-6",
     provider-opts: {api-key: tenant-key}
 })
 answer ::ai::chat/run-loop(opts, "What is 17 + 25?")
@@ -56,8 +56,22 @@ counterpart accept `ChatRequestOptions` with `max-tokens`, `effort` and
 `cache-control`. The original four-argument `chat-with-tools` function remains
 compatible with `::ai::chat/run-loop`.
 
-Claude Opus 5 enables thinking by default, and thinking plus visible text
-share `max_tokens`; use an output ceiling appropriate to the selected effort.
+Current Claude models think by default, and thinking plus visible text share
+`max-tokens`. The default is 8192. Raise it for long replies or high effort, and stream
+those: a call that isn't streamed stops after two minutes.
+
+### Thinking between tool calls
+
+When a reply thinks and then calls a tool, the adapter keeps its thinking
+blocks on the first call's `ToolCall.meta` and sends them back with the next
+request, so Claude carries on from its own reasoning. If you save a
+conversation yourself, save `meta` with it.
+
+Claude ties each block to everything before it: the system prompt, the tools
+and the earlier messages. When one of those has changed, the adapter leaves
+the block out, and Claude works without that reasoning. To keep it, only add
+to the end of a conversation. If the API still refuses a block, the request is
+sent once more without any.
 
 ### Prompt caching
 

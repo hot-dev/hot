@@ -72,7 +72,7 @@ BetaCountMessageTokensResponse type {
     input_tokens: Int
 }
 
-// Model ID string (e.g. "claude-sonnet-4-20250514")
+// Model ID string (e.g. "claude-sonnet-5-6")
 Model type Str
 
 BetaMessagesPostRequest type {
@@ -114,13 +114,13 @@ meta {
 
     ```hot
     request BetaMessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         messages: [{role: "user", content: "Hello from Beta!"}]
     })
 
     response ::anthropic::beta::messages/post(request)
-    response.content[0].text
+    filter(response.content, eq(%.type, "text")) |> map(%.text) |> join("")
     ```
     """
 }
@@ -163,7 +163,7 @@ meta {
     ```hot
     // Simple token count
     request BetaMessagesCountTokensPostRequest({
-        model: "claude-sonnet-4-20250514",
+        model: "claude-sonnet-5-6",
         messages: [{role: "user", content: "Hello, world!"}]
     })
     response ::anthropic::beta::messages/count-tokens-post(request)
@@ -171,14 +171,14 @@ meta {
 
     // With system prompt
     request BetaMessagesCountTokensPostRequest({
-        model: "claude-sonnet-4-20250514",
+        model: "claude-sonnet-5-6",
         system: "You are a helpful assistant.",
         messages: [{role: "user", content: "Hello!"}]
     })
 
     // Multi-turn conversation
     request BetaMessagesCountTokensPostRequest({
-        model: "claude-sonnet-4-20250514",
+        model: "claude-sonnet-5-6",
         messages: [
             {role: "user", content: "Hello!"},
             {role: "assistant", content: "Hi there! How can I help you today?"},
@@ -225,7 +225,7 @@ meta {
 
     ```hot
     request BetaMessagesCountTokensPostRequest({
-        model: "claude-sonnet-4-20250514",
+        model: "claude-sonnet-5-6",
         messages: [{role: "user", content: "Hello, world!"}]
     })
     response ::anthropic::beta::messages/count-tokens-post(request)
