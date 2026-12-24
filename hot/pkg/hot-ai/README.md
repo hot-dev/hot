@@ -9,7 +9,7 @@ Provider-specific code (Anthropic, OpenAI, xAI, Gemini) stays in the user's proj
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/hot-ai": "1.11.0"
+"hot.dev/hot-ai": "1.11.1"
 ```
 
 ## Namespaces
@@ -60,13 +60,13 @@ Detects the provider for any model name and bundles a caller-provided chat funct
 ```hot
 ::chat ::ai::chat
 
-::chat/detect-provider("claude-sonnet-4-5")   // Provider.Anthropic
+::chat/detect-provider("claude-sonnet-5-6")   // Provider.Anthropic
 ::chat/detect-provider("gpt-5.2")             // Provider.OpenAi
 ::chat/provider-name(Provider.Anthropic)      // "Anthropic"
 
 opts ::chat/ChatOptions({
   chat-fn: ::anthropic::messages/chat,   // YOUR provider's chat function
-  model:   "claude-sonnet-4-5",
+  model:   "claude-sonnet-5-6",
   system:  "You are a helpful assistant.",
 })
 ```
@@ -169,7 +169,7 @@ optional workflow (requires `"hot.dev/hot-ai"` in `deps`).
 ```hot
 opts ::ai::chat/ChatOptions({
     chat-opts-fn: ::anthropic::chat-tools/chat-with-tools,
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-5-6",
     provider-opts: {api-key: tenant-key}
 })
 
@@ -193,7 +193,7 @@ charge fn (amount: Int): Map { {charged: amount} }
 
 opts ::ai::chat/ChatOptions({
     chat-fn: ::anthropic::chat-tools/chat-with-tools,
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-5-6",
     tools: [
         ::ai::tool/from-fn(finish, {name: "finish", ends-run: true}),
         ::ai::tool/from-fn(charge, {name: "charge", fail-on-error: true})

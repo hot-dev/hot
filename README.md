@@ -125,8 +125,8 @@ hot ai add                # Add AGENTS.md + bundled Hot skills for AI tools
 - [`hot-js`](https://github.com/hot-dev/hot-js): JavaScript/TypeScript SDK for
   Hot.
 - [`hot-python`](https://github.com/hot-dev/hot-python): Python SDK for Hot.
-- [`hot-vsx`](https://github.com/hot-dev/hot-vsx): VS Code and Cursor extension
-  for Hot.
+- [`hot-vsx`](https://github.com/hot-dev/hot-vsx): extension for VS Code,
+  Grok Build and other VS Code-compatible editors.
 
 ## Repository Layout
 

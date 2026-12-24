@@ -334,7 +334,7 @@ meta {
     base ::ai-chat/ChatOptions({
         // With hot.dev/anthropic installed:
         // chat-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         tools: [::ai::tool/from-fn(::hot::hash/sha256)],
     })
 

@@ -368,3 +368,72 @@ pub(crate) async fn drop_warnings_for_keys_in_database(
         Err(e) => tracing::debug!("Context variables in the database were not checked: {}", e),
     }
 }
+
+/// The context variables code run from the command line sees, with the
+/// precedence `hot dev` gives them: those from context files, overridden by
+/// those set in the configured database (`hot ctx set --local`, Hot App), where
+/// a project's variable overrides the environment's.
+///
+/// A saved value that can't be decrypted is left out, with a warning on
+/// standard error: most code doesn't need it, and what does need it says so.
+pub(crate) async fn context_for_local_run(
+    conf: &Val,
+    project_name: &str,
+    from_files: Option<ahash::AHashMap<String, Val>>,
+) -> Result<Option<ahash::AHashMap<String, Val>>, String> {
+    use hot::context_encryption::ContextEncryption;
+    use hot::db::{Context, DatabaseScope, Project};
+
+    if crate::command::deploy::runs_without_database(conf) {
+        return Ok(from_files);
+    }
+    let failed = |e: String| format!("Cannot read context variables from the database: {e}");
+    let db = crate::profile::create_cli_db_pool(conf)
+        .await
+        .map_err(failed)?;
+    let (_, env_id, org_id) = crate::profile::resolve_cli_identity(&db, conf).await?;
+    let db = db.with_scope(DatabaseScope::Environment { org_id, env_id });
+    // The project has no record before its first run, only variables shared
+    // by its environment.
+    let project = Project::get_project_by_env_and_name(&db, &env_id, project_name)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    let (env_vars, project_vars) = match project {
+        Some(project) => Context::get_by_env_and_project(&db, &env_id, &project.project_id).await,
+        None => Context::get_by_env(&db, &env_id)
+            .await
+            .map(|env_vars| (env_vars, Vec::new())),
+    }
+    .map_err(|e| failed(e.to_string()))?;
+
+    let mut saved = env_vars
+        .into_iter()
+        .chain(project_vars)
+        .filter(|variable| variable.active)
+        .peekable();
+    if saved.peek().is_none() {
+        return Ok(from_files);
+    }
+    let encryption = ContextEncryption::from_env_or_existing_dev_key();
+    let mut storage = from_files.unwrap_or_default();
+    for variable in saved {
+        let value = match &encryption {
+            Ok(encryption) => variable
+                .get_decrypted_value(encryption, &org_id)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match value {
+            Ok(value) => {
+                storage.insert(variable.key, value);
+            }
+            Err(reason) => eprintln!(
+                "Warning: the value saved for context variable '{}' is not used: {reason}. \
+                 To save it again: {}",
+                variable.key,
+                hot::build::ctx_set_command(&variable.key, None),
+            ),
+        }
+    }
+    Ok(Some(storage))
+}

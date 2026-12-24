@@ -242,8 +242,9 @@ fn connect_with_policy(args: &[Val], policy: DestinationPolicy) -> HotResult<Val
 
     let headers: ValIndexMap = if args.len() > 1 {
         match &args[1] {
-            Val::Map(m) => match m.get(&Val::from("headers")) {
-                Some(Val::Map(h)) => (**h).clone().into_inner(),
+            // A plain map or a typed `WsOptions({...})`: `Val::get` reads both.
+            options @ Val::Map(_) => match options.get("headers") {
+                Some(Val::Map(h)) => (*h).clone().into_inner(),
                 _ => ValIndexMap::default(),
             },
             Val::Null => ValIndexMap::default(),
@@ -715,6 +716,29 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headers_are_sent_from_plain_and_typed_options() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let plain = crate::val!({"headers": {"X-Probe": "sent"}});
+        let typed = crate::val!({"$type": "::hot::ws/WsOptions", "$val": plain.clone()});
+        for options in [plain, typed] {
+            let args = [Val::from(url.clone()), options.clone()];
+            let connecting = tokio::task::spawn_blocking(move || connect(&args));
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = tokio::io::AsyncReadExt::read_buf(&mut socket, &mut request);
+                assert_ne!(read.await.unwrap(), 0, "the client hung up");
+            }
+            // The request is all this test needs; the handshake then fails.
+            drop(socket);
+            let _ = connecting.await.unwrap();
+            let request = String::from_utf8(request).unwrap().to_lowercase();
+            assert!(request.contains("x-probe: sent"), "{options:?}: {request}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -28,11 +28,18 @@ meta {
     ```hot
     opts ::ai::chat/ChatOptions({
         chat-opts-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         provider-opts: {api-key: tenant-key}
     })
     answer ::ai::chat/run-loop(opts, "What is 17 + 25?")
     ```
+
+    **Thinking between tool calls.** When a reply thinks and then calls a
+    tool, its thinking blocks are kept on the first call's `ToolCall.meta` and
+    go back with the next request, so Claude carries on from its own
+    reasoning. Claude ties a block to everything before it, so the blocks are
+    left out once the system prompt, the tools or an earlier message has
+    changed. Add to a conversation at the end to keep them.
     """
 }
 
@@ -48,16 +55,17 @@ ToolUseInputDelta  ::ai-chat/ToolUseInputDelta
 ToolUseEnd         ::ai-chat/ToolUseEnd
 StreamStop         ::ai-chat/StreamStop
 
-DEFAULT_MAX_TOKENS 1024
+DEFAULT_MAX_TOKENS 8192
 
 ChatRequestOptions
 meta {
     doc: """
     Per-request output controls for Anthropic Messages.
 
-    Claude Opus 5 has thinking enabled by default and counts thinking plus
-    visible text against `max_tokens`, so callers selecting it should use a
-    materially larger ceiling than the legacy 1024-token adapter default.
+    Current Claude models think by default, and thinking plus visible text
+    count against `max-tokens`. The default is 8192. A ceiling that is too low
+    can end a reply before it has any text. The API's effort default varies by
+    model, so set `effort` when it matters.
 
     `cache-control` turns on prompt caching, as Anthropic's own value:
     `{type: "ephemeral"}`, or `{type: "ephemeral", ttl: "1h"}`. It marks the
@@ -106,7 +114,7 @@ meta {
 
     ```hot
     options ::anthropic::chat-tools/ChatRequestOptions({max-tokens: 4096, effort: "high", cache-control: {type: "ephemeral"}})
-    request ::anthropic::chat-tools/apply-request-options({model: "claude-sonnet-4-5", system: "Be brief."}, options)
+    request ::anthropic::chat-tools/apply-request-options({model: "claude-sonnet-5-6", system: "Be brief."}, options)
     request.max_tokens  // 4096
     request.output_config  // {effort: "high"}
     first(request.system).cache_control  // {type: "ephemeral"}
@@ -193,6 +201,84 @@ fn cond (m: ::ai-chat/Message): Map {
     => {
         {role: m.role, content: ::ai-chat/message-text(m)}
     }
+}
+
+THINKING_BLOCKS ["thinking", "redacted_thinking"]
+
+is-thinking-block
+meta {
+    no-doc: true,
+    doc: """Internal: whether a content block holds thinking."""
+}
+fn (b: Map): Bool {
+    some(THINKING_BLOCKS, (kind) { eq(kind, b.type) })
+}
+
+fingerprint
+meta {
+    no-doc: true,
+    doc: """Internal: the fingerprint of a conversation, from the fingerprint `before` and the `next` part of it."""
+}
+fn (before: Str, next: Any): Str {
+    sha256(`${before}${to-json(untype(next))}`)
+}
+
+keep-thinking
+meta {
+    no-doc: true,
+    doc: """
+    Internal: `calls` with a reply's thinking `blocks` on the first call's
+    `meta`, beside the fingerprint of the conversation they answered.
+    """
+}
+fn (calls: Vec<::ai-tool/ToolCall>, blocks: Vec, prefix: Str): Vec<::ai-tool/ToolCall> {
+    cond {
+        or(is-empty(calls), is-empty(blocks)) => { calls }
+        => {
+            head first(calls)
+            meta {...or(head.meta, {}), thinking: map(blocks, untype), thinking-prefix: prefix}
+            concat([::ai-tool/ToolCall({...untype(head), meta: meta})], rest(calls))
+        }
+    }
+}
+
+kept-thinking
+meta {
+    no-doc: true,
+    doc: """
+    Internal: the thinking blocks to send back with `m`. Claude refuses a
+    block when anything before it has changed, so there are none unless
+    `prefix` is the fingerprint they were kept with.
+    """
+}
+fn (m: ::ai-chat/Message, prefix: Str): Vec {
+    calls or(m.tool-calls, [])
+    meta if(is-empty(calls), {}, or(first(calls).meta, {}))
+    if(eq(get(meta, "thinking-prefix"), prefix), or(get(meta, "thinking"), []), [])
+}
+
+conversation
+meta {
+    no-doc: true,
+    doc: """
+    Internal: the request's `messages`, with kept thinking first in its turn
+    when `with-thinking` is on. `prefix` is the fingerprint of the system
+    prompt, the tools and every message. `has-thinking` says whether any
+    thinking goes back.
+    """
+}
+fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<Map>?, with-thinking: Bool): Map {
+    start {messages: [], prefix: fingerprint("", [system, tools]), has-thinking: false}
+    reduce(messages, (state, m) {
+        message to-anthropic-message(m)
+        thinking if(with-thinking, kept-thinking(m, state.prefix), [])
+        sent if(is-empty(thinking), message, {...message, content: concat(thinking, message.content)})
+        {
+            messages: concat(state.messages, [sent]),
+            prefix: fingerprint(state.prefix, sent),
+            has-thinking: or(state.has-thinking, not(is-empty(thinking)))
+        }
+    }, start)
 }
 
 to-anthropic-tool
@@ -354,6 +440,90 @@ fn (u: Any): Map? {
 }
 
 // ============================================================================
+// Sending
+// ============================================================================
+
+build-request
+meta {
+    no-doc: true,
+    doc: """Internal: the Messages request for `messages` and `tools` already in Anthropic's shape."""
+}
+fn (model: Str, messages: Vec<Map>, system: Str?, tools: Vec<Map>?, options: ChatRequestOptions): ::messages/MessagesPostRequest {
+    base {
+        model: model,
+        messages: messages,
+        max_tokens: options.max-tokens
+    }
+
+    with-system if(is-null(system), base, assoc(base, "system", system))
+    with-effort apply-request-options(with-system, options)
+    ::messages/MessagesPostRequest(if(is-null(tools), with-effort, assoc(with-effort, "tools", tools)))
+}
+
+is-thinking-refusal
+meta {
+    no-doc: true,
+    doc: """Internal: whether the API refused a request over the thinking blocks in it."""
+}
+fn (response: Result): Bool {
+    reason if(is-err(response), to-json(untype(err-value(response))), "")
+    and(contains(reason, "thinking"), contains(reason, "signature"))
+}
+
+send-conversation
+meta {
+    no-doc: true,
+    doc: """
+    Internal: send a conversation with `post`, and return its `response` with
+    the `prefix` the reply's thinking belongs to. If the API refuses the
+    thinking that went back, the conversation is sent once more without it.
+    """
+}
+fn (model: Str, messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions, post: Fn): Map {
+    anth-tools if(is-null(tools), null, map(tools, to-anthropic-tool))
+    full conversation(messages, system, anth-tools, true)
+    response post(build-request(model, full.messages, system, anth-tools, options))
+    cond {
+        and(full.has-thinking, is-thinking-refusal(response)) => {
+            plain conversation(messages, system, anth-tools, false)
+            {
+                response: post(build-request(model, plain.messages, system, anth-tools, options)),
+                prefix: plain.prefix
+            }
+        }
+        => { {response: response, prefix: full.prefix} }
+    }
+}
+
+complete
+meta {
+    no-doc: true,
+    doc: """Internal: the `ChatReply` to a conversation sent with `post`."""
+}
+fn (model: Str, messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions, post: Fn): ::ai-chat/ChatReply {
+    sent send-conversation(model, messages, system, tools, options, post)
+    response sent.response
+
+    match response {
+        Result.Err => { err(response) }
+        Result.Ok => {
+            blocks or(response.content, [])
+            text response-text(blocks)
+            calls keep-thinking(response-tool-calls(blocks), filter(blocks, is-thinking-block), sent.prefix)
+            stop or(response.stop_reason, "end_turn")
+
+            ::ai-chat/ChatReply({
+                text: if(is-empty(text), null, text),
+                tool-calls: if(is-empty(calls), null, calls),
+                stop-reason: stop,
+                usage: response-usage(response.usage),
+                raw: response
+            })
+        }
+    }
+}
+
+// ============================================================================
 // Public entry point
 // ============================================================================
 
@@ -370,7 +540,7 @@ meta {
 
     Parameters
 
-    - `model` — Anthropic model id (e.g. `"claude-sonnet-4-5"`).
+    - `model` — Anthropic model id (e.g. `"claude-sonnet-5-6"`).
     - `messages` — conversation history as `Vec<::ai::chat/Message>`.
     - `system` — optional system prompt.
     - `tools` — optional `Vec<::ai::tool/Tool>`. When non-null, tools
@@ -389,7 +559,7 @@ meta {
 
     opts ::ai::chat/ChatOptions({
         chat-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         tools: [::tool/from-fn(add)]
     })
 
@@ -418,7 +588,7 @@ meta {
     options ::anthropic::chat-tools/ChatRequestOptions({max-tokens: 4096, effort: "high"})
 
     reply ::anthropic::chat-tools/chat-with-tools-options(
-      "claude-sonnet-4-5",
+      "claude-sonnet-5-6",
       [::ai::chat/user-message("Summarize the release notes.")],
       "Be brief.",
       null,
@@ -434,38 +604,7 @@ fn
     chat-with-tools-options(model, messages, system, tools, options, {})
 },
 (model: Str, messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions, opts: Map): ::ai-chat/ChatReply {
-    anth-messages map(messages, to-anthropic-message)
-    anth-tools if(is-null(tools), null, map(tools, to-anthropic-tool))
-
-    base {
-        model: model,
-        messages: anth-messages,
-        max_tokens: options.max-tokens
-    }
-
-    with-system if(is-null(system), base, assoc(base, "system", system))
-    with-effort apply-request-options(with-system, options)
-    with-tools if(is-null(anth-tools), with-effort, assoc(with-effort, "tools", anth-tools))
-
-    response ::messages/post(::messages/MessagesPostRequest(with-tools), opts)
-
-    match response {
-        Result.Err => { err(response) }
-        Result.Ok => {
-            blocks or(response.content, [])
-            text response-text(blocks)
-            calls response-tool-calls(blocks)
-            stop or(response.stop_reason, "end_turn")
-
-            ::ai-chat/ChatReply({
-                text: if(is-empty(text), null, text),
-                tool-calls: if(is-empty(calls), null, calls),
-                stop-reason: stop,
-                usage: response-usage(response.usage),
-                raw: response
-            })
-        }
-    }
+    complete(model, messages, system, tools, options, (request) { ::messages/post(request, opts) })
 }
 
 // ============================================================================
@@ -489,8 +628,8 @@ meta {
     (messages: Vec<Message>, model: Str): Int
     ```
 
-    System prompt and tools are not currently included by this
-    helper — pass them via a custom wrapper if you need to model
+    System prompt, tools and thinking kept from earlier replies are not
+    currently included by this helper — pass them via a custom wrapper if you need to model
     their cost. The caller's pre-call budget check should add the
     model's reserved overhead separately.
 
@@ -506,10 +645,10 @@ meta {
 
     ```hot
     messages [::ai::chat/user-message("How many tokens is this?")]
-    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-4-5")
+    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-5-6")
 
     // With a per-call key
-    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-4-5", {api-key: ::hot::ctx/get("tenant.anthropic-key")})
+    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-5-6", {api-key: ::hot::ctx/get("tenant.anthropic-key")})
     ```
     """
 }
@@ -533,6 +672,7 @@ fn
 
 EMPTY_STATE {
     text-blocks: {},
+    thinking-blocks: {},
     tool-blocks: {},
     block-order: [],
     stop-reason: null,
@@ -552,6 +692,8 @@ fn (state: Map, idx: Int, block: Map, on-delta: Fn): Map {
         eq(block.type, "text") => {
             assoc-in(state, ["text-blocks", idx], "")
         }
+
+        is-thinking-block(block) => { assoc-in(state, ["thinking-blocks", idx], block) }
 
         eq(block.type, "tool_use") => {
             id or(block.id, "")
@@ -579,6 +721,16 @@ fn (state: Map, idx: Int, delta: Map, on-delta: Fn): Map {
             on-delta(ReplyDelta.TextDelta(TextDelta({text: text})))
             current or(get-in(state, ["text-blocks", idx]), "")
             assoc-in(state, ["text-blocks", idx], concat(current, text))
+        }
+
+        eq(delta.type, "thinking_delta") => {
+            block or(get-in(state, ["thinking-blocks", idx]), {type: "thinking", thinking: ""})
+            assoc-in(state, ["thinking-blocks", idx], {...block, thinking: concat(or(block.thinking, ""), or(delta.thinking, ""))})
+        }
+
+        eq(delta.type, "signature_delta") => {
+            block or(get-in(state, ["thinking-blocks", idx]), {type: "thinking", thinking: ""})
+            assoc-in(state, ["thinking-blocks", idx], {...block, signature: delta.signature})
         }
 
         eq(delta.type, "input_json_delta") => {
@@ -704,17 +856,20 @@ meta {
     doc: """
     Internal: convert accumulated stream state into a `ChatReply`.
     Concatenates text blocks in index order, parses the buffered
-    tool-input JSON for each tool block, and assembles the final
-    usage map.
+    tool-input JSON for each tool block, keeps thinking blocks on the
+    first call, and assembles the final usage map. `prefix` is the
+    fingerprint of the conversation this reply answered.
     """
 }
-fn (state: Map): ::ai-chat/ChatReply {
+fn (state: Map, prefix: Str): ::ai-chat/ChatReply {
     text sort(keys(or(state.text-blocks, {})))
         |> map((k) { or(get-in(state, ["text-blocks", k]), "") })
         |> join("")
 
+    thinking-blocks or(state.thinking-blocks, {})
+    thinking map(sort(keys(thinking-blocks)), (k) { get(thinking-blocks, k) })
     tool-indices or(state.block-order, [])
-    calls map(tool-indices, (idx) {
+    parsed-calls map(tool-indices, (idx) {
         block get-in(state, ["tool-blocks", idx])
         json-str or(block.input-json, "")
         parsed cond {
@@ -727,6 +882,7 @@ fn (state: Map): ::ai-chat/ChatReply {
 
         ::ai-tool/ToolCall({id: block.id, name: block.name, input: parsed})
     })
+    calls keep-thinking(parsed-calls, thinking, prefix)
 
     stop or(state.stop-reason, "end_turn")
     usage prompt-usage(
@@ -743,6 +899,22 @@ fn (state: Map): ::ai-chat/ChatReply {
         usage: usage,
         raw: null
     })
+}
+
+complete-stream
+meta {
+    no-doc: true,
+    doc: """Internal: the `ChatReply` to a conversation streamed with `post`, sending each `ReplyDelta` to `on-delta`."""
+}
+fn (model: Str, messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, on-delta: Fn, options: ChatRequestOptions, post: Fn): ::ai-chat/ChatReply {
+    sent send-conversation(model, messages, system, tools, options, post)
+    sent.response
+        |> if-ok((response) { drain-stream(response.body, on-delta, EMPTY_STATE) })
+        |> if-ok((final-state) {
+            reply finalize-state(final-state, sent.prefix)
+            on-delta(ReplyDelta.Stop(StreamStop({reason: reply.stop-reason, usage: reply.usage})))
+            reply
+        })
 }
 
 chat-with-tools-stream
@@ -775,7 +947,7 @@ meta {
     }
 
     reply ::anthropic::chat-tools/chat-with-tools-stream(
-        "claude-sonnet-4-5",
+        "claude-sonnet-5-6",
         [::ai::chat/user-message("Hi")],
         null,
         null,
@@ -827,7 +999,7 @@ meta {
     options ::anthropic::chat-tools/ChatRequestOptions({max-tokens: 4096, effort: "high"})
 
     reply ::anthropic::chat-tools/chat-with-tools-stream-options(
-      "claude-sonnet-4-5",
+      "claude-sonnet-5-6",
       [::ai::chat/user-message("Summarize the release notes.")],
       "Be brief.",
       null,
@@ -843,24 +1015,5 @@ fn
     chat-with-tools-stream-options(model, messages, system, tools, on-delta, options, {})
 },
 (model: Str, messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, on-delta: Fn, options: ChatRequestOptions, opts: Map): ::ai-chat/ChatReply {
-    anth-messages map(messages, to-anthropic-message)
-    anth-tools if(is-null(tools), null, map(tools, to-anthropic-tool))
-
-    base {
-        model: model,
-        messages: anth-messages,
-        max_tokens: options.max-tokens
-    }
-
-    with-system if(is-null(system), base, assoc(base, "system", system))
-    with-effort apply-request-options(with-system, options)
-    with-tools if(is-null(anth-tools), with-effort, assoc(with-effort, "tools", anth-tools))
-
-    ::messages/post-stream(::messages/MessagesPostRequest(with-tools), opts)
-        |> if-ok((response) { drain-stream(response.body, on-delta, EMPTY_STATE) })
-        |> if-ok((final-state) {
-            reply finalize-state(final-state)
-            on-delta(ReplyDelta.Stop(StreamStop({reason: reply.stop-reason, usage: reply.usage})))
-            reply
-        })
+    complete-stream(model, messages, system, tools, on-delta, options, (request) { ::messages/post-stream(request, opts) })
 }

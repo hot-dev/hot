@@ -111,7 +111,7 @@ meta {
 
     ```hot
     api-key ::hot::ctx/get("anthropic.api.key")
-    model   ::hot::ctx/get("brain.model", "claude-sonnet-4-5")
+    model   ::hot::ctx/get("brain.model", "claude-sonnet-5-6")
     ```
     """
 }

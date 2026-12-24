@@ -462,6 +462,79 @@ fn () {
 }
 
 // ============================================================================
+// Reasoning between tool calls
+// ============================================================================
+
+EMPTY_SIGNED {reasoningContent: {reasoningText: {text: "", signature: "sig-empty"}}}
+
+WEATHER_CALL {toolUse: {toolUseId: "tu_1", name: "get_weather", input: {city: "Lima"}}}
+
+ASK [::chat/user-message("Lima?")]
+
+// The conversation after a reply that thought in `block` and then called get_weather.
+history-after
+fn (block: Map): Vec<::chat/Message> {
+    body {output: {message: {role: "assistant", content: [block, WEATHER_CALL]}}, stopReason: "tool_use"}
+    reply ::ct/chat-with-tools(MODEL, ASK, "Be brief.", [WEATHER], json-answer("test.bedrock.ha.req", 200, body))
+    with-result(reply)
+}
+
+with-result fn (reply: ::chat/ChatReply): Vec<::chat/Message> {
+    concat(ASK, [::chat/assistant-message(null, reply.tool-calls), ::chat/Message({role: "tool", content: "18C", tool-call-id: "tu_1"})])
+}
+
+// The assistant turn as the next request sends it.
+turn-in fn (request: Map): Vec { request.messages[1].content }
+
+test-streamed-reasoning-with-only-a-signature-goes-back
+meta {
+    test: true,
+    doc: """Current Claude models stream a signature and no text unless a summary is asked for."""
+}
+fn () {
+    frames [
+        event("contentBlockDelta", {contentBlockIndex: 0, delta: {reasoningContent: {signature: "sig-empty"}}}),
+        event("contentBlockStop", {contentBlockIndex: 0}),
+        event("contentBlockStart", {contentBlockIndex: 1, start: {toolUse: {toolUseId: "tu_1", name: "get_weather"}}}),
+        event("contentBlockDelta", {contentBlockIndex: 1, delta: {toolUse: {input: "{\"city\":\"Lima\"}"}}}),
+        event("contentBlockStop", {contentBlockIndex: 1}),
+        event("messageStop", {stopReason: "tool_use"})
+    ]
+    reply ::ct/chat-with-tools-stream(MODEL, ASK, "Be brief.", [WEATHER], ::chat/noop-on-delta, stream-answer("test.bedrock.rs.req", frames))
+    assert-eq([EMPTY_SIGNED, WEATHER_CALL], turn-in(::ct/build-request(with-result(reply), "Be brief.", [WEATHER], OPTS)))
+}
+
+test-reasoning-is-left-out-once-the-conversation-changes
+meta {
+    test: true,
+    doc: """Claude refuses signed reasoning when the system prompt, the tools or an earlier message has changed since."""
+}
+fn () {
+    signed history-after(EMPTY_SIGNED)
+    assert-eq([EMPTY_SIGNED, WEATHER_CALL], turn-in(::ct/build-request(signed, "Be brief.", [WEATHER], OPTS)), "nothing changed")
+    assert-eq([WEATHER_CALL], turn-in(::ct/build-request(signed, "Be thorough.", [WEATHER], OPTS)), "new system prompt")
+    assert-eq([WEATHER_CALL], turn-in(::ct/build-request(signed, "Be brief.", [WEATHER, WEATHER], OPTS)), "new tool")
+
+    budget ::ct/ChatRequestOptions({additional-fields: {thinking: {type: "enabled", budget_tokens: 1024}}})
+    assert-eq([EMPTY_SIGNED, WEATHER_CALL], turn-in(::ct/build-request(signed, "Be thorough.", [WEATHER], budget)), "a set budget needs its reasoning back")
+
+    unsigned {reasoningContent: {reasoningText: {text: "Lima, then."}}}
+    assert-eq([unsigned, WEATHER_CALL], turn-in(::ct/build-request(history-after(unsigned), "Be thorough.", [WEATHER], OPTS)), "other models don't check")
+}
+
+test-refused-reasoning-is-sent-again-without-it
+meta ["test"]
+fn () {
+    history history-after(EMPTY_SIGNED)
+    picky creds((req) {
+        kept is-some(get(turn-in(from-json(Str(req.body)))[0], "reasoningContent"))
+        body if(kept, {message: "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}, TEXT_BODY)
+        HttpResponse({status: if(kept, 400, 200), headers: {"content-type": "application/json"}, body: Bytes(to-json(body)), body-bytes: Bytes(to-json(body))})
+    })
+    assert-eq("Hi there.", ::ct/chat-with-tools(MODEL, history, "Be brief.", [WEATHER], picky).text)
+}
+
+// ============================================================================
 // run-loop
 // ============================================================================
 

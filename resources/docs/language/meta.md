@@ -338,7 +338,7 @@ fn (): Str {
 }
 ```
 
-`hot run` and `hot eval` refuse to start while a required key of a function they can reach is unset. A function counts as reached however your code gets to it: a call, a value such as a Map of tools, a type's constructor, an arrow or a `where` clause. `hot check` reports it as a `missing-context` warning instead, so projects can be checked without their secrets. A key is set for `hot check` when it is in `hot/ctx.hot` or in the project's local database, where `hot ctx set --local` puts it. Pass `--check.deny-warnings` to make the warning fail the check.
+`hot run` and `hot eval` refuse to start while a required key of a function they can reach is unset. A function counts as reached however your code gets to it: a call, a value such as a Map of tools, a type's constructor, an arrow or a `where` clause. `hot check` reports it as a `missing-context` warning instead, so projects can be checked without their secrets. For all three, a key is set when it is in `hot/ctx.hot` or in the project's local database, where `hot ctx set --local` puts it. Pass `--check.deny-warnings` to make the warning fail the check.
 
 A namespace can declare `ctx` too. There it documents the keys the namespace's functions use, and generated docs list them, but nothing checks them. Declare a key on the functions that read it to have it checked.
 
