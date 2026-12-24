@@ -208,15 +208,62 @@ fn (call: ::ai-tool/ToolCall): Map {
     {toolUse: {toolUseId: call.id, name: ::ai-tool/provider-name(call.name), input: or(call.input, {})}}
 }
 
+fingerprint
+meta {
+    no-doc: true,
+    doc: """Internal: the fingerprint of a conversation, from the fingerprint `before` and the `next` part of it."""
+}
+fn (before: Str, next: Any): Str {
+    sha256(`${before}${to-json(untype(next))}`)
+}
+
+// Which kept reasoning goes back: all of it, only what still fits the conversation, or none.
+Replay enum {
+    All,
+    Fitting,
+    None
+}
+
+replay-for
+meta {
+    no-doc: true,
+    doc: """
+    Internal: the `Replay` for a request. A Claude model with a set thinking
+    budget (`type: "enabled"`) refuses a tool turn that doesn't start with its
+    reasoning, and doesn't check what came before it.
+    """
+}
+fn (options: ChatRequestOptions): Replay {
+    if(eq(get-in(or(options.additional-fields, {}), ["thinking", "type"]), "enabled"), Replay.All, Replay.Fitting)
+}
+
+kept-reasoning
+meta {
+    no-doc: true,
+    doc: """
+    Internal: the reasoning blocks to send back for `call`. Claude refuses a
+    signed block when anything before it has changed, so `Replay.Fitting`
+    leaves out reasoning kept with another fingerprint than `prefix`.
+    """
+}
+fn (call: ::ai-tool/ToolCall, prefix: Str, replay: Replay): Vec {
+    meta or(call.meta, {})
+    blocks or(get(meta, "reasoning"), [])
+    made-for get(meta, "reasoning-prefix")
+    match replay {
+        Replay.All => { blocks }
+        Replay.None => { [] }
+        Replay.Fitting => { if(or(is-null(made-for), eq(made-for, prefix)), blocks, []) }
+    }
+}
+
 assistant-blocks
 meta {
     no-doc: true,
-    doc: """Internal: the content blocks of an assistant message: reasoning kept on its calls, then its text, then its calls."""
+    doc: """Internal: the content blocks of an assistant message: `reasoning`, then its text, then its calls."""
 }
-fn (m: ::ai-chat/Message): Vec<Map> {
-    calls or(m.tool-calls, [])
-    reasoning reduce(calls, (acc, c) { concat(acc, or(get(or(c.meta, {}), "reasoning"), [])) }, [])
-    concat(reasoning, text-blocks(m), map(calls, tool-use-block))
+fn (m: ::ai-chat/Message, reasoning: Vec): Vec<Map> {
+    concat(reasoning, text-blocks(m), map(or(m.tool-calls, []), tool-use-block))
 }
 
 tool-result-content
@@ -263,18 +310,60 @@ fn (turns: Vec<Map>, role: Str, blocks: Vec<Map>): Vec<Map> {
     }
 }
 
+Conversation
+meta {
+    no-doc: true,
+    doc: """
+    Internal: a conversation in Converse's shape. `prefix` is the fingerprint
+    of the system prompt, the tools and every turn. `has-reasoning` says
+    whether any reasoning goes back.
+    """
+}
+type {
+    system: Vec,
+    turns: Vec,
+    prefix: Str,
+    has-reasoning: Bool
+}
+
 add-message
 meta {
     no-doc: true,
-    doc: """Internal: fold one `Message` into `{turns, system}`."""
+    doc: """Internal: fold one `Message` that isn't a system message into a `Conversation`."""
 }
-fn (state: Map, m: ::ai-chat/Message): Map {
-    cond {
-        eq(m.role, "system") => { {...state, system: concat(state.system, text-blocks(m))} }
-        eq(m.role, "assistant") => { {...state, turns: add-turn(state.turns, "assistant", assistant-blocks(m))} }
-        eq(m.role, "tool") => { {...state, turns: add-turn(state.turns, "user", [tool-result-block(m)])} }
-        => { {...state, turns: add-turn(state.turns, "user", user-blocks(m))} }
+fn (state: Conversation, m: ::ai-chat/Message, replay: Replay): Conversation {
+    reasoning mapcat(or(m.tool-calls, []), (c) { kept-reasoning(c, state.prefix, replay) })
+    role if(eq(m.role, "assistant"), "assistant", "user")
+    blocks cond {
+        eq(m.role, "assistant") => { assistant-blocks(m, reasoning) }
+        eq(m.role, "tool") => { [tool-result-block(m)] }
+        => { user-blocks(m) }
     }
+
+    Conversation({
+        system: state.system,
+        turns: add-turn(state.turns, role, blocks),
+        prefix: fingerprint(state.prefix, [role, blocks]),
+        has-reasoning: or(state.has-reasoning, not(is-empty(reasoning)))
+    })
+}
+
+conversation
+meta {
+    no-doc: true,
+    doc: """Internal: `messages`, `system` and `tools` as a `Conversation`."""
+}
+fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, replay: Replay): Conversation {
+    is-system (m) { eq(m.role, "system") }
+    base-system if(is-empty(trim(or(system, ""))), [], [{text: system}])
+    all-system concat(base-system, mapcat(filter(messages, is-system), text-blocks))
+    start Conversation({
+        system: all-system,
+        turns: [],
+        prefix: fingerprint("", [all-system, map(or(tools, []), tool-spec)]),
+        has-reasoning: false
+    })
+    reduce(remove(messages, is-system), (state, m) { add-message(state, m, replay) }, start)
 }
 
 tool-spec
@@ -328,8 +417,15 @@ meta {
     """
 }
 fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions): Map {
-    base-system if(is-empty(trim(or(system, ""))), [], [{text: system}])
-    folded reduce(messages, add-message, {turns: [], system: base-system})
+    conversation-request(conversation(messages, system, tools, replay-for(options)), tools, options)
+}
+
+conversation-request
+meta {
+    no-doc: true,
+    doc: """Internal: the Converse request body for a `Conversation`."""
+}
+fn (talk: Conversation, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions): Map {
     tool-list or(tools, [])
     tool-config cond {
         is-empty(tool-list) => { null }
@@ -343,8 +439,8 @@ fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?,
         stopSequences: options.stop-sequences
     }, is-some)
     filter-vals({
-        messages: folded.turns,
-        system: if(is-empty(folded.system), null, folded.system),
+        messages: talk.turns,
+        system: if(is-empty(talk.system), null, talk.system),
         inferenceConfig: inference,
         toolConfig: tool-config,
         additionalModelRequestFields: options.additional-fields,
@@ -403,6 +499,34 @@ fn (calls: Vec<::ai-tool/ToolCall>, reasoning: Vec<Map>): Vec<::ai-tool/ToolCall
             meta {...or(head.meta, {}), reasoning: reasoning}
             concat([::ai-tool/ToolCall({...untype(head), meta: meta})], rest(calls))
         }
+    }
+}
+
+is-signed
+meta {
+    no-doc: true,
+    doc: """Internal: whether a reasoning block is Claude's, which it checks when the block comes back."""
+}
+fn (block: Map): Bool {
+    reasoning block.reasoningContent
+    or(is-some(get-in(reasoning, ["reasoningText", "signature"])), is-some(get(reasoning, "redactedContent")))
+}
+
+mark-reasoning
+meta {
+    no-doc: true,
+    doc: """Internal: `reply` with `prefix`, the fingerprint of the conversation it answered, beside any signed reasoning on its first call."""
+}
+fn (reply: ::ai-chat/ChatReply, prefix: Str): ::ai-chat/ChatReply {
+    calls or(reply.tool-calls, [])
+    head first(calls)
+    meta if(is-null(head), {}, or(head.meta, {}))
+    cond {
+        some(or(get(meta, "reasoning"), []), is-signed) => {
+            marked ::ai-tool/ToolCall({...untype(head), meta: {...meta, reasoning-prefix: prefix}})
+            ::ai-chat/ChatReply({...untype(reply), tool-calls: concat([marked], rest(calls))})
+        }
+        => { reply }
     }
 }
 
@@ -486,6 +610,46 @@ fn (resolved: Map, model: Str, action: Str): Str {
     `${service-url(resolved, "bedrock-runtime")}/model/${uri-encode(model)}/${action}`
 }
 
+is-reasoning-refusal
+meta {
+    no-doc: true,
+    doc: """Internal: whether Bedrock refused a request over the reasoning in it."""
+}
+fn (response: ::hot::http/HttpResponse): Bool {
+    reason if(eq(response.status, 400), to-json(untype(response.body)), "")
+    and(contains(reason, "thinking"), contains(reason, "signature"))
+}
+
+converse
+meta {
+    no-doc: true,
+    doc: """
+    Internal: send a conversation with `send`, which takes the JSON body, and
+    read the answer with `read`. If Claude refuses the reasoning that went
+    back, the conversation is sent once more without it.
+    """
+}
+fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions, send: Fn, read: Fn): ::ai-chat/ChatReply {
+    ask (talk) { send(to-json(untype(conversation-request(talk, tools, options)))) }
+    answer (response, prefix) {
+        cond {
+            is-ok-response(response) => { if-ok(read(response), (reply) { mark-reasoning(reply, prefix) }) }
+            => { err(AwsError(response)) }
+        }
+    }
+
+    full conversation(messages, system, tools, replay-for(options))
+    if-ok(ask(full), (response) {
+        cond {
+            and(full.has-reasoning, is-reasoning-refusal(response)) => {
+                plain conversation(messages, system, tools, Replay.None)
+                if-ok(ask(plain), (again) { answer(again, plain.prefix) })
+            }
+            => { answer(response, full.prefix) }
+        }
+    })
+}
+
 // ============================================================================
 // Entry points
 // ============================================================================
@@ -559,14 +723,12 @@ fn
     cond {
         is-err(resolved) => { resolved }
         => {
-            body to-json(untype(build-request(messages, system, tools, options)))
             headers {"Content-Type": "application/json", "Accept": "application/json"}
-            response send-signed("POST", converse-url(resolved, id, "converse"), "bedrock", resolved, headers, body)
-            cond {
-                is-err(response) => { response }
-                and(is-ok-response(response), is-map(response.body)) => { parse-response(response.body, id) }
-                => { err(AwsError(response)) }
-            }
+            url converse-url(resolved, id, "converse")
+            send (body) { send-signed("POST", url, "bedrock", resolved, headers, body) }
+            converse(messages, system, tools, options, send, (response) {
+                if(is-map(response.body), parse-response(response.body, id), err(AwsError(response)))
+            })
         }
     }
 }
@@ -623,7 +785,8 @@ fn (state: Map, on-delta: Fn): Map {
             {...state, reasoning: concat(state.reasoning, [{reasoningContent: {redactedContent: state.redacted}}]), redacted: null}
         }
 
-        not(is-empty(state.reasoning-text)) => {
+        // Claude's reasoning often streams as a signature with no text.
+        or(not(is-empty(state.reasoning-text)), is-some(state.signature)) => {
             block {reasoningContent: {reasoningText: filter-vals({text: state.reasoning-text, signature: state.signature}, is-some)}}
             {...state, reasoning: concat(state.reasoning, [block]), reasoning-text: "", signature: null}
         }
@@ -871,14 +1034,12 @@ fn
     cond {
         is-err(resolved) => { resolved }
         => {
-            body to-json(untype(build-request(messages, system, tools, options)))
             headers {"Content-Type": "application/json", "Accept": "application/vnd.amazon.eventstream"}
-            response send-signed("POST", converse-url(resolved, id, "converse-stream"), "bedrock", resolved, headers, body)
-            cond {
-                is-err(response) => { response }
-                is-ok-response(response) => { parse-stream-body(or(response.body-bytes, response.body), id, on-delta) }
-                => { err(AwsError(response)) }
-            }
+            url converse-url(resolved, id, "converse-stream")
+            send (body) { send-signed("POST", url, "bedrock", resolved, headers, body) }
+            converse(messages, system, tools, options, send, (response) {
+                parse-stream-body(or(response.body-bytes, response.body), id, on-delta)
+            })
         }
     }
 }

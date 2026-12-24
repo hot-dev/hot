@@ -390,6 +390,18 @@ meta ["test"] fn () {
     assert(not(in("provider-opts", keys(payload))), "no provider-opts field")
 }
 
+test-step-record-leaves-out-call-meta
+meta {
+    test: true,
+    doc: """Adapters keep the model's reasoning in a call's `meta`. It isn't for whoever reads the stream."""
+}
+fn () {
+    opts ChatOptions({chat-opts-fn: echo-opts, model: "m"})
+    call ::tool/ToolCall({id: "c1", name: "add", input: {x: 1}, meta: {thinking: [{type: "thinking", thinking: "private"}]}})
+    reply ::chat/ChatReply({text: null, tool-calls: [call], stop-reason: "tool_use"})
+    assert-eq([{id: "c1", name: "add", input: {x: 1}}], ::chat/step-payload(opts, 1, reply, null).tool-calls)
+}
+
 check-history
 meta {
     doc: """A chat-opts-fn that fails if what it is handed besides provider-opts holds the credential."""
