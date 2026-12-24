@@ -53,8 +53,11 @@ pub fn hash_sensitive_request_fields(
         return hashes;
     };
 
-    // Hash the entire auth subtree
-    if let Some(auth_val) = request_map.get(&Val::from("auth")) {
+    // Hash the entire auth subtree. An access token's identity is no secret, and
+    // masking its many small claims would hide ordinary values.
+    if let Some(auth_val) = request_map.get(&Val::from("auth"))
+        && !matches!(auth_val, Val::Map(auth) if auth.contains_key(&Val::from("oauth")))
+    {
         hash_secret_value_recursive(auth_val, &mut hashes);
     }
 
@@ -240,8 +243,9 @@ pub struct RequestBody {
 ///   body-bytes: Bytes,        // webhooks only, and only when the body is not valid UTF-8
 ///   ip: "1.2.3.4",           // from proxy headers
 ///   auth: {                   // present only if authenticated
-///     type: "service-key" | "api-key" | "session",
-///     service-key: { id: "...", name: "...", meta: { ... } }
+///     type: "service-key" | "api-key" | "session" | "oauth",
+///     service-key: { id: "...", name: "...", meta: { ... } },
+///     oauth: { ... }          // MCP only, see `insert_access_token_identity`
 ///   }
 /// }
 /// ```
@@ -358,6 +362,45 @@ pub fn build_request_val(
     request_val
 }
 
+/// Record the caller an identity provider vouched for as the request's `auth`:
+///
+/// ```text
+/// {
+///   type: "oauth",
+///   oauth: { issuer: "...", subject: "...", client-id: "...", scopes: [...], claims: {...} }
+/// }
+/// ```
+///
+/// The token itself is dropped: it was made for this MCP server, which must not
+/// pass it on, and a function has no other use for it.
+pub(crate) fn insert_access_token_identity(
+    request: &mut Val,
+    token: &crate::oauth::issuer::AccessToken,
+) {
+    let Val::Map(request) = request else {
+        return;
+    };
+    let request = Arc::make_mut(request);
+    if let Some(Val::Map(headers)) = request.get_mut(&Val::from("headers")) {
+        Arc::make_mut(headers).shift_remove(&Val::from("authorization"));
+    }
+    let text = |value: &Option<String>| value.clone().map_or(Val::Null, Val::from);
+    let scopes = token.scopes.iter().map(|scope| Val::from(scope.as_str()));
+    request.insert(
+        Val::from("auth"),
+        hot::val!({
+            "type": "oauth",
+            "oauth": hot::val!({
+                "issuer": token.issuer.clone(),
+                "subject": text(&token.subject),
+                "client-id": text(&token.client_id),
+                "scopes": Val::vec(scopes.collect()),
+                "claims": serde_json::from_value::<Val>(token.claims.clone()).unwrap_or(Val::Null)
+            })
+        }),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +434,38 @@ mod tests {
         } else {
             panic!("Expected Map");
         }
+    }
+
+    #[test]
+    fn an_access_token_becomes_an_identity_and_is_not_passed_on() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer a.b.c".parse().unwrap());
+        headers.insert("x-tenant", "acme".parse().unwrap());
+        let mut request = simple_request(&headers, "/mcp/acme/production/billing");
+        insert_access_token_identity(
+            &mut request,
+            &crate::oauth::issuer::AccessToken {
+                issuer: "https://auth.example.com/".into(),
+                subject: Some("user-1".into()),
+                client_id: None,
+                scopes: vec!["invoices:read".into()],
+                claims: serde_json::json!({"sub": "user-1", "org": {"id": 7}}),
+            },
+        );
+        let json = serde_json::to_value(&request).unwrap();
+        assert!(!json.to_string().contains("a.b.c"));
+        assert_eq!(json["headers"], serde_json::json!({"x-tenant": "acme"}));
+        assert_eq!(
+            json["auth"],
+            serde_json::json!({"type": "oauth", "oauth": {
+                "issuer": "https://auth.example.com/",
+                "subject": "user-1",
+                "client-id": null,
+                "scopes": ["invoices:read"],
+                "claims": {"sub": "user-1", "org": {"id": 7}},
+            }})
+        );
+        assert!(hash_sensitive_request_fields(&request, &[]).is_empty());
     }
 
     #[test]

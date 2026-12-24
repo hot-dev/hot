@@ -182,7 +182,7 @@ The `mcp` value is a map with these fields:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `service` | Yes | Groups tools into a named service with its own endpoint |
-| `auth` | No | `"required"` (default) or `"none"`. Controls whether Hot validates credentials before invocation. |
+| `auth` | No | `"required"` (default), `"none"`, or a map that names [your identity provider](/docs/mcp#oauth). Controls who may call the tool. |
 | `name` | No | Override the auto-generated tool name |
 | `description` | No | Human-readable description (helps AI choose the right tool) |
 | `title` | No | Display title |
