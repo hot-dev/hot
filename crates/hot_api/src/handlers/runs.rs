@@ -4,8 +4,8 @@ use crate::ApiStateData;
 use crate::models::*;
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode, header::CONTENT_LENGTH},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use futures::stream::Stream;
@@ -272,23 +272,36 @@ pub struct CancelRunRequest {
     pub reason: Option<String>,
 }
 
-/// The reason to record for a cancel request, whose body is optional.
-fn cancel_reason(body: &[u8]) -> Result<String, (StatusCode, Json<ApiErrorResponse>)> {
-    let refused = |message: &str| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::bad_request(message)),
-        )
+/// The reason to record for a cancel request. Its body is optional, with or
+/// without a content type.
+fn cancel_reason(
+    headers: &HeaderMap,
+    body: Result<Option<Json<CancelRunRequest>>, JsonRejection>,
+) -> Result<String, (StatusCode, Json<ApiErrorResponse>)> {
+    let request = match body {
+        Ok(request) => request.map(|Json(request)| request),
+        Err(_)
+            if headers
+                .get(CONTENT_LENGTH)
+                .is_some_and(|length| length == "0") =>
+        {
+            None
+        }
+        Err(rejection) => {
+            let mut error = ApiErrorResponse::for_status(rejection.status());
+            error.error.message = rejection.body_text();
+            return Err((rejection.status(), Json(error)));
+        }
     };
-    let request = if body.trim_ascii().is_empty() {
-        CancelRunRequest::default()
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|error| refused(&format!("Invalid request body: {error}")))?
-    };
-    let reason = request.reason.as_deref().map(str::trim).unwrap_or_default();
+    let reason = request.and_then(|request| request.reason);
+    let reason = reason.as_deref().map(str::trim).unwrap_or_default();
     if reason.chars().count() > 500 {
-        return Err(refused("`reason` must be at most 500 characters"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::bad_request(
+                "`reason` must be at most 500 characters",
+            )),
+        ));
     }
     Ok(if reason.is_empty() {
         "Cancelled through the API".to_string()
@@ -305,10 +318,11 @@ pub async fn cancel_run(
     Extension(api_key): Extension<ApiKey>,
     blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
     Path(run_id): Path<Uuid>,
-    body: axum::body::Bytes,
+    headers: HeaderMap,
+    body: Result<Option<Json<CancelRunRequest>>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiResponse<RunResponse>>), (StatusCode, Json<ApiErrorResponse>)> {
     super::require_api_key(&auth, "Only API keys can cancel runs.")?;
-    let reason = cancel_reason(&body)?;
+    let reason = cancel_reason(&headers, body)?;
     let blob_store = blob_store_from_ext(blob_store);
     let run = authorize_run(&db, &api_key, &run_id).await?;
     let failed = |error: &dyn std::fmt::Display| {

@@ -100,14 +100,16 @@ impl Api {
     }
 
     async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
         let request = self
             .request(method, path)
             .header("content-type", "application/json")
-            .body(if body.is_null() {
-                Body::empty()
-            } else {
-                Body::from(body.to_string())
-            })
+            .header("content-length", body.len())
+            .body(Body::from(body))
             .unwrap();
         let (status, _, body) = self.send(request).await;
         (status, body)
@@ -382,9 +384,18 @@ async fn a_run_can_be_cancelled_until_it_ends() {
         .unwrap();
     assert_eq!(api.send(refused).await.0, StatusCode::FORBIDDEN);
 
-    for refused in [json!({"reason": "x".repeat(501)}), json!({"reason": 1})] {
-        let (status, _) = api.call("POST", &path, refused).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (reason, expected) in [
+        (json!("x".repeat(501)), StatusCode::BAD_REQUEST),
+        (json!(1), StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let (status, body) = api.call("POST", &path, json!({"reason": reason})).await;
+        assert_eq!(status, expected, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reason")
+        );
     }
     assert!(
         hot::db::CancelRequest::recent(&api.db, chrono::Duration::hours(1))
