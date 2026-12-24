@@ -14,6 +14,8 @@ const DELIVERY: Duration = Duration::from_secs(10);
 /// connected client.
 pub struct SseReader {
     events: mpsc::UnboundedReceiver<(String, String)>,
+    /// The last `id:` line of the response so far.
+    last_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -21,11 +23,21 @@ impl SseReader {
     pub fn new(response: Response) -> Self {
         assert_eq!(response.status(), StatusCode::OK, "SSE request failed");
         let (tx, events) = mpsc::unbounded_channel();
+        let last_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_id = last_id.clone();
         let task = tokio::spawn(async move {
             let mut body = response.into_body().into_data_stream();
             let mut buffer = String::new();
             while let Some(Ok(chunk)) = body.next().await {
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                let chunk = String::from_utf8_lossy(&chunk);
+                if let Some(id) = chunk
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("id:"))
+                {
+                    *seen_id.lock().unwrap() = Some(id.trim().to_string());
+                }
+                buffer.push_str(&chunk);
                 while let Some(event) = next_event(&mut buffer) {
                     if tx.send(event).is_err() {
                         return;
@@ -33,7 +45,18 @@ impl SseReader {
                 }
             }
         });
-        Self { events, task }
+        Self {
+            events,
+            last_id,
+            task,
+        }
+    }
+
+    /// What a client that lost the connection now would send as
+    /// `Last-Event-ID`.
+    #[allow(dead_code)]
+    pub fn last_id(&self) -> Option<String> {
+        self.last_id.lock().unwrap().clone()
     }
 
     /// The data of the next event named `name`, skipping other events.

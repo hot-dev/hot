@@ -56,6 +56,8 @@ pub(crate) struct AccessToken {
     pub scopes: Vec<String>,
     /// Every claim of the token.
     pub claims: JsonValue,
+    /// The Hot user who signed in, when Hot issued the token.
+    pub user_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -381,6 +383,7 @@ fn access_token(issuer: &str, claims: JsonValue) -> AccessToken {
             .flat_map(words)
             .collect(),
         claims,
+        user_id: None,
     }
 }
 

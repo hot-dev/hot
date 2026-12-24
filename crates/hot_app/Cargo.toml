@@ -16,7 +16,7 @@ async-stream = { workspace = true }
 axum = { workspace = true }
 askama = { workspace = true }
 tower = { workspace = true, features = ["util"] }
-tower-http = { workspace = true, features = ["fs", "trace", "set-header"] }
+tower-http = { workspace = true, features = ["cors", "fs", "trace", "set-header"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 hot = { workspace = true }

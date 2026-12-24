@@ -440,6 +440,137 @@ async fn stream_subscription_body(fx: &Fixture) -> TestResult {
     Ok(())
 }
 
+/// A client that lost its connection continues on another instance: it gets
+/// the `stream:data` it missed once, in order, and then what is new.
+#[tokio::test]
+async fn a_stream_subscription_continues_on_another_instance() -> TestResult {
+    with_fixture!(resumed_stream_body)
+}
+
+async fn resumed_stream_body(fx: &Fixture) -> TestResult {
+    let worker = fx.worker_pubsub()?;
+    let send_step = async |n: i64| {
+        worker
+            .publish(StreamEvent::StreamData {
+                stream_data_id: Uuid::now_v7(),
+                run_id: fx.data.run_id,
+                env_id: Some(fx.data.env_id),
+                stream_id: fx.data.stream_id,
+                data_type: "progress".into(),
+                payload: json!({"step": n}),
+            })
+            .await
+    };
+    let path = format!("/v1/streams/{}/subscribe", fx.data.stream_id);
+    let open = async |last_id: Option<&str>| {
+        let app = fx.instance().await;
+        let mut open = request("GET", &path, Some(&fx.api_key), Body::empty());
+        if let Some(id) = last_id {
+            open.headers_mut()
+                .insert("last-event-id", id.parse().unwrap());
+        }
+        let response = send(&app, open).await;
+        assert_eq!(response.headers()["x-accel-buffering"], "no");
+        SseReader::new(response)
+    };
+    let step = |data: String| -> i64 {
+        let data: Value = serde_json::from_str(&data).unwrap();
+        data["payload"]["step"].as_i64().unwrap()
+    };
+
+    let mut first = open(None).await;
+    first.next("run:start").await;
+    let start = first.last_id().expect("a starting position");
+    send_step(0).await?;
+    assert_eq!(step(first.next("stream:data").await), 0);
+    let position = first.last_id().unwrap();
+    assert_ne!(position, start);
+    drop(first);
+    for n in 1..4 {
+        send_step(n).await?;
+    }
+
+    let mut resumed = open(Some(&position)).await;
+    let any = |event: &str, _: &str| event == "stream:data" || event == "stream:gap";
+    for n in 1..4 {
+        assert_eq!(step(resumed.next_where("missed data", any).await), n);
+    }
+    send_step(4).await?;
+    assert_eq!(step(resumed.next_where("new data", any).await), 4);
+    drop(resumed);
+
+    // From before the first event too.
+    let mut from_start = open(Some(&start)).await;
+    assert_eq!(step(from_start.next_where("all data", any).await), 0);
+    drop(from_start);
+
+    // A position the stream no longer has, or never had.
+    for unknown in ["1-0", "nonsense"] {
+        let mut events = open(Some(unknown)).await;
+        let gap: Value = serde_json::from_str(&events.next("stream:gap").await)?;
+        assert_eq!(gap["stream_id"], fx.data.stream_id.to_string());
+    }
+    Ok(())
+}
+
+/// The same for the environment's events.
+#[tokio::test]
+async fn an_env_subscription_continues_on_another_instance() -> TestResult {
+    with_fixture!(resumed_env_body)
+}
+
+async fn resumed_env_body(fx: &Fixture) -> TestResult {
+    let worker = fx.worker_pubsub()?;
+    let start_run = async |run_id: Uuid| {
+        worker
+            .publish_env(EnvEvent::RunStart {
+                run_id,
+                env_id: fx.data.env_id,
+                stream_id: fx.data.stream_id,
+                event_id: None,
+                project_id: Some(fx.data.project_id),
+                fn_name: Some("::app/handler".into()),
+                run_type: "event".into(),
+            })
+            .await
+    };
+    let open = async |last_id: Option<&str>| {
+        let app = fx.instance().await;
+        let mut open = request("GET", "/v1/env/subscribe", Some(&fx.api_key), Body::empty());
+        if let Some(id) = last_id {
+            open.headers_mut()
+                .insert("last-event-id", id.parse().unwrap());
+        }
+        SseReader::new(send(&app, open).await)
+    };
+    let runs = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let run_id = |data: String| -> String {
+        let data: Value = serde_json::from_str(&data).unwrap();
+        data["run_id"].as_str().unwrap().to_string()
+    };
+
+    let mut first = open(None).await;
+    start_run(runs[0]).await?;
+    assert_eq!(run_id(first.next("run:start").await), runs[0].to_string());
+    let position = first.last_id().unwrap();
+    drop(first);
+    start_run(runs[1]).await?;
+    start_run(runs[2]).await?;
+
+    let mut resumed = open(Some(&position)).await;
+    let any = |event: &str, _: &str| event == "run:start" || event == "env:gap";
+    for run in &runs[1..] {
+        assert_eq!(
+            run_id(resumed.next_where("a missed run", any).await),
+            run.to_string()
+        );
+    }
+    let mut unknown = open(Some("1-0")).await;
+    let gap: Value = serde_json::from_str(&unknown.next("env:gap").await)?;
+    assert_eq!(gap["env_id"], fx.data.env_id.to_string());
+    Ok(())
+}
+
 /// `subscribe-with-event` sent again to another instance with its `event_id`
 /// joins the first request's stream and publishes nothing new.
 #[tokio::test]

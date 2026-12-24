@@ -839,6 +839,7 @@ fn purge_env_calls_doc() {}
     get,
     path = "/v1/env/subscribe",
     tag = "Env",
+    params(("Last-Event-ID" = Option<String>, Header, description = "The last event ID an earlier connection received. Missed events are sent first")),
     security(("bearer_auth" = [])),
     responses((status = 200, description = "Environment SSE events", body = EnvSseEvent, content_type = "text/event-stream"), (status = "default", description = "Error", body = ApiErrorResponse))
 )]
@@ -859,7 +860,8 @@ fn get_org_usage_doc() {}
     tag = "Streams",
     params(
         ("stream_id" = Uuid, Path, description = "Stream UUID"),
-        ("project" = Option<String>, Query, description = "Optional project filter")
+        ("project" = Option<String>, Query, description = "Optional project filter"),
+        ("Last-Event-ID" = Option<String>, Header, description = "The last event ID an earlier connection received. Missed `stream:data` is sent first")
     ),
     security(("bearer_auth" = [])),
     responses((status = 200, description = "Stream SSE events", body = StreamEvent, content_type = "text/event-stream"), (status = "default", description = "Error", body = ApiErrorResponse))
@@ -883,7 +885,8 @@ fn purge_stream_calls_doc() {}
     tag = "Streams",
     params(
         ("stream_id" = Uuid, Path, description = "Stream UUID"),
-        ("project" = Option<String>, Query, description = "Optional project filter")
+        ("project" = Option<String>, Query, description = "Optional project filter"),
+        ("Last-Event-ID" = Option<String>, Header, description = "The last event ID an earlier connection received. Missed `stream:data` is sent first")
     ),
     security(("bearer_auth" = [])),
     responses((status = 200, description = "Streamable HTTP SSE events", body = StreamEvent, content_type = "text/event-stream"), (status = "default", description = "Error", body = ApiErrorResponse))
@@ -895,7 +898,10 @@ fn subscribe_to_stream_post_doc() {}
     path = "/v1/streams/subscribe-with-event",
     tag = "Streams",
     description = "Publish an event and stream what it starts. With an `event_id`, sending the same request again publishes nothing new and subscribes to the first one's stream; the same `event_id` with a different event answers 409 `event_id_conflict`.",
-    params(("project" = Option<String>, Query, description = "Optional project filter")),
+    params(
+        ("project" = Option<String>, Query, description = "Optional project filter"),
+        ("Last-Event-ID" = Option<String>, Header, description = "The last event ID an earlier connection received. Missed `stream:data` is sent first")
+    ),
     request_body = SubscribeWithEventRequest,
     security(("bearer_auth" = [])),
     responses(

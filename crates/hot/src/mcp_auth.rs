@@ -2,6 +2,7 @@
 //!
 //! ```hot
 //! meta {mcp: {service: "billing", auth: "none"}}
+//! meta {mcp: {service: "billing", auth: "hot"}}
 //! meta {mcp: {service: "billing", auth: {
 //!     issuer: "https://acme.us.auth0.com/",
 //!     scopes: ["invoices:read"],
@@ -28,6 +29,9 @@ pub enum McpAuth {
     Required,
     /// Anyone.
     None,
+    /// A member of the organization who signed in with their Hot account, or a
+    /// Hot credential as for `Required`.
+    Hot,
     /// A token from `McpOAuth::issuer`, or a Hot credential as for `Required`.
     OAuth(McpOAuth),
 }
@@ -41,9 +45,10 @@ impl McpAuth {
             None | Some(JsonValue::Null) => Ok(Self::Required),
             Some(JsonValue::String(mode)) if mode == "required" => Ok(Self::Required),
             Some(JsonValue::String(mode)) if mode == "none" => Ok(Self::None),
+            Some(JsonValue::String(mode)) if mode == "hot" => Ok(Self::Hot),
             Some(JsonValue::Object(fields)) => McpOAuth::parse(fields).map(Self::OAuth),
             Some(other) => Err(format!(
-                "`auth` must be \"required\", \"none\" or a map with an `issuer`, not {other}"
+                "`auth` must be \"required\", \"none\", \"hot\" or a map with an `issuer`, not {other}"
             )),
         }
     }
@@ -59,11 +64,17 @@ impl McpAuth {
         }
     }
 
+    /// Whether callers may sign in: the tool takes access tokens.
+    pub fn signs_in(&self) -> bool {
+        matches!(self, Self::Hot | Self::OAuth(_))
+    }
+
     /// The setting's short name, for display.
     pub fn mode(&self) -> &'static str {
         match self {
             Self::Required => "required",
             Self::None => "none",
+            Self::Hot => "hot",
             Self::OAuth(_) => "oauth",
         }
     }
@@ -71,7 +82,7 @@ impl McpAuth {
     /// The form `parse` reads.
     pub fn to_json(&self) -> JsonValue {
         match self {
-            Self::Required | Self::None => json!(self.mode()),
+            Self::Required | Self::None | Self::Hot => json!(self.mode()),
             Self::OAuth(oauth) => {
                 let mut value = json!({"issuer": oauth.issuer, "scopes": oauth.scopes});
                 if let Some(audience) = &oauth.audience {
@@ -167,6 +178,7 @@ mod tests {
         for (setting, mode) in [
             (json!("required"), "required"),
             (json!("none"), "none"),
+            (json!("hot"), "hot"),
             (
                 json!({"issuer": "https://auth.example.com/", "scopes": ["a:read", "b"]}),
                 "oauth",

@@ -9,7 +9,7 @@
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use futures::stream::Stream;
@@ -22,7 +22,7 @@ use hot::db::{
 };
 use hot::permission::actions;
 use hot::stream::{
-    StreamEvent as PubSubEvent, StreamNext, StreamSubscriber, StreamSubscriberFactory,
+    StreamEvent as PubSubEvent, StreamNext, StreamPubSub, StreamSubscriber, StreamSubscriberFactory,
 };
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -134,6 +134,10 @@ pub enum StreamEvent {
         data_type: String,
         payload: serde_json::Value,
     },
+    /// Sent first to a client that reconnects with `Last-Event-ID` when some
+    /// `stream:data` since then is no longer available.
+    #[serde(rename = "stream:gap")]
+    StreamGap { stream_id: Uuid },
     #[serde(rename = "stream:complete")]
     StreamComplete { stream_id: Uuid },
     #[serde(rename = "keepalive")]
@@ -165,6 +169,11 @@ async fn task_update_sse(
 /// - `run:cancel` - A run was cancelled
 /// - `task:update` - A durable task snapshot changed
 /// - `stream:complete` - The stream has completed (no more updates expected)
+/// - `stream:gap` - Some `stream:data` since `Last-Event-ID` is gone
+///
+/// Event IDs are positions in the stream's `stream:data`. A client that sends
+/// the last one back as `Last-Event-ID` gets what it missed. Run and task
+/// events come from the database, so they start over on every connection.
 ///
 /// Each run's `run:start` comes before its `stream:data` and its end (see
 /// `StreamSubscription`).
@@ -175,6 +184,7 @@ pub async fn subscribe_to_stream(
     blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
     Path(stream_id): Path<Uuid>,
     Query(params): Query<StreamSubscribeParams>,
+    headers: HeaderMap,
 ) -> Result<
     Sse<impl Stream<Item = Result<SseEvent, Infallible>>>,
     (StatusCode, Json<ApiErrorResponse>),
@@ -218,29 +228,7 @@ pub async fn subscribe_to_stream(
                 )
             })?;
 
-    // Try to subscribe to pub/sub for real-time updates
-    let subscriber: Option<Box<dyn StreamSubscriber>> = if let Some(ref pubsub) = stream_pubsub {
-        match pubsub.subscribe_in_env(env_id, stream_id).await {
-            Ok(sub) => {
-                tracing::debug!("SSE handler subscribed to stream pub/sub for {}", stream_id);
-                Some(sub)
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "SSE handler falling back to polling for stream {} (pub/sub error: {})",
-                    stream_id,
-                    e
-                );
-                None
-            }
-        }
-    } else {
-        tracing::debug!(
-            "SSE handler using polling for stream {} (no pub/sub configured)",
-            stream_id
-        );
-        None
-    };
+    let feed = open_feed(stream_pubsub.as_deref(), env_id, stream_id, &headers).await;
 
     // Create the SSE stream with push from Redis Streams + poll fallback for run status
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
@@ -250,7 +238,7 @@ pub async fn subscribe_to_stream(
     let guard_permissions = vec![(format!("stream:{}", stream_id), "read".into())];
     let stream_db = db.clone();
     let subscription = StreamSubscription::new(db, blob_store, env_id, stream_id, project_filter);
-    let stream = subscription_events(subscription, subscriber, connection_guard, None);
+    let stream = subscription_events(subscription, feed, connection_guard, None);
 
     // KeepAlive sends a comment every 15 seconds by default, preventing ALB idle timeout
     Ok(Sse::new(crate::auth::guard_stream(
@@ -277,6 +265,7 @@ pub async fn subscribe_to_stream_post(
     blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
     Path(stream_id): Path<Uuid>,
     Query(params): Query<StreamSubscribeParams>,
+    headers: HeaderMap,
 ) -> Result<
     Sse<impl Stream<Item = Result<SseEvent, Infallible>>>,
     (StatusCode, Json<ApiErrorResponse>),
@@ -289,6 +278,7 @@ pub async fn subscribe_to_stream_post(
         blob_store,
         Path(stream_id),
         Query(params),
+        headers,
     )
     .await
 }
@@ -296,6 +286,60 @@ pub async fn subscribe_to_stream_post(
 // ============================================================================
 // Shared subscription loop
 // ============================================================================
+
+/// The position a reconnecting client was at.
+pub(super) fn last_event_id(headers: &HeaderMap) -> Option<&str> {
+    let id = headers.get("last-event-id")?.to_str().ok()?.trim();
+    Some(id).filter(|id| !id.is_empty())
+}
+
+/// What pub/sub pushes to one subscription. Without a subscriber the
+/// subscription polls the database, which has no `stream:data`.
+struct PushFeed {
+    subscriber: Option<Box<dyn StreamSubscriber>>,
+    /// The client asked for events that may be gone.
+    gap: bool,
+}
+
+/// Subscribe to a stream, from where the client was if it says so.
+async fn open_feed(
+    pubsub: Option<&StreamPubSub>,
+    env_id: Uuid,
+    stream_id: Uuid,
+    headers: &HeaderMap,
+) -> PushFeed {
+    let position = last_event_id(headers);
+    let opened = match (pubsub, position) {
+        (None, _) => None,
+        (Some(pubsub), None) => Some(
+            pubsub
+                .subscribe_in_env(env_id, stream_id)
+                .await
+                .map(|subscriber| (subscriber, false)),
+        ),
+        (Some(pubsub), Some(position)) => Some(
+            pubsub
+                .subscribe_in_env_after(env_id, stream_id, position)
+                .await
+                .map(|resumed| (resumed.subscriber, !resumed.complete)),
+        ),
+    };
+    match opened {
+        Some(Ok((subscriber, gap))) => PushFeed {
+            subscriber: Some(subscriber),
+            gap,
+        },
+        unavailable => {
+            if let Some(Err(error)) = unavailable {
+                tracing::debug!("Stream {stream_id} falls back to polling: {error}");
+            }
+            PushFeed {
+                subscriber: None,
+                gap: position.is_some(),
+            }
+        }
+    }
+}
 
 /// DB poll interval while pub/sub pushes `stream:data` and run events: the
 /// poll is only a safety net then.
@@ -707,26 +751,43 @@ async fn next_pushed(subscriber: &mut Option<Box<dyn StreamSubscriber>>) -> Stre
 /// The SSE events of one stream subscription: `first` (if any), then pushed
 /// events and the DB poll until the subscription times out.
 ///
+/// An event ID says that the client has everything pushed up to there. So the
+/// first event carries where the subscription starts, and of the events one
+/// push turns into only the last carries its position. While data is held
+/// back, none does.
+///
 /// The poll runs on its own interval. It used to be a fresh sleep raced
 /// against each pushed event, so steady `stream:data` kept resetting it and
 /// a run's `run:start` came from the poll only after the run had ended.
 fn subscription_events(
     mut subscription: StreamSubscription,
-    subscriber: Option<Box<dyn StreamSubscriber>>,
+    feed: PushFeed,
     connection_guard: rate_limit::SseConnectionGuard,
     first: Option<SseEvent>,
 ) -> impl Stream<Item = Result<SseEvent, Infallible>> {
     async_stream::stream! {
         let _connection_guard = connection_guard;
-        if let Some(first) = first {
-            yield Ok(first);
+        let PushFeed { mut subscriber, gap } = feed;
+        let start = subscriber.as_ref().and_then(|subscriber| subscriber.position());
+        // Without data, an ID only tells the client where it is.
+        match (first, start) {
+            (Some(first), Some(start)) => yield Ok(first.id(start)),
+            (None, Some(start)) => yield Ok(SseEvent::default().id(start)),
+            (Some(first), None) => yield Ok(first),
+            (None, None) => {}
         }
-        let mut subscriber = subscriber;
+        if gap {
+            let gap = StreamEvent::StreamGap { stream_id: subscription.stream_id };
+            if let Ok(json) = serde_json::to_string(&gap) {
+                yield Ok(SseEvent::default().event("stream:gap").data(json));
+            }
+        }
         let mut poll = poll_timer(subscriber.is_some());
         let deadline = Instant::now() + SUBSCRIPTION_TIMEOUT;
 
         loop {
             let mut out = Vec::new();
+            let mut position = None;
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
                     let complete = StreamEvent::StreamComplete { stream_id: subscription.stream_id };
@@ -736,7 +797,12 @@ fn subscription_events(
                     break;
                 }
                 next = next_pushed(&mut subscriber) => match next {
-                    StreamNext::Event(event) => subscription.pushed(event, &mut out).await,
+                    StreamNext::Event(event) => {
+                        subscription.pushed(event, &mut out).await;
+                        if subscription.held_data.is_empty() {
+                            position = subscriber.as_ref().and_then(|s| s.position());
+                        }
+                    }
                     StreamNext::Idle => {}
                     StreamNext::Closed => {
                         // The Redis subscriber resubscribes on its own; this
@@ -748,8 +814,15 @@ fn subscription_events(
                 },
                 _ = poll.tick() => subscription.poll(subscriber.is_some(), &mut out).await,
             }
+            let last = out.pop();
             for event in out {
                 yield Ok(event);
+            }
+            if let Some(last) = last {
+                yield Ok(match position {
+                    Some(position) => last.id(position),
+                    None => last,
+                });
             }
         }
     }
@@ -848,6 +921,7 @@ pub struct EventPublishedEvent {
 ///
 /// Each run's `run:start` comes before its `stream:data` and its end (see
 /// `StreamSubscription`).
+#[allow(clippy::too_many_arguments)]
 pub async fn subscribe_with_event(
     State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
     Extension(auth): Extension<AuthContext>,
@@ -855,6 +929,7 @@ pub async fn subscribe_with_event(
     blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
     OptionalAccessId(access_id): OptionalAccessId,
     Query(params): Query<SubscribeWithEventParams>,
+    headers: HeaderMap,
     Json(req): Json<SubscribeWithEventRequest>,
 ) -> Result<
     Sse<impl Stream<Item = Result<SseEvent, Infallible>>>,
@@ -959,31 +1034,7 @@ pub async fn subscribe_with_event(
 
     // Step 4: Subscribe to pub/sub BEFORE publishing the event
     // This is the key to eliminating race conditions
-    let subscriber: Option<Box<dyn StreamSubscriber>> = if let Some(ref pubsub) = stream_pubsub {
-        match pubsub.subscribe_in_env(env_id, stream_id).await {
-            Ok(sub) => {
-                tracing::debug!(
-                    "subscribe_with_event: subscribed to stream {} before publishing",
-                    stream_id
-                );
-                Some(sub)
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "subscribe_with_event: falling back to polling for stream {} (pub/sub error: {})",
-                    stream_id,
-                    e
-                );
-                None
-            }
-        }
-    } else {
-        tracing::debug!(
-            "subscribe_with_event: using polling for stream {} (no pub/sub configured)",
-            stream_id
-        );
-        None
-    };
+    let feed = open_feed(stream_pubsub.as_deref(), env_id, stream_id, &headers).await;
 
     // Step 5: NOW publish the event - subscriber is ready to receive all events
     let published = publish_event_internal(
@@ -1016,7 +1067,7 @@ pub async fn subscribe_with_event(
     let guard_permissions = vec![(format!("stream:{}", stream_id), "read".into())];
     let stream_db = db.clone();
     let subscription = StreamSubscription::new(db, blob_store, env_id, stream_id, project_filter);
-    let stream = subscription_events(subscription, subscriber, connection_guard, published_event);
+    let stream = subscription_events(subscription, feed, connection_guard, published_event);
 
     // KeepAlive sends a comment every 15 seconds by default, preventing ALB idle timeout
     Ok(Sse::new(crate::auth::guard_stream(
