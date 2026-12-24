@@ -2814,6 +2814,13 @@ mod tests {
             eprintln!("skipping: Redis not available");
             return;
         };
+        // `CLIENT LIST` shows the database of a connection but not what it
+        // reads. In one of its own, this test finds its reader and leaves the
+        // connections of tests running at the same time alone.
+        const DATABASE: i64 = 15;
+        let info = client.get_connection_info().clone();
+        let settings = info.redis_settings().clone().set_db(DATABASE);
+        let client = redis::Client::open(info.set_redis_settings(settings)).unwrap();
         let stream_key = format!("hot:task:wakeup:kill:{}", Uuid::now_v7());
         let pod_a = RedisStreamsPubSub::with_wakeup_stream_key(client.clone(), stream_key.clone());
         let pod_b = RedisStreamsPubSub::with_wakeup_stream_key(client.clone(), stream_key.clone());
@@ -2830,8 +2837,8 @@ mod tests {
             .expect("first wakeup must arrive before connection kill");
         drop(guard_1);
 
-        // Register a second waiter, then kill all blocked XREAD clients on
-        // Redis (simulating an LB idle drop or failover).
+        // Register a second waiter, then kill the blocked XREAD reader
+        // (simulating an LB idle drop or failover).
         let task_2 = Uuid::now_v7();
         let guard_2 = pod_a
             .watch_task_completion(task_2, Duration::from_secs(1))
@@ -2847,8 +2854,10 @@ mod tests {
                 .await
                 .unwrap();
             for line in list.lines() {
-                if line.contains("cmd=xread")
-                    && let Some(id_token) = line.split_whitespace().find(|t| t.starts_with("id="))
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.contains(&"cmd=xread")
+                    && fields.contains(&format!("db={DATABASE}").as_str())
+                    && let Some(id_token) = fields.iter().find(|t| t.starts_with("id="))
                 {
                     let id: i64 = id_token.trim_start_matches("id=").parse().unwrap();
                     let killed: i64 = redis::cmd("CLIENT")
