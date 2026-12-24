@@ -932,6 +932,10 @@ jobs:
         # Save as ASCII encoding for NSIS
         $license | Out-File -Encoding ASCII staging/x86_64/LICENSE.txt
 
+    - name: Add the Visual C++ runtime
+      shell: pwsh
+      run: ./scripts/stage-windows-cpp-runtime.ps1 -Destination staging/x86_64
+
     - name: Convert PNG to ICO
       shell: pwsh
       run: |
@@ -1027,6 +1031,16 @@ jobs:
         exclude-azure-powershell-credential: true
         exclude-azure-developer-cli-credential: true
         exclude-interactive-browser-credential: true
+
+    # Runs what users download: the signed installers, machine-wide and per-user.
+    - name: Check that installed Hot runs without the system Visual C++ runtime
+      shell: pwsh
+      run: |
+        $installers = @(Get-ChildItem target/packages/*_installer.exe)
+        if ($installers.Count -ne 2) { throw "Expected 2 installers, found $($installers.Count)." }
+        foreach ($installer in $installers) {
+          ./scripts/check-windows-installer.ps1 -Installer $installer.FullName
+        }
 
     - name: Upload Windows packages
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

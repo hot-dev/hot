@@ -326,6 +326,12 @@ Section "Install"
     SetOutPath "$INSTDIR"
     File "hot.exe"
     File "hot_icon.ico"
+    ; The Visual C++ runtime hot.exe needs, which Windows does not include.
+    ; scripts/stage-windows-cpp-runtime.ps1 puts it here.
+    File "msvcp140.dll"
+    File "msvcp140_1.dll"
+    File "vcruntime140.dll"
+    File "vcruntime140_1.dll"
 
     SetOutPath "$INSTDIR\resources"
     File /r "resources\*.*"
@@ -364,6 +370,10 @@ Section "Uninstall"
     ; Remove all installed files
     Delete "$INSTDIR\hot.exe"
     Delete "$INSTDIR\hot_icon.ico"
+    Delete "$INSTDIR\msvcp140.dll"
+    Delete "$INSTDIR\msvcp140_1.dll"
+    Delete "$INSTDIR\vcruntime140.dll"
+    Delete "$INSTDIR\vcruntime140_1.dll"
     Delete "$INSTDIR\uninstall.exe"
     Delete "$INSTDIR\install-scope"
     RMDir /r "$INSTDIR\resources"
