@@ -219,4 +219,4 @@ ammonia = "4.2.7"
 ipnet = "2.12.3"
 libsqlite3-sys = "0.40"
 form_urlencoded = "1"
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
