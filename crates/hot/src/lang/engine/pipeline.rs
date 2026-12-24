@@ -3287,31 +3287,37 @@ fn (): Str { "unused" }
     }
 
     #[test]
-    fn check_reports_an_mcp_auth_map_without_a_usable_issuer() {
+    fn check_reports_mcp_settings_that_mean_nothing() {
         let conf = crate::val::Val::map_empty();
-        let codes = |auth: &str| {
+        let codes = |setting: &str| {
             let temp = tempfile::tempdir().unwrap();
             let src_paths = write_timed_src(
                 temp.path(),
-                &format!("mcp: {{service: \"billing\", auth: {auth}}}"),
+                &format!("mcp: {{service: \"billing\", {setting}}}"),
             );
             check_json(&src_paths, &conf)
                 .into_iter()
                 .map(|d| d.code)
                 .collect::<Vec<_>>()
         };
-        for auth in [
-            "{scopes: [\"a\"]}",
-            "{issuer: \"http://auth.example.com\"}",
-            "{issuer: \"https://auth.example.com\", scope: \"a\"}",
+        for setting in [
+            "auth: {scopes: [\"a\"]}",
+            "auth: {issuer: \"http://auth.example.com\"}",
+            "auth: {issuer: \"https://auth.example.com\", scope: \"a\"}",
+            "task: \"always\"",
+            "task: -1",
         ] {
-            assert_eq!(codes(auth), ["invalid-mcp-auth"], "{auth}");
+            assert_eq!(codes(setting), ["invalid-mcp-meta"], "{setting}");
         }
-        for auth in [
-            "\"none\"",
-            "{issuer: \"https://auth.example.com/\", scopes: [\"a:read\"]}",
+        for setting in [
+            "auth: \"none\"",
+            "auth: {issuer: \"https://auth.example.com/\", scopes: [\"a:read\"]}",
+            "task: true",
+            "task: false",
+            "task: 2.5",
+            "task: \"required\"",
         ] {
-            assert!(codes(auth).is_empty(), "{auth}");
+            assert!(codes(setting).is_empty(), "{setting}");
         }
     }
 

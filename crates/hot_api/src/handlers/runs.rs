@@ -265,6 +265,91 @@ pub async fn get_run(
     )))
 }
 
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CancelRunRequest {
+    /// Shown as the reason the run ended. At most 500 characters.
+    pub reason: Option<String>,
+}
+
+/// The reason to record for a cancel request, whose body is optional.
+fn cancel_reason(body: &[u8]) -> Result<String, (StatusCode, Json<ApiErrorResponse>)> {
+    let refused = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::bad_request(message)),
+        )
+    };
+    let request = if body.trim_ascii().is_empty() {
+        CancelRunRequest::default()
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| refused(&format!("Invalid request body: {error}")))?
+    };
+    let reason = request.reason.as_deref().map(str::trim).unwrap_or_default();
+    if reason.chars().count() > 500 {
+        return Err(refused("`reason` must be at most 500 characters"));
+    }
+    Ok(if reason.is_empty() {
+        "Cancelled through the API".to_string()
+    } else {
+        reason.to_string()
+    })
+}
+
+/// Ask for a run to stop. A running one stops shortly after, one that waits
+/// for its next retry at once. The response has the run as it is now.
+pub async fn cancel_run(
+    State((db, _storage, _conf, stream_pubsub)): State<ApiStateData>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(api_key): Extension<ApiKey>,
+    blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
+    Path(run_id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<ApiResponse<RunResponse>>), (StatusCode, Json<ApiErrorResponse>)> {
+    super::require_api_key(&auth, "Only API keys can cancel runs.")?;
+    let reason = cancel_reason(&body)?;
+    let blob_store = blob_store_from_ext(blob_store);
+    let run = authorize_run(&db, &api_key, &run_id).await?;
+    let failed = |error: &dyn std::fmt::Display| {
+        tracing::error!("Failed to cancel run {run_id}: {error}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorResponse::internal_error("Failed to cancel the run")),
+        )
+    };
+    let waiting = run.status == RunStatus::PendingRetry.as_str()
+        && Run::cancel_pending_retry(&db, &run_id, &reason)
+            .await
+            .map_err(run_error)?;
+    if !waiting {
+        // Its retry may have started since.
+        let run = authorize_run(&db, &api_key, &run_id).await?;
+        if run.status != RunStatus::Running.as_str() {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiErrorResponse::new(
+                    "run_not_active",
+                    format!("The run has already ended: {}", run.status),
+                )),
+            ));
+        }
+        if run.run_type_id == RunType::Task.as_id() {
+            // The run of a task has the task's ID.
+            hot::lang::hot::task::cancel_task(&db, stream_pubsub.as_deref(), run_id, run.env_id)
+                .await
+                .map_err(|error| failed(&error))?;
+        } else {
+            hot::db::CancelRequest::create(&db, &run.env_id, &run_id, &reason)
+                .await
+                .map_err(|error| failed(&error))?;
+        }
+    }
+    let run = authorize_run(&db, &api_key, &run_id).await?;
+    let response = run_to_response(&db, blob_store.as_ref(), &run).await;
+    Ok((StatusCode::ACCEPTED, Json(ApiResponse::new(response))))
+}
+
 /// Subscribe to durable run snapshots until the run reaches a terminal state.
 ///
 /// The first event is always the run's current persisted state. This makes a

@@ -338,6 +338,130 @@ async fn run_filters_that_mean_nothing_are_refused() {
     }
 }
 
+#[tokio::test]
+async fn a_run_can_be_cancelled_until_it_ends() {
+    let api = api().await;
+    let DatabasePool::Sqlite(pool) = &*api.db else {
+        unreachable!()
+    };
+    let run_id = Uuid::now_v7();
+    Run::insert_run(
+        &api.db,
+        &run_id,
+        &api.data.env_id,
+        &api.data.stream_id,
+        Some(&api.data.build_id),
+        RunType::Call.as_id(),
+        None,
+        &api.data.user_id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let path = format!("/v1/runs/{run_id}/cancel");
+
+    // A key that may only read runs can't.
+    let key_id = Uuid::now_v7();
+    let (token, hash) = ApiKey::generate_api_key(&key_id).unwrap();
+    ApiKey::insert_api_key(
+        &api.db,
+        &key_id,
+        &api.data.env_id,
+        "reader",
+        &serde_json::from_str(&hash).unwrap(),
+        &api.data.user_id,
+        &json!({"run:*": ["read"]}),
+    )
+    .await
+    .unwrap();
+    let refused = Request::post(&path)
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(api.send(refused).await.0, StatusCode::FORBIDDEN);
+
+    for refused in [json!({"reason": "x".repeat(501)}), json!({"reason": 1})] {
+        let (status, _) = api.call("POST", &path, refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(
+        hot::db::CancelRequest::recent(&api.db, chrono::Duration::hours(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A worker stops a running one. Asking twice changes nothing.
+    for body in [json!({"reason": "Not needed"}), Value::Null] {
+        let (status, body) = api.call("POST", &path, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["status"], "running");
+    }
+    let requests = hot::db::CancelRequest::recent(&api.db, chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(requests[&run_id].0, "Not needed");
+
+    // One that waits for its next retry is cancelled right away.
+    sqlx::query("UPDATE run SET status_id = ? WHERE run_id = ?")
+        .bind(hot::db::run::RunStatus::PendingRetry.as_id())
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, body) = api.call("POST", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["status"], "cancelled");
+
+    let (status, body) = api.call("POST", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "run_not_active");
+
+    // The run of a code task cancels the task, which knows its run only later.
+    let task_id = Uuid::now_v7();
+    Run::insert_run(
+        &api.db,
+        &task_id,
+        &api.data.env_id,
+        &api.data.stream_id,
+        Some(&api.data.build_id),
+        RunType::Task.as_id(),
+        None,
+        &api.data.user_id,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    hot::db::Task::insert(
+        &api.db,
+        &task_id,
+        &api.data.env_id,
+        &api.data.stream_id,
+        &api.data.build_id,
+        None,
+        "::demo/work",
+        None,
+        None,
+        "code",
+        60_000,
+        None,
+    )
+    .await
+    .unwrap();
+    let path = format!("/v1/runs/{task_id}/cancel");
+    let (status, body) = api.call("POST", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let task = hot::db::Task::get(&api.db, &task_id).await.unwrap();
+    assert_eq!(task.status, "cancelled");
+
+    let unknown = format!("/v1/runs/{}/cancel", Uuid::now_v7());
+    let (status, _) = api.call("POST", &unknown, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 /// Runs start with an RFC 3339 `T` in SQLite, so comparing text would put every
 /// run of the cutoff's day inside the range.
 #[tokio::test]

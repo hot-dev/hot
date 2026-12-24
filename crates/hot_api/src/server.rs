@@ -21,6 +21,7 @@ use crate::handlers::{
     // File handlers
     abort_upload,
     activate_project,
+    cancel_run,
     complete_upload,
     create_context_variable,
     create_domain,
@@ -497,6 +498,7 @@ pub(crate) fn build_router(
         .route("/v1/runs/stats", get(get_run_stats))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/runs/{run_id}/subscribe", get(subscribe_to_run))
+        .route("/v1/runs/{run_id}/cancel", axum::routing::post(cancel_run))
         .route(
             "/v1/runs/{run_id}/calls",
             axum::routing::delete(purge_run_calls),

@@ -786,44 +786,13 @@ pub fn cancel(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     let db = vm.get_database_pool();
     let publisher = vm.get_stream_publisher();
 
-    let cancelled = super::native_io::block_on_parked(async {
-        // A retried task runs under a new id: cancel the newest attempt.
-        let (task_id, was_cancelled) = if let Some(db) = &db {
-            cancel_newest_attempt(db, task_id, env_id).await?
-        } else {
-            return Err(err_val(
-                "::hot::task/cancel: no database available".to_string(),
-            ));
-        };
-
-        if was_cancelled && let Some(pub_sub) = &publisher {
-            let event = crate::stream::StreamEvent::TaskMessage {
-                task_id: task_id.to_string(),
-                env_id: Some(env_id),
-                payload: serde_json::json!({"$cancel": true}),
-            };
-            match tokio::time::timeout(TASK_NATIVE_IO_TIMEOUT, pub_sub.publish(event)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(task_id = %task_id, "::hot::task/cancel: failed to publish cancel message: {}", e);
-                }
-                Err(_) => {
-                    tracing::warn!(task_id = %task_id, "::hot::task/cancel: cancel publish timed out");
-                }
-            }
-            // Also wake any `::hot::task/await` callers immediately (especially
-            // when the cancelled task was still queued and no task worker will
-            // publish `EnvEvent::TaskComplete` for it).
-            if let Ok(Err(e)) =
-                tokio::time::timeout(TASK_NATIVE_IO_TIMEOUT, pub_sub.notify_task_wakeup(task_id))
-                    .await
-            {
-                tracing::debug!(task_id = %task_id, "::hot::task/cancel: failed to publish wakeup hint: {}", e);
-            }
-        }
-
-        Ok::<bool, Val>(was_cancelled)
-    });
+    let Some(db) = db else {
+        return HotResult::Err(err_val(
+            "::hot::task/cancel: no database available".to_string(),
+        ));
+    };
+    let cancelled =
+        super::native_io::block_on_parked(cancel_task(&db, publisher.as_deref(), task_id, env_id));
 
     match cancelled {
         Ok(cancelled) => HotResult::Ok(Val::from(cancelled)),
@@ -1473,15 +1442,16 @@ async fn lookup_retry_child(
 /// [`RETRY_LOOKUP_ERROR_WINDOW`]), or finds nothing for a failure an older
 /// worker may still be about to retry ([`legacy_retry_wait`]). `None` means
 /// the parent's failure stands.
-async fn find_retry_child<C, Fut>(
+async fn find_retry_child<C, Fut, I>(
     parent: &crate::db::Task,
     deadline: tokio::time::Instant,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: &I,
     lookup: &mut C,
 ) -> Option<crate::db::Task>
 where
     C: FnMut(Uuid, std::time::Duration) -> Fut,
     Fut: std::future::Future<Output = Result<Option<crate::db::Task>, PollFailure>>,
+    I: Fn() -> bool + ?Sized,
 {
     let started = tokio::time::Instant::now();
     let error_window = if retry_expected(parent) {
@@ -1594,6 +1564,45 @@ async fn newest_retry_attempt(
         }
     }
     task
+}
+
+/// Cancel a queued or running task of `env_id`, or the newest retry of one
+/// that failed, and tell whoever runs or awaits it. Returns whether there was
+/// something to cancel.
+pub async fn cancel_task(
+    db: &crate::db::DatabasePool,
+    publisher: Option<&crate::stream::StreamPubSub>,
+    task_id: Uuid,
+    env_id: Uuid,
+) -> Result<bool, Val> {
+    // A retried task runs under a new id: cancel the newest attempt.
+    let (task_id, was_cancelled) = cancel_newest_attempt(db, task_id, env_id).await?;
+    let (true, Some(pub_sub)) = (was_cancelled, publisher) else {
+        return Ok(was_cancelled);
+    };
+    let event = crate::stream::StreamEvent::TaskMessage {
+        task_id: task_id.to_string(),
+        env_id: Some(env_id),
+        payload: serde_json::json!({"$cancel": true}),
+    };
+    match tokio::time::timeout(TASK_NATIVE_IO_TIMEOUT, pub_sub.publish(event)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(task_id = %task_id, "::hot::task/cancel: failed to publish cancel message: {}", e);
+        }
+        Err(_) => {
+            tracing::warn!(task_id = %task_id, "::hot::task/cancel: cancel publish timed out");
+        }
+    }
+    // Also wake any `::hot::task/await` callers immediately (especially
+    // when the cancelled task was still queued and no task worker will
+    // publish `EnvEvent::TaskComplete` for it).
+    if let Ok(Err(e)) =
+        tokio::time::timeout(TASK_NATIVE_IO_TIMEOUT, pub_sub.notify_task_wakeup(task_id)).await
+    {
+        tracing::debug!(task_id = %task_id, "::hot::task/cancel: failed to publish wakeup hint: {}", e);
+    }
+    Ok(true)
 }
 
 /// Cancel the newest attempt of `task_id`'s lineage. Returns the id acted on

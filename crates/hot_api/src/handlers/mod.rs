@@ -12,6 +12,7 @@ mod files;
 mod health;
 mod mcp;
 pub(crate) mod mcp_oauth;
+mod mcp_tasks;
 mod org;
 pub mod orgs;
 mod projects;

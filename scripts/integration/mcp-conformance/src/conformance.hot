@@ -4,6 +4,8 @@
 // do is defined by the suite's scenarios; see README.md for the version.
 
 ::ctx ::hot::ctx
+::env ::hot::env
+::tcp ::hot::tcp
 
 png-1x1 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 wav-silence "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAAAAAAAAAAA=="
@@ -367,4 +369,94 @@ fn (): Map {
     if(or(not(is-null(request.input-responses)), is-empty(requests)),
         {type: "text", text: "No further input needed"},
         input-required(requests))
+}
+
+// The tools of the Tasks extension's scenarios.
+
+// Hot has no sleep. The API never speaks first, so reading from it waits.
+wait fn (milliseconds: Int): Bool {
+    port Int(::env/get("MCP_CONFORMANCE_API_PORT", "4681"))
+    cond {
+        eq(milliseconds, 0) => { false }
+        => { is-err(::tcp/read(::tcp/connect("127.0.0.1", port), 1, {timeout: milliseconds})) }
+    }
+}
+
+greet
+meta {
+    mcp: {service: "conformance", auth: "none", name: "greet", task: false, description: "Greets at once, never as a task"}
+}
+fn (name: Str): Map {
+    {type: "text", text: `Hello, ${name}!`}
+}
+
+slow-compute
+meta {
+    mcp: {service: "conformance", auth: "none", name: "slow_compute", task: true, description: "Works for some seconds"}
+}
+fn (seconds: Int, label: Str): Str {
+    wait(mul(seconds, 1000))
+    `${label} took ${seconds} s`
+}
+
+failing-job
+meta {
+    mcp: {service: "conformance", auth: "none", name: "failing_job", task: "required", description: "Fails as a task"}
+}
+fn (): Str {
+    fail("The job failed")
+}
+
+protocol-error-job
+meta {
+    mcp: {
+        service: "conformance",
+        auth: "none",
+        name: "protocol_error_job",
+        task: true,
+        description: "Returns something else than it says",
+        output-schema: {type: "integer"},
+    }
+}
+fn (): Any {
+    "not an integer"
+}
+
+confirm-delete
+meta {
+    mcp: {service: "conformance", auth: "none", name: "confirm_delete", task: true, description: "Asks before it deletes"}
+}
+fn (filename: Str): Any {
+    answer input-response("confirm")
+    if(is-null(answer),
+        input-required({confirm: ask-form(`Delete ${filename}?`, "confirm", "boolean")}),
+        `Deleted ${filename}`)
+}
+
+multi-input
+meta {
+    mcp: {service: "conformance", auth: "none", name: "multi_input", task: true, description: "Asks two things at once"}
+}
+fn (): Any {
+    if(and(is-some(input-response("first")), is-some(input-response("second"))),
+        "Got both answers",
+        input-required({
+            first: ask-form("The first name?", "name", "string"),
+            second: ask-form("The second name?", "name", "string"),
+        }))
+}
+
+ask-then-work
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_tool_with_task", task: 1, description: "Asks for a name, then takes long enough to become a task"}
+}
+fn (): Any {
+    name get(or(form-content("user_name"), {}), "name", null)
+    cond {
+        is-str(name) => {
+            wait(2500)
+            `Hello, ${name}!`
+        }
+        => { input-required({user_name: ask-form("What is your name?", "name", "string")}) }
+    }
 }

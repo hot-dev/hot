@@ -11,9 +11,9 @@ use crate::handlers::orgs::{
     OrgEnvResponse, OrgResponse, RotateApiKeyRequest, UpdateApiKeyRequest, UpdateOrgRequest,
 };
 use crate::handlers::{
-    CallPurgeResponse, CreateDomainRequest, CreateServiceKeyRequest, CreateSessionRequest,
-    DomainResponse, DomainVerifyResponse, EnvSseEvent, EventPublishedEvent, Limits,
-    OrgUsageResponse, PlanInfo, RevokeAllResponse, RevokeAllServiceKeysResponse, RunEvent,
+    CallPurgeResponse, CancelRunRequest, CreateDomainRequest, CreateServiceKeyRequest,
+    CreateSessionRequest, DomainResponse, DomainVerifyResponse, EnvSseEvent, EventPublishedEvent,
+    Limits, OrgUsageResponse, PlanInfo, RevokeAllResponse, RevokeAllServiceKeysResponse, RunEvent,
     ServiceKeyResponse, SessionResponse, StreamEvent, SubscribeWithEventRequest, TaskEvent,
     UsagePercent, UsageStats,
 };
@@ -101,6 +101,7 @@ struct BinaryUploadBody {
         list_runs_doc,
         get_run_stats_doc,
         get_run_doc,
+        cancel_run_doc,
         subscribe_to_run_doc,
         purge_run_calls_doc,
         get_task_doc,
@@ -551,6 +552,18 @@ fn get_run_stats_doc() {}
     responses((status = 200, description = "Run", body = ApiResponse<RunResponse>), (status = "default", description = "Error", body = ApiErrorResponse))
 )]
 fn get_run_doc() {}
+
+#[utoipa::path(
+    post,
+    path = "/v1/runs/{run_id}/cancel",
+    tag = "Runs",
+    description = "Ask for a run to stop (`run:<run_id>` with `update`). A running one stops shortly after, one that waits for its next retry at once.",
+    params(("run_id" = Uuid, Path, description = "Run UUID")),
+    request_body(content = CancelRunRequest, description = "Optional"),
+    security(("bearer_auth" = [])),
+    responses((status = 202, description = "The run as it is now", body = ApiResponse<RunResponse>), (status = 409, description = "The run has already ended", body = ApiErrorResponse), (status = "default", description = "Error", body = ApiErrorResponse))
+)]
+fn cancel_run_doc() {}
 
 #[utoipa::path(
     get,
