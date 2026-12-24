@@ -890,11 +890,6 @@ async fn webhook_handler_inner(
     }
 }
 
-/// Build an HTTP response from the Hot function's return value.
-///
-/// If the return value is an HttpResponse-shaped map (with status, and optionally headers/body),
-/// use those fields. Otherwise, wrap the raw result as a 200 JSON response.
-///
 /// On the shared API host, which is same-site with the app, a tenant's
 /// response can't set cookies, and a browser renders it sandboxed: no
 /// scripts, no form posts, no content sniffing. A custom domain is the
@@ -942,6 +937,33 @@ fn is_blocked_shared_host_header(name: &axum::http::HeaderName) -> bool {
         || s.starts_with("cross-origin-")
 }
 
+/// Whether a `Content-Type` is JSON, as the WHATWG MIME Sniffing standard
+/// defines it.
+fn is_json_content_type(value: &axum::http::HeaderValue) -> bool {
+    let value = String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase();
+    let essence = value.split(';').next().unwrap_or_default().trim();
+    matches!(essence, "application/json" | "text/json") || essence.ends_with("+json")
+}
+
+/// The bytes of a `Str` or `Bytes` body. Any other value has no form but JSON.
+fn text_or_bytes(body: &serde_json::Value) -> Option<Bytes> {
+    match body {
+        serde_json::Value::String(text) => Some(Bytes::from(text.clone())),
+        serde_json::Value::Object(_) => match serde_json::from_value(body.clone()) {
+            Ok(Val::Bytes(bytes)) => Some(Bytes::from(bytes.to_vec())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Build an HTTP response from the Hot function's return value.
+///
+/// If the return value is an HttpResponse-shaped map (with status, and optionally headers/body),
+/// use those fields. Otherwise, wrap the raw result as a 200 JSON response.
+///
+/// The body is JSON, unless it is text or bytes and the handler named another
+/// `Content-Type`: then it is sent as written.
 fn build_webhook_response(
     result: Option<serde_json::Value>,
     on_custom_domain: bool,
@@ -1010,19 +1032,9 @@ fn build_webhook_response(
 
         let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
 
-        // RFC 9110: 204 No Content and 304 Not Modified must not carry a body.
-        let mut response = if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
-        {
-            (status, axum::body::Body::empty()).into_response()
-        } else {
-            let body = map.get("body").cloned().unwrap_or(serde_json::Value::Null);
-            let mut resp = Json(body).into_response();
-            *resp.status_mut() = status;
-            resp
-        };
-
-        if let Some(serde_json::Value::Object(headers)) = map.get("headers") {
-            for (key, value) in headers {
+        let mut headers = HeaderMap::new();
+        if let Some(serde_json::Value::Object(named)) = map.get("headers") {
+            for (key, value) in named {
                 if let Some(v) = value.as_str()
                     && let (Ok(header_name), Ok(header_value)) = (
                         axum::http::HeaderName::from_str(key),
@@ -1035,10 +1047,29 @@ fn build_webhook_response(
                     if !on_custom_domain && is_blocked_shared_host_header(&header_name) {
                         continue;
                     }
-                    response.headers_mut().insert(header_name, header_value);
+                    headers.insert(header_name, header_value);
                 }
             }
         }
+
+        // RFC 9110: 204 No Content and 304 Not Modified must not carry a body.
+        let mut response = if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
+        {
+            axum::body::Body::empty().into_response()
+        } else {
+            let body = map.get("body").unwrap_or(&serde_json::Value::Null);
+            let as_written = headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .filter(|content_type| !is_json_content_type(content_type))
+                .and_then(|_| text_or_bytes(body));
+            match as_written {
+                Some(bytes) => bytes.into_response(),
+                None => Json(body).into_response(),
+            }
+        };
+        *response.status_mut() = status;
+        // Replaces the `Content-Type` that the body came with.
+        response.headers_mut().extend(headers);
         if !on_custom_domain {
             shared_host_response_headers(&mut response);
         }
@@ -1341,6 +1372,106 @@ mod tests {
             headers[axum::http::header::CONTENT_SECURITY_POLICY],
             "script-src *"
         );
+    }
+
+    #[tokio::test]
+    async fn a_content_type_that_is_not_json_sends_the_body_as_written() {
+        use serde_json::json;
+
+        async fn reply(
+            headers: serde_json::Value,
+            body: serde_json::Value,
+        ) -> (String, String, bool) {
+            let result = serde_json::json!({
+                "$type": "::hot::http/HttpResponse",
+                "$val": {"status": 200, "headers": headers, "body": body}
+            });
+            let response = build_webhook_response(Some(result), false).unwrap();
+            let headers = response.headers();
+            let content_type = headers["content-type"].to_str().unwrap().to_string();
+            let sandboxed = headers["content-security-policy"] == "sandbox"
+                && headers["x-content-type-options"] == "nosniff";
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            (content_type, body, sandboxed)
+        }
+        let page = "<p class=\"a\">1 \u{2264} 2</p>\n";
+        for (headers, body, expected) in [
+            // As written, whatever the header's case and parameters.
+            (json!({"Content-Type": "text/plain"}), json!("abc"), "abc"),
+            (
+                json!({"content-type": "text/html; charset=utf-8"}),
+                json!(page),
+                page,
+            ),
+            (
+                json!({"CONTENT-TYPE": "Text/XML"}),
+                json!("<Response/>"),
+                "<Response/>",
+            ),
+            (json!({"Content-Type": "text/csv"}), json!(""), ""),
+            (
+                json!({"Content-Type": "application/x-ndjson"}),
+                json!("{}\n{}"),
+                "{}\n{}",
+            ),
+            // Bytes, as a `Bytes` value arrives here.
+            (
+                json!({"Content-Type": "application/octet-stream"}),
+                json!({"$type": "::hot::type/Bytes", "$val": [104, 105]}),
+                "hi",
+            ),
+            // JSON, by default and by name.
+            (json!({}), json!("abc"), "\"abc\""),
+            (json!({"X-Other": "text/plain"}), json!("abc"), "\"abc\""),
+            (
+                json!({"Content-Type": "application/json"}),
+                json!("abc"),
+                "\"abc\"",
+            ),
+            (
+                json!({"Content-Type": "Application/JSON; charset=utf-8"}),
+                json!("a"),
+                "\"a\"",
+            ),
+            (
+                json!({"content-type": "application/problem+json"}),
+                json!("a"),
+                "\"a\"",
+            ),
+            (json!({"content-type": "text/json"}), json!("a"), "\"a\""),
+            // A header that can't be sent says nothing about the body.
+            (
+                json!({"Content-Type": "text/plain\n"}),
+                json!("abc"),
+                "\"abc\"",
+            ),
+            // Only text and bytes can be sent as they are.
+            (
+                json!({"Content-Type": "text/plain"}),
+                json!({"a": [1]}),
+                "{\"a\":[1]}",
+            ),
+            (
+                json!({"Content-Type": "text/plain"}),
+                json!([1, "a"]),
+                "[1,\"a\"]",
+            ),
+        ] {
+            let sent = headers
+                .as_object()
+                .unwrap()
+                .iter()
+                .find_map(|(name, value)| {
+                    let value = value.as_str().unwrap();
+                    (name.eq_ignore_ascii_case("content-type") && !value.contains('\n'))
+                        .then(|| value.to_string())
+                });
+            let (content_type, received, sandboxed) = reply(headers.clone(), body).await;
+            assert_eq!(received, expected, "{headers}");
+            assert_eq!(content_type, sent.unwrap_or("application/json".into()));
+            assert!(sandboxed, "{headers}");
+        }
     }
 
     #[tokio::test]

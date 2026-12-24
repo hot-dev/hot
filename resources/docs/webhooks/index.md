@@ -115,11 +115,29 @@ Return an `HttpResponse` to control the HTTP response sent back to the caller:
 HttpResponse type {
   status: Int,     // HTTP status code (200, 201, 404, etc.)
   headers: Map?,   // Response headers (optional)
-  body: Any?       // Response body (will be JSON-encoded, optional)
+  body: Any?       // Response body (JSON unless you say otherwise, optional)
 }
 ```
 
 Only `status` is required. Omit `headers` and `body` when not needed (e.g., a `204 No Content` response).
+
+The body is sent as JSON, so a `Str` arrives in quotes. To send text, HTML or
+XML as written, set its `Content-Type`:
+
+```hot
+on-visit
+meta {webhook: {service: "site", path: "/hello", method: "GET"}}
+fn (request: HttpRequest): HttpResponse {
+  HttpResponse({
+    status: 200,
+    headers: {Content-Type: "text/html; charset=utf-8"},
+    body: "<h1>Hello</h1>",
+  })
+}
+```
+
+This works for any `Content-Type` that isn't JSON, and for `Bytes` too, such as
+an image. Maps, lists and other values are always sent as JSON.
 
 On the shared API host, Hot drops any `Set-Cookie`,
 `Content-Security-Policy`, or `X-Content-Type-Options` header that an
@@ -132,7 +150,7 @@ passes your headers through unchanged.
 
 If your function returns a plain value (not an `HttpResponse`), Hot wraps it as a `200 OK` JSON response automatically.
 
-A plain map counts as a response when its `status` is an integer from 100 to 599: Hot then sends that status with the map's `body` and `headers`. Any other map is data and is returned whole, so `{status: "ok", count: 3}` arrives as written. To return data that has a numeric `status` field of its own, wrap it: `HttpResponse({status: 200, body: data})`.
+A plain map counts as a response when its `status` is an integer from 200 to 599: Hot then sends that status with the map's `body` and `headers`. Any other map is data and is returned whole, so `{status: "ok", count: 3}` arrives as written. To return data that has a numeric `status` field of its own, wrap it: `HttpResponse({status: 200, body: data})`.
 
 ```hot
 // These are equivalent:
