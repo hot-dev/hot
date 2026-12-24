@@ -206,26 +206,47 @@ def known_namespaces():
     return found
 
 
+def local_packages():
+    """Name -> (path, names of the packages it needs) for hot/pkg."""
+    found = {}
+    for manifest in sorted((repo_root / "hot/pkg").glob("*/pkg.hot")):
+        text = manifest.read_text()
+        name = re.search(r'^\s*name:\s*"([^"]+)"', text, re.MULTILINE)
+        if name:
+            needs = re.findall(r'^\s*"(hot\.dev/[^"]+)":', text, re.MULTILINE)
+            found[name.group(1)] = (str(manifest.parent.relative_to(repo_root)), needs)
+    return found
+
+
 def package_namespaces():
-    """Namespace -> (package name, path) for the other packages in hot/pkg.
+    """Namespace -> package name, for the other packages in hot/pkg.
 
     A block that names one of these namespaces gets that package as a
     dependency. They are kept out of NAMESPACES so that they don't change
     which alias, such as `::http`, has exactly one target."""
     found = {}
     loaded = {"hot/pkg/hot-std", *PACKAGES.values()}
-    for manifest in sorted((repo_root / "hot/pkg").glob("*/pkg.hot")):
-        root = str(manifest.parent.relative_to(repo_root))
+    for name, (root, _) in LOCAL_PACKAGES.items():
         if root in loaded:
             continue
-        name = re.search(r'^\s*name:\s*"([^"]+)"', manifest.read_text(), re.MULTILINE)
-        if not name:
-            continue
         for ns in declared_namespaces(root):
-            found.setdefault(ns, (name.group(1), root))
+            found.setdefault(ns, name)
     return found
 
 
+def with_dependencies(name):
+    """The path of a package and of all it needs. A version that a package
+    asks for may not be published yet."""
+    found, names = {}, [name]
+    while names:
+        name = names.pop()
+        if name in LOCAL_PACKAGES and name not in found:
+            found[name], needs = LOCAL_PACKAGES[name]
+            names += needs
+    return found
+
+
+LOCAL_PACKAGES = local_packages()
 NAMESPACES = known_namespaces()
 PACKAGE_NAMESPACES = package_namespaces()
 
@@ -351,9 +372,8 @@ class Block:
             if (target := alias_target(ns)) and ns not in self.aliases:
                 self.aliases[ns] = target
                 return True
-            if ns in PACKAGE_NAMESPACES and PACKAGE_NAMESPACES[ns][0] not in self.packages:
-                name, root = PACKAGE_NAMESPACES[ns]
-                self.packages[name] = root
+            if ns in PACKAGE_NAMESPACES and PACKAGE_NAMESPACES[ns] not in self.packages:
+                self.packages |= with_dependencies(PACKAGE_NAMESPACES[ns])
                 return True
             return False
         elif code == "unresolved-variable" and (m := UNRESOLVED_NAME.search(message)):
