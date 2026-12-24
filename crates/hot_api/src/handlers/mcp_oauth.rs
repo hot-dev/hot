@@ -107,10 +107,20 @@ fn all_scopes(settings: &[McpAuth]) -> Vec<String> {
     scopes
 }
 
+/// Whether the same tokens are for tools with either setting. They may still
+/// need different scopes.
+fn takes_same_tokens(a: &McpAuth, b: &McpAuth) -> bool {
+    match (a.oauth(), b.oauth()) {
+        (Some(a), Some(b)) => a.issuer == b.issuer && a.audience == b.audience,
+        _ => a == b,
+    }
+}
+
 /// A caller with an access token.
 pub(super) struct TokenCaller {
     pub token: AccessToken,
-    /// The settings that accept the token.
+    /// The settings that accept the token, without those that differ from one
+    /// of them only in their scopes.
     accepted: Vec<McpAuth>,
 }
 
@@ -120,15 +130,10 @@ impl TokenCaller {
         match auth {
             McpAuth::None => true,
             McpAuth::Required => false,
-            McpAuth::Hot => self.accepted.contains(auth),
-            McpAuth::OAuth(oauth) => {
-                self.accepted
-                    .iter()
-                    .filter_map(McpAuth::oauth)
-                    .any(|accepted| {
-                        accepted.issuer == oauth.issuer && accepted.audience == oauth.audience
-                    })
-            }
+            McpAuth::Hot | McpAuth::OAuth(_) => self
+                .accepted
+                .iter()
+                .any(|accepted| takes_same_tokens(accepted, auth)),
         }
     }
 }
@@ -162,9 +167,13 @@ async fn verify_hot_token(
         .map_err(unavailable)?
         .filter(|access| access.runtime_allowed)
         .ok_or(INVALID)?;
-    let user = User::get_user(&db, &grant.user_id)
-        .await
-        .map_err(unavailable)?;
+    let user =
+        User::get_user(&db, &grant.user_id)
+            .await
+            .map_err(|error| match error.is_not_found() {
+                true => INVALID,
+                false => unavailable(error),
+            })?;
     if let Err(error) = grant.touch(&db).await {
         tracing::warn!("Failed to record the use of an access token: {error}");
     }
@@ -202,7 +211,11 @@ async fn verify(
     let issuer = issuer::unverified_issuer(token);
     let mut verified: Option<TokenCaller> = None;
     let mut failure = TokenError::Invalid("The access token is not from an accepted issuer");
-    for setting in settings {
+    for (index, setting) in settings.iter().enumerate() {
+        let is_checked = |earlier: &McpAuth| takes_same_tokens(earlier, setting);
+        if settings[..index].iter().any(is_checked) {
+            continue;
+        }
         let result = match setting {
             McpAuth::Hot if OAuthGrant::is_access_token(token) => {
                 verify_hot_token(db, ctx, conf, token).await
@@ -232,11 +245,15 @@ async fn verify(
         return Ok(verified);
     }
     Err(match failure {
-        TokenError::Invalid(message) => challenged(
-            StatusCode::UNAUTHORIZED,
-            message,
-            resource.challenge(Some(("invalid_token", message)), &all_scopes(settings)),
-        ),
+        TokenError::Invalid(message) => {
+            let challenge = if settings.is_empty() {
+                // Such a service has no metadata to point at.
+                bearer_challenge(&[("error", "invalid_token"), ("error_description", message)])
+            } else {
+                resource.challenge(Some(("invalid_token", message)), &all_scopes(settings))
+            };
+            challenged(StatusCode::UNAUTHORIZED, message, challenge)
+        }
         TokenError::Unavailable(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ApiErrorResponse::new(
@@ -787,6 +804,8 @@ mod tests {
             call(&ctx, bearer_header(&token), "get-alerts").await,
         ] {
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+            // It has no metadata to point at.
+            assert!(!reply.challenge.contains("resource_metadata"));
         }
     }
 

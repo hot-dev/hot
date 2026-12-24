@@ -7,7 +7,7 @@
 
 use crate::auth::Session;
 use crate::handlers::error_page_with;
-use crate::oauth_clients::{self, Client, ClientMetadata, redirect_uri_matches};
+use crate::oauth_clients::{self, Client, ClientMetadata, is_local, redirect_uri_matches};
 use crate::rate_limit;
 use crate::templates::{AccountApps, OAuthConsent, PrivatePageContext, PublicPageContext};
 use askama::Template;
@@ -20,8 +20,10 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use hot::db::env::EnvError;
 use hot::db::mcp_tool::McpTool;
 use hot::db::oauth::{GrantError, NewGrant, OAuthClient, OAuthGrant, Tokens};
+use hot::db::org::OrgError;
 use hot::db::{BootstrapOperation, DatabasePool, DatabaseScope, Env, Org};
 use hot::mcp_auth::McpAuth;
 use hot::val::Val;
@@ -123,6 +125,24 @@ fn redirect_back(
     Redirect::to(url.as_str()).into_response()
 }
 
+/// `None` for an environment that isn't there. A failed lookup is an error.
+fn found_env(env: Result<Env, EnvError>) -> Result<Option<Env>, sqlx::Error> {
+    match env {
+        Ok(env) => Ok(Some(env)),
+        Err(EnvError::NotFound | EnvError::Database(sqlx::Error::RowNotFound)) => Ok(None),
+        Err(EnvError::Database(error)) => Err(error),
+    }
+}
+
+/// The same for an organization.
+fn found_org(org: Result<Org, OrgError>) -> Result<Option<Org>, sqlx::Error> {
+    match org {
+        Ok(org) => Ok(Some(org)),
+        Err(OrgError::Database(error)) if !matches!(error, sqlx::Error::RowNotFound) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The MCP service at a URL: `/mcp/{org}/{env}/{service}` on the API, or also
 /// `/mcp/{service}` on a custom domain.
 async fn find_service(
@@ -158,19 +178,20 @@ async fn find_service(
     let segments: Vec<&str> = path.split('/').collect();
     let (org, env, name) = match (segments.as_slice(), &domain) {
         (["mcp", name], Some(domain)) => {
-            let Ok(env) = Env::get_env(&db, &domain.env_id).await else {
+            let Some(env) = found_env(Env::get_env(&db, &domain.env_id).await)? else {
                 return Ok(None);
             };
-            let Ok(org) = Org::get_org(&db, &env.org_id).await else {
+            let Some(org) = found_org(Org::get_org(&db, &env.org_id).await)? else {
                 return Ok(None);
             };
             (org, env, *name)
         }
         (["mcp", org, env, name], _) => {
-            let Ok(org) = Org::get_org_by_slug(&db, org).await else {
+            let Some(org) = found_org(Org::get_org_by_slug(&db, org).await)? else {
                 return Ok(None);
             };
-            let Ok(env) = Env::get_env_by_org_and_name(&db, &org.org_id, env).await else {
+            let env = Env::get_env_by_org_and_name(&db, &org.org_id, env).await;
+            let Some(env) = found_env(env)? else {
                 return Ok(None);
             };
             if domain.is_some_and(|domain| domain.env_id != env.env_id) {
@@ -324,6 +345,17 @@ fn refused(session: &Session, refusal: Refusal) -> Response {
     }
 }
 
+/// Also for a parameter sent twice, which OAuth forbids.
+fn unreadable(session: &Session) -> Response {
+    refused(
+        session,
+        Refusal::Page(
+            StatusCode::BAD_REQUEST,
+            "The app sent a request that can't be read.".to_string(),
+        ),
+    )
+}
+
 fn too_many_requests(session: &Session) -> Response {
     refused(
         session,
@@ -342,14 +374,7 @@ pub async fn authorize_handler(
     params: Result<Query<AuthorizeParams>, QueryRejection>,
 ) -> Response {
     let Ok(Query(params)) = params else {
-        // Also a parameter sent twice, which OAuth forbids.
-        return refused(
-            &session,
-            Refusal::Page(
-                StatusCode::BAD_REQUEST,
-                "The app sent a request that can't be read.".to_string(),
-            ),
-        );
+        return unreadable(&session);
     };
     if rate_limit::check_oauth_authorize(&conf, &session.user.user_id).is_err() {
         return too_many_requests(&session);
@@ -367,7 +392,7 @@ pub async fn authorize_handler(
         page_context: PublicPageContext::new_with_conf("oauth", &conf),
         client_name: &request.client.name,
         published_by: request.client.published_by.as_deref(),
-        is_local_only: request.client.is_local_only(),
+        stays_local: is_local(&request.redirect_uri),
         redirect_host: &redirect_host,
         org_name: &request.service.org.name,
         env_name: &request.service.env.name,
@@ -394,8 +419,11 @@ pub async fn authorize_post_handler(
     State(db): State<Arc<DatabasePool>>,
     Extension(conf): Extension<Val>,
     Extension(session): Extension<Session>,
-    Form(params): Form<AuthorizeParams>,
+    params: Result<Form<AuthorizeParams>, FormRejection>,
 ) -> Response {
+    let Ok(Form(params)) = params else {
+        return unreadable(&session);
+    };
     if rate_limit::check_oauth_authorize(&conf, &session.user.user_id).is_err() {
         return too_many_requests(&session);
     }
@@ -444,12 +472,18 @@ pub async fn authorize_post_handler(
             );
         }
     };
-    if let Ok(client_id) = Uuid::try_parse(&request.client.id)
-        && let Err(error) = OAuthClient::touch(&auth_db, &client_id).await
+    touch_client(&auth_db, &request.client.id).await;
+    redirect_back(&conf, &request.redirect_uri, state, &[("code", &code)])
+}
+
+/// Keep the registration of a client that is in use. One with a published
+/// document has none.
+async fn touch_client(auth_db: &DatabasePool, client_id: &str) {
+    if let Ok(client_id) = Uuid::try_parse(client_id)
+        && let Err(error) = OAuthClient::touch(auth_db, &client_id).await
     {
         tracing::warn!("Failed to record the use of an OAuth client: {error}");
     }
-    redirect_back(&conf, &request.redirect_uri, state, &[("code", &code)])
 }
 
 // ============================================================================
@@ -561,7 +595,9 @@ async fn refresh(
     if !access.is_some_and(|access| access.runtime_allowed) {
         return Err(GrantError::Invalid("The user no longer has access"));
     }
-    OAuthGrant::refresh(auth_db, token, client_id, resource).await
+    let tokens = OAuthGrant::refresh(auth_db, token, client_id, resource).await?;
+    touch_client(auth_db, client_id).await;
+    Ok(tokens)
 }
 
 fn token_response(tokens: Tokens) -> Response {

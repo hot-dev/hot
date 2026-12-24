@@ -228,7 +228,13 @@ pub async fn subscribe_to_stream(
                 )
             })?;
 
-    let feed = open_feed(stream_pubsub.as_deref(), env_id, stream_id, &headers).await;
+    let feed = open_feed(
+        stream_pubsub.as_deref(),
+        env_id,
+        stream_id,
+        last_event_id(&headers),
+    )
+    .await;
 
     // Create the SSE stream with push from Redis Streams + poll fallback for run status
     let stream_scope = crate::auth::runtime_database_scope(&db, auth.env_id())
@@ -306,9 +312,8 @@ async fn open_feed(
     pubsub: Option<&StreamPubSub>,
     env_id: Uuid,
     stream_id: Uuid,
-    headers: &HeaderMap,
+    position: Option<&str>,
 ) -> PushFeed {
-    let position = last_event_id(headers);
     let opened = match (pubsub, position) {
         (None, _) => None,
         (Some(pubsub), None) => Some(
@@ -389,6 +394,15 @@ impl RunEnd {
 /// cannot judge yet (see `StreamSubscription::held_data`).
 const MAX_HELD_DATA_RUNS: usize = 64;
 const MAX_HELD_DATA_PER_RUN: usize = 1024;
+/// How long the held data of one run keeps event IDs from being sent. A run's
+/// row comes within moments, or never.
+const HELD_DATA_GRACE: Duration = Duration::from_secs(30);
+
+/// `stream:data` of a run that has no row yet.
+struct HeldData {
+    since: Instant,
+    events: Vec<SseEvent>,
+}
 
 /// What one SSE stream subscription has told its client.
 ///
@@ -413,7 +427,7 @@ struct StreamSubscription {
     /// `stream:data` of runs the project filter cannot judge yet, because
     /// their row is not visible: sent once the run is announced, dropped if
     /// the filter rejects it. Bounded by `MAX_HELD_DATA_*`.
-    held_data: ahash::AHashMap<Uuid, Vec<SseEvent>>,
+    held_data: ahash::AHashMap<Uuid, HeldData>,
     /// When the poll first saw each run's end, while pub/sub is delivering.
     polled_ends: ahash::AHashMap<Uuid, Instant>,
     task_versions: ahash::AHashMap<Uuid, TaskVersion>,
@@ -514,7 +528,7 @@ impl StreamSubscription {
             out.push(event);
         }
         if let Some(held) = self.held_data.remove(&run.run_id) {
-            out.extend(held);
+            out.extend(held.events);
         }
     }
 
@@ -525,10 +539,21 @@ impl StreamSubscription {
         if !self.held_data.contains_key(&run_id) && self.held_data.len() >= MAX_HELD_DATA_RUNS {
             return;
         }
-        let held = self.held_data.entry(run_id).or_default();
-        if held.len() < MAX_HELD_DATA_PER_RUN {
-            held.push(event);
+        let held = self.held_data.entry(run_id).or_insert_with(|| HeldData {
+            since: Instant::now(),
+            events: Vec::new(),
+        });
+        if held.events.len() < MAX_HELD_DATA_PER_RUN {
+            held.events.push(event);
         }
+    }
+
+    /// Whether the client is owed data that it may still get, so that no event
+    /// ID may say that it has everything.
+    fn owes_data(&self) -> bool {
+        self.held_data
+            .values()
+            .any(|held| held.since.elapsed() < HELD_DATA_GRACE)
     }
 
     async fn end(&mut self, run: &Run, end: RunEnd, out: &mut Vec<SseEvent>) {
@@ -754,7 +779,7 @@ async fn next_pushed(subscriber: &mut Option<Box<dyn StreamSubscriber>>) -> Stre
 /// An event ID says that the client has everything pushed up to there. So the
 /// first event carries where the subscription starts, and of the events one
 /// push turns into only the last carries its position. While data is held
-/// back, none does.
+/// back, none does, up to `HELD_DATA_GRACE`.
 ///
 /// The poll runs on its own interval. It used to be a fresh sleep raced
 /// against each pushed event, so steady `stream:data` kept resetting it and
@@ -799,7 +824,7 @@ fn subscription_events(
                 next = next_pushed(&mut subscriber) => match next {
                     StreamNext::Event(event) => {
                         subscription.pushed(event, &mut out).await;
-                        if subscription.held_data.is_empty() {
+                        if !subscription.owes_data() {
                             position = subscriber.as_ref().and_then(|s| s.position());
                         }
                     }
@@ -961,11 +986,14 @@ pub async fn subscribe_with_event(
     publish.stream_id = Some(stream_id);
 
     // Step 2: If stream_id was provided, verify it belongs to this principal's environment
-    if names_stream {
+    let mut position = last_event_id(&headers);
+    if names_stream || position.is_some() {
         match lookup_stream_for_env(&db, &stream_id, env_id).await? {
             StreamLookup::Found(_) => {}
             StreamLookup::Missing => {
                 // If the stream doesn't exist yet, that's OK - we'll create it below.
+                // The client can't have missed anything on it.
+                position = None;
             }
             StreamLookup::WrongEnv => return Err(stream_not_found()),
         }
@@ -1034,7 +1062,7 @@ pub async fn subscribe_with_event(
 
     // Step 4: Subscribe to pub/sub BEFORE publishing the event
     // This is the key to eliminating race conditions
-    let feed = open_feed(stream_pubsub.as_deref(), env_id, stream_id, &headers).await;
+    let feed = open_feed(stream_pubsub.as_deref(), env_id, stream_id, position).await;
 
     // Step 5: NOW publish the event - subscriber is ready to receive all events
     let published = publish_event_internal(
@@ -1122,6 +1150,14 @@ mod tests {
         }
         assert!(out.is_empty());
 
+        // Meanwhile no event ID may say that the client has everything, but
+        // not for longer than a row takes to appear.
+        assert!(subscription.owes_data());
+        for held in subscription.held_data.values_mut() {
+            held.since = held.since.checked_sub(HELD_DATA_GRACE).unwrap();
+        }
+        assert!(!subscription.owes_data());
+
         // The filter's project: `run:start`, then the held data in order.
         let mut late = Run::get_run(&db, &data.run_id).await.unwrap();
         late.run_id = wanted;
@@ -1157,7 +1193,10 @@ mod tests {
         for _ in 0..MAX_HELD_DATA_PER_RUN + 10 {
             subscription.hold_data(run_id, SseEvent::default());
         }
-        assert_eq!(subscription.held_data[&run_id].len(), MAX_HELD_DATA_PER_RUN);
+        assert_eq!(
+            subscription.held_data[&run_id].events.len(),
+            MAX_HELD_DATA_PER_RUN
+        );
         for _ in 0..MAX_HELD_DATA_RUNS + 10 {
             subscription.hold_data(Uuid::now_v7(), SseEvent::default());
         }

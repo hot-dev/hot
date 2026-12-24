@@ -1076,10 +1076,12 @@ impl MissingCapabilities {
         let declared = declared.get(capability).filter(|value| value.is_object());
         let supported = match (capability, feature) {
             // `elicitation: {}` is form mode; naming a mode limits it to those named.
-            ("elicitation", Some("form")) => declared.is_some_and(|elicitation| {
-                elicitation.get("form").is_some_and(JsonValue::is_object)
-                    || elicitation.get("url").is_none()
-            }),
+            ("elicitation", Some("form")) => {
+                declared.is_some_and(|elicitation| match elicitation.get("form") {
+                    Some(form) => form.is_object(),
+                    None => elicitation.get("url").is_none(),
+                })
+            }
             (_, Some(feature)) => declared
                 .and_then(|capability| capability.get(feature))
                 .is_some_and(JsonValue::is_object),
@@ -1384,6 +1386,50 @@ fn mcp_http_sse_message_semaphore() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
+/// Why a request can't use an MCP route.
+pub(super) enum RouteError {
+    /// The Hot credential has no access to the service.
+    NoAccess,
+    Other(StatusCode, Json<ApiErrorResponse>),
+}
+
+impl From<(StatusCode, Json<ApiErrorResponse>)> for RouteError {
+    fn from((status, body): (StatusCode, Json<ApiErrorResponse>)) -> Self {
+        Self::Other(status, body)
+    }
+}
+
+impl From<RouteError> for (StatusCode, Json<ApiErrorResponse>) {
+    fn from(error: RouteError) -> Self {
+        match error {
+            RouteError::NoAccess => (
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorResponse::new("forbidden", NO_SERVICE_ACCESS)),
+            ),
+            RouteError::Other(status, body) => (status, body),
+        }
+    }
+}
+
+impl IntoResponse for RouteError {
+    fn into_response(self) -> axum::response::Response {
+        let no_access = matches!(self, Self::NoAccess);
+        let mut response = <(StatusCode, Json<ApiErrorResponse>)>::from(self).into_response();
+        if no_access {
+            let challenge = crate::auth::bearer_challenge(&[
+                ("error", "insufficient_scope"),
+                ("error_description", NO_SERVICE_ACCESS),
+            ]);
+            response
+                .headers_mut()
+                .insert(axum::http::header::WWW_AUTHENTICATE, challenge);
+        }
+        response
+    }
+}
+
+const NO_SERVICE_ACCESS: &str = "Credentials do not have MCP access to this service";
+
 /// Resolved context for an MCP request, including optional authentication.
 #[derive(Clone)]
 pub(super) struct McpContext {
@@ -1443,7 +1489,7 @@ async fn resolve_mcp_context(
     org_slug: &str,
     env_name: &str,
     service: String,
-) -> Result<McpContext, (StatusCode, Json<ApiErrorResponse>)> {
+) -> Result<McpContext, RouteError> {
     // Always resolve org and env from the URL
     let org = Org::get_org_by_slug(db, org_slug).await.map_err(|_| {
         (
@@ -1476,19 +1522,14 @@ async fn resolve_mcp_context(
                     "forbidden",
                     "Credentials do not belong to this environment",
                 )),
-            ));
+            )
+                .into());
         }
 
         // A grant on one tool reaches the service too (including wildcards like
         // `mcp:weather-*`); `tools/call` then checks the specific tool called.
         if !auth_ctx.has_mcp_service_access(&service) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Credentials do not have MCP access to this service",
-                )),
-            ));
+            return Err(RouteError::NoAccess);
         }
     }
 
@@ -1512,7 +1553,7 @@ async fn resolve_mcp_context_from_domain(
     auth: Option<(AuthContext, hot::db::api_key::ApiKey)>,
     resolved: &crate::domain_resolver::ResolvedDomain,
     service: String,
-) -> Result<McpContext, (StatusCode, Json<ApiErrorResponse>)> {
+) -> Result<McpContext, RouteError> {
     let org = Org::get_org(db, &resolved.org_id).await.map_err(|_| {
         (
             StatusCode::NOT_FOUND,
@@ -1537,19 +1578,14 @@ async fn resolve_mcp_context_from_domain(
                     "forbidden",
                     "Credentials do not belong to this environment",
                 )),
-            ));
+            )
+                .into());
         }
 
         // A grant on one tool reaches the service too (including wildcards like
         // `mcp:weather-*`); `tools/call` then checks the specific tool called.
         if !auth_ctx.has_mcp_service_access(&service) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ApiErrorResponse::new(
-                    "forbidden",
-                    "Credentials do not have MCP access to this service",
-                )),
-            ));
+            return Err(RouteError::NoAccess);
         }
     }
 
@@ -1750,7 +1786,7 @@ impl McpRouteSource {
         self,
         db: &hot::db::DatabasePool,
         auth: Option<(AuthContext, hot::db::api_key::ApiKey)>,
-    ) -> Result<McpContext, (StatusCode, Json<ApiErrorResponse>)> {
+    ) -> Result<McpContext, RouteError> {
         let routing_db = db.with_scope(hot::db::DatabaseScope::Bootstrap(
             hot::db::BootstrapOperation::Routing,
         ));
@@ -1772,7 +1808,8 @@ impl McpRouteSource {
                             "forbidden",
                             "MCP route does not belong to this custom domain",
                         )),
-                    ));
+                    )
+                        .into());
                 }
                 McpContext {
                     custom_domain: resolved.map(|domain| domain.domain),
@@ -1947,9 +1984,25 @@ async fn mcp_handler_inner(
             let token = crate::auth::bearer_token(headers);
             if token.is_none_or(crate::oauth::is_access_token)
                 && let Ok(ctx) = source.resolve(db, None).await
-                && let Err(response) = mcp_service_caller(db, conf, &ctx, token).await
             {
-                return Ok(response);
+                let scoped_db = db.with_scope(hot::db::DatabaseScope::Environment {
+                    org_id: ctx.org.org_id,
+                    env_id: ctx.env.env_id,
+                });
+                if let Err(exceeded) = rate_limit::check_org_rate_limit(
+                    &scoped_db,
+                    conf,
+                    &ctx.org.org_id,
+                    PublicRateLimitMode::from_conf(conf),
+                    "mcp-initialize",
+                )
+                .await
+                {
+                    return Ok(rate_limit::rate_limit_response(exceeded));
+                }
+                if let Err(response) = mcp_service_caller(&scoped_db, conf, &ctx, token).await {
+                    return Ok(response);
+                }
             }
             let client_version = request
                 .params
@@ -1965,7 +2018,10 @@ async fn mcp_handler_inner(
         }
         "server/discover" if protocol.is_modern() => {
             let (auth, token) = read_credential(db, headers).await?;
-            let ctx = source.resolve(db, auth).await?;
+            let ctx = match source.resolve(db, auth).await {
+                Ok(ctx) => ctx,
+                Err(error) => return Ok(error.into_response()),
+            };
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
                 org_id: ctx.org.org_id,
                 env_id: ctx.env.env_id,
@@ -1989,7 +2045,10 @@ async fn mcp_handler_inner(
         }
         "tools/list" => {
             let (auth, token) = read_credential(db, headers).await?;
-            let ctx = source.resolve(db, auth).await?;
+            let ctx = match source.resolve(db, auth).await {
+                Ok(ctx) => ctx,
+                Err(error) => return Ok(error.into_response()),
+            };
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
                 org_id: ctx.org.org_id,
                 env_id: ctx.env.env_id,
@@ -2016,7 +2075,10 @@ async fn mcp_handler_inner(
             if method == "tools/call" || (protocol.is_modern() && mcp_tasks::is_method(method)) =>
         {
             let (auth, token) = read_credential(db, headers).await?;
-            let ctx = source.resolve(db, auth).await?;
+            let ctx = match source.resolve(db, auth).await {
+                Ok(ctx) => ctx,
+                Err(error) => return Ok(error.into_response()),
+            };
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
                 org_id: ctx.org.org_id,
                 env_id: ctx.env.env_id,
@@ -2438,16 +2500,19 @@ pub(super) async fn find_tool(
 pub(super) struct StartedCall {
     run_id: Uuid,
     inflight_guard: Option<rate_limit::InFlightGuard>,
-    subscriber: Box<dyn hot::stream::StreamSubscriber>,
+    /// Hears how the call goes, when the caller listens.
+    subscriber: Option<Box<dyn hot::stream::StreamSubscriber>>,
 }
 
-/// Send a tool call to the workers, as event `event_id`.
+/// Send a tool call to the workers, as event `event_id`. `listen` subscribes
+/// to its stream before it can start.
 pub(super) async fn start_tool_call(
     call: &CallContext<'_>,
     id: &Option<JsonValue>,
     access: &ToolAccess,
     call_params: &ToolsCallParams,
     event_id: Uuid,
+    listen: bool,
 ) -> Result<StartedCall, axum::response::Response> {
     let CallContext {
         db,
@@ -2668,10 +2733,11 @@ pub(super) async fn start_tool_call(
     // so would be less affected, but subscribing first is correct for both.
     use hot::stream::StreamSubscriberFactory;
 
-    let subscriber = stream_pubsub
-        .subscribe_in_env(ctx.env.env_id, stream_id)
-        .await
-        .map_err(|e| {
+    let subscriber = if listen {
+        let subscribed = stream_pubsub
+            .subscribe_in_env(ctx.env.env_id, stream_id)
+            .await;
+        Some(subscribed.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ApiErrorResponse::internal_error(&format!(
@@ -2680,7 +2746,10 @@ pub(super) async fn start_tool_call(
                 ))),
             )
                 .into_response()
-        })?;
+        })?)
+    } else {
+        None
+    };
 
     // Now enqueue the message (subscriber is already listening)
     use hot::queue::Queue;
@@ -2979,7 +3048,17 @@ async fn handle_tools_call_streaming(
     let event_id = Uuid::now_v7();
     let task_after = task_mode.wait().filter(|_| protocol.supports_tasks());
     let task = mcp_tasks::new_task(&call, &access, &call_params, event_id);
-    let started = match start_tool_call(&call, &id, &access, &call_params, event_id).await {
+    // A call that is a task from the start is stored as one before it can end.
+    let is_task = task_after == Some(std::time::Duration::ZERO)
+        && match task.insert(db).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!("Failed to create an MCP task: {error}");
+                false
+            }
+        };
+    let listen = !is_task;
+    let started = match start_tool_call(&call, &id, &access, &call_params, event_id, listen).await {
         Ok(started) => started,
         Err(response) => return Ok(response),
     };
@@ -3001,6 +3080,10 @@ async fn handle_tools_call_streaming(
         inflight_guard,
         subscriber,
     } = started;
+    let Some(mut subscriber) = subscriber else {
+        let created = mcp_tasks::created(&task);
+        return Ok(Json(JsonRpcResponse::success(id, created)).into_response());
+    };
     let ToolAccess {
         tool,
         guard_permissions,
@@ -3040,7 +3123,6 @@ async fn handle_tools_call_streaming(
         let mut cancel_on_drop = cancel_on_drop;
         let deadline = tokio::time::Instant::now()
             + tokio::time::Duration::from_secs(timeout_seconds);
-        let mut subscriber = subscriber;
         let mut timed_out = false;
         let mut last_progress = None;
         let mut becomes_task_at = task_after
@@ -4708,6 +4790,30 @@ pub(super) mod tests {
             panic!("expected missing capabilities, got {error:?}");
         };
         assert_eq!(required, json!({"elicitation": {"form": {}}, "roots": {}}));
+    }
+
+    #[test]
+    fn a_form_capability_is_an_object() {
+        let missing = |elicitation: JsonValue| {
+            let mut missing = MissingCapabilities::default();
+            let declared = json!({"elicitation": elicitation});
+            missing.require(&declared, "elicitation", Some("form"));
+            !missing.names.is_empty()
+        };
+        for form in [
+            json!({}),
+            json!({"form": {}}),
+            json!({"form": {}, "url": {}}),
+        ] {
+            assert!(!missing(form.clone()), "{form}");
+        }
+        for other in [
+            json!({"url": {}}),
+            json!({"form": false}),
+            json!({"form": null}),
+        ] {
+            assert!(missing(other.clone()), "{other}");
+        }
     }
 
     #[test]
@@ -6842,8 +6948,7 @@ pub(super) mod tests {
             Json(make_jsonrpc("tools/list", None)),
         )
         .await;
-        let (status, _) = result.unwrap_err();
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(result.unwrap().status(), StatusCode::NOT_FOUND);
     }
 
     // --- Authenticated request with wrong org returns 403 ---
@@ -6885,12 +6990,81 @@ pub(super) mod tests {
             Json(make_jsonrpc("tools/list", None)),
         )
         .await;
-        let (status, _) = result.unwrap_err();
+        let response = result.unwrap();
+        // Another scope would not help here.
+        assert!(!response.headers().contains_key("www-authenticate"));
         assert_eq!(
-            status,
+            response.status(),
             StatusCode::FORBIDDEN,
             "Credentials for org 'local' used against org 'other-org' should be forbidden"
         );
+    }
+
+    #[tokio::test]
+    async fn a_key_for_another_service_is_told_its_scope_is_missing() {
+        let ctx = make_auth_test_context().await;
+        let db = &ctx.state.0;
+        let user = hot::db::user::User::get_default_user(db).await.unwrap();
+        let org = hot::db::org::Org::get_org_by_slug(db, &ctx.org_slug)
+            .await
+            .unwrap();
+        let env = hot::db::Env::get_env_by_org_and_name(db, &org.org_id, &ctx.env_name)
+            .await
+            .unwrap();
+        let key_id = Uuid::now_v7();
+        let (token, hash) = ApiKey::generate_api_key(&key_id).unwrap();
+        ApiKey::insert_api_key(
+            db,
+            &key_id,
+            &env.env_id,
+            "billing",
+            &serde_json::from_str(&hash).unwrap(),
+            &user.user_id,
+            &json!({"mcp:billing": ["*"]}),
+        )
+        .await
+        .unwrap();
+        let call = json!({"name": "get-alerts", "arguments": {}});
+        for (method, params) in [("tools/list", None), ("tools/call", Some(call))] {
+            let request = make_jsonrpc(method, params);
+            let response = call_mcp(&ctx, bearer_header(&token), request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+            let challenge = response.headers()["www-authenticate"].to_str().unwrap();
+            assert!(challenge.contains("error=\"insufficient_scope\""));
+        }
+    }
+
+    /// A client that knows tasks, and a tool that is always one.
+    #[tokio::test]
+    async fn a_call_that_is_a_task_from_the_start_is_answered_at_once() {
+        let ctx = make_auth_test_context().await;
+        let db = &ctx.state.0;
+        let org = hot::db::org::Org::get_org_by_slug(db, &ctx.org_slug)
+            .await
+            .unwrap();
+        let env = hot::db::Env::get_env_by_org_and_name(db, &org.org_id, &ctx.env_name)
+            .await
+            .unwrap();
+        let tools = McpTool::get_mcp_tools_by_env_and_service(db, &env.env_id, &ctx.service);
+        let build_id = tools.await.unwrap()[0].build_id;
+        let tool = serde_json::from_value(json!({
+            "ns": "::weather", "var": "report", "name": "report", "auth_mode": "none",
+            "meta": {"mcp": {"service": "weather", "auth": "none", "task": true}},
+        }))
+        .unwrap();
+        McpTool::insert_mcp_tool_from_val(db, &build_id, &ctx.service, &tool)
+            .await
+            .unwrap();
+        let mut request = modern_request("tools/call", json!({"name": "report", "arguments": {}}));
+        let capabilities = json!({"extensions": {(TASKS_EXTENSION): {}}});
+        request.params.as_mut().unwrap()["_meta"][META_CLIENT_CAPABILITIES] = capabilities;
+        let headers = modern_headers("tools/call", Some("report"));
+        let response = call_mcp(&ctx, headers, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = response_json(response).await;
+        assert_eq!(body["result"]["resultType"], "task", "{body}");
+        assert_eq!(body["result"]["status"], "working");
     }
 
     // --- HTTP+SSE requires auth ---

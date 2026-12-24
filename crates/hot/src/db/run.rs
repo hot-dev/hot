@@ -156,6 +156,14 @@ impl EarlierDelivery {
     }
 }
 
+/// The result of a run cancelled for `reason`.
+fn cancellation(reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "$type": "::hot::run/Cancellation",
+        "$val": {"msg": reason, "data": null}
+    })
+}
+
 /// The row of an event handler run the worker writes itself, before or in
 /// place of the run's own `run:start` (see [`Run::record_unstarted_run`] and
 /// [`Run::open_event_run`]).
@@ -2305,19 +2313,38 @@ impl Run {
         error_message: &str,
         held: bool,
     ) -> Result<(), RunError> {
-        let now = Utc::now();
-        let result_val = serde_json::json!({
+        let status = if held {
+            RunStatus::PendingRetry
+        } else {
+            RunStatus::Failed
+        };
+        let result = serde_json::json!({
             "$type": "::hot::run/Failure",
             "$val": {
                 "msg": error_message,
                 "err": serde_json::Value::Null
             }
         });
-        let (status, stop_time) = if held {
-            (RunStatus::PendingRetry, None)
-        } else {
-            (RunStatus::Failed, Some(now))
-        };
+        Self::record_unstarted(db, run, status, result).await
+    }
+
+    /// Record a run somebody cancelled before any of its code ran.
+    pub async fn record_cancelled_before_start(
+        db: &crate::db::DatabasePool,
+        run: &UnstartedRun,
+        reason: &str,
+    ) -> Result<(), RunError> {
+        Self::record_unstarted(db, run, RunStatus::Cancelled, cancellation(reason)).await
+    }
+
+    async fn record_unstarted(
+        db: &crate::db::DatabasePool,
+        run: &UnstartedRun,
+        status: RunStatus,
+        result_val: serde_json::Value,
+    ) -> Result<(), RunError> {
+        let now = Utc::now();
+        let stop_time = (status != RunStatus::PendingRetry).then_some(now);
 
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
@@ -4165,17 +4192,6 @@ impl Run {
         }
     }
 
-    /// Record a run somebody cancelled before any of its code ran.
-    pub async fn record_cancelled_before_start(
-        db: &crate::db::DatabasePool,
-        run: &UnstartedRun,
-        reason: &str,
-    ) -> Result<(), RunError> {
-        Self::record_unstarted_run(db, run, reason, false).await?;
-        Self::set_cancelled(db, &run.run_id, RunStatus::Failed, reason).await?;
-        Ok(())
-    }
-
     /// Cancel a failed run whose retry is due later. Returns whether it was
     /// still waiting for one.
     pub async fn cancel_pending_retry(
@@ -4183,19 +4199,7 @@ impl Run {
         run_id: &Uuid,
         reason: &str,
     ) -> Result<bool, RunError> {
-        Self::set_cancelled(db, run_id, RunStatus::PendingRetry, reason).await
-    }
-
-    async fn set_cancelled(
-        db: &crate::db::DatabasePool,
-        run_id: &Uuid,
-        from: RunStatus,
-        reason: &str,
-    ) -> Result<bool, RunError> {
-        let result = serde_json::json!({
-            "$type": "::hot::run/Cancellation",
-            "$val": {"msg": reason, "data": null}
-        });
+        let result = cancellation(reason);
         let query =
             "UPDATE run SET status_id = $1, stop_time = $2, next_retry_at = NULL, result = $3
              WHERE run_id = $4 AND status_id = $5";
@@ -4205,7 +4209,7 @@ impl Run {
                 .bind(Utc::now())
                 .bind(&result)
                 .bind(run_id)
-                .bind(from.as_id())
+                .bind(RunStatus::PendingRetry.as_id())
                 .execute(pool)
                 .await?
                 .rows_affected(),
@@ -4214,7 +4218,7 @@ impl Run {
                 .bind(Utc::now())
                 .bind(&result)
                 .bind(run_id)
-                .bind(from.as_id())
+                .bind(RunStatus::PendingRetry.as_id())
                 .execute(pool)
                 .await?
                 .rows_affected(),

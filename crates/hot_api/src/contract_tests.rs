@@ -12,6 +12,7 @@ use hot::db::build::Build;
 use hot::db::project::Project;
 use hot::db::run::{Run, RunType};
 use hot::db::{DatabasePool, TestData};
+use hot::stream::{EnvSubscriberFactory, StreamSubscriberFactory};
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ struct Api {
     db: Arc<DatabasePool>,
     data: TestData,
     token: String,
+    pubsub: Arc<hot::stream::StreamPubSub>,
     _storage: tempfile::TempDir,
 }
 
@@ -52,13 +54,15 @@ async fn api() -> Api {
     .unwrap();
     let storage = tempfile::tempdir().unwrap();
     let conf = hot::val!({"queue": {"type": "memory"}, "serialization": {"type": "json"}});
+    let kind = hot::stream::StreamPubSubType::Memory;
+    let pubsub = Arc::new(hot::stream::StreamPubSub::new(kind, None, false).unwrap());
     let state: crate::ApiStateData = (
         db.clone(),
         Arc::new(Box::new(hot::storage::LocalBuildStorage::new(
             storage.path().join("builds"),
         ))),
         Arc::new(conf.clone()),
-        None,
+        Some(pubsub.clone()),
     );
     let app = build_router(
         state,
@@ -78,6 +82,7 @@ async fn api() -> Api {
         db,
         data,
         token,
+        pubsub,
         _storage: storage,
     }
 }
@@ -422,9 +427,38 @@ async fn a_run_can_be_cancelled_until_it_ends() {
         .execute(pool)
         .await
         .unwrap();
-    let (status, body) = api.call("POST", &path, Value::Null).await;
+    let (env_id, stream_id) = (api.data.env_id, api.data.stream_id);
+    let mut stream = api
+        .pubsub
+        .subscribe_in_env(env_id, stream_id)
+        .await
+        .unwrap();
+    let mut env = api.pubsub.subscribe_env(env_id).await.unwrap();
+    // A body of unknown length that turns out to be empty.
+    let empty = futures::stream::iter([Ok::<_, std::io::Error>("")]);
+    let request = api
+        .request("POST", &path)
+        .header("content-type", "application/json")
+        .body(Body::from_stream(empty))
+        .unwrap();
+    let (status, _, body) = api.send(request).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["data"]["status"], "cancelled");
+    // Nobody else tells subscribers of its end.
+    let wait = std::time::Duration::from_secs(5);
+    let event = tokio::time::timeout(wait, stream.next()).await.unwrap();
+    let hot::stream::StreamNext::Event(hot::stream::StreamEvent::RunCancel {
+        run_id: ended, ..
+    }) = event
+    else {
+        panic!("not a cancelled run: {event:?}");
+    };
+    assert_eq!(ended, run_id);
+    let event = tokio::time::timeout(wait, env.next()).await.unwrap();
+    let Some(hot::stream::EnvEvent::RunCancel { run_id: ended, .. }) = event else {
+        panic!("not a cancelled run: {event:?}");
+    };
+    assert_eq!(ended, run_id);
 
     let (status, body) = api.call("POST", &path, Value::Null).await;
     assert_eq!(status, StatusCode::CONFLICT);
