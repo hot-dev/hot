@@ -17,10 +17,13 @@ use super::artifacts::{
     WorkflowDefs, auto_generate_mcp_tool_name, auto_generate_webhook_name, harvest_tool_meta,
     is_url_safe_service_name,
 };
+use super::call_graph::CallGraph;
 use crate::lang::ast::{FnCall, FnCallArg, Meta, Namespace, NsPath, Program, Ref, Value, Var};
 use crate::lang::errors::{CompilerErrors, CompilerResult};
 use crate::val::Val;
 use crate::val::ValIndexMap;
+use ahash::AHashSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum alias-chain depth we'll follow when resolving the target of a
 /// reference-typed value (e.g. `aliased ::lib/handler` where `::lib/handler`
@@ -1408,6 +1411,56 @@ impl Compiler {
         }
     }
 
+    /// Attribute the events a project's helper functions send to the
+    /// functions that call them, however many helpers are in between.
+    ///
+    /// A handler that calls `notify`, which sends `lead:hot`, sends
+    /// `lead:hot` as far as the workflow graph is concerned: without this the
+    /// event would have no edge from any handler. Only the project's own
+    /// functions are followed. What a package sends inside stays out of the graph.
+    ///
+    /// Call this after [`Self::extract_send_targets`].
+    pub fn attribute_helper_send_targets(&mut self, program: &Program, call_graph: &CallGraph) {
+        let callers = call_graph.project_callers(program);
+        // Sorted, so that the same project always gives the same artifacts.
+        let mut inherited: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (sender, targets) in &self.send_targets {
+            let mut seen: AHashSet<&str> = AHashSet::from_iter([sender.as_str()]);
+            let mut queue = vec![sender.as_str()];
+            while let Some(callee) = queue.pop() {
+                for caller in callers.get(callee).into_iter().flatten() {
+                    if seen.insert(caller) {
+                        inherited
+                            .entry(caller)
+                            .or_default()
+                            .extend(targets.iter().map(|t| t.event_name.as_str()));
+                        queue.push(caller);
+                    }
+                }
+            }
+        }
+
+        let additions: Vec<(String, Vec<SendTarget>)> = inherited
+            .into_iter()
+            .filter_map(|(caller, mut events)| {
+                let (namespace, var_name) = caller.rsplit_once('/')?;
+                let own = self.send_targets.get(caller).into_iter().flatten();
+                events.extend(own.map(|t| t.event_name.as_str()));
+                let targets = events
+                    .into_iter()
+                    .map(|event_name| SendTarget {
+                        event_name: event_name.to_string(),
+                        namespace: namespace.to_string(),
+                        var_name: var_name.to_string(),
+                        source: SendTargetSource::Static,
+                    })
+                    .collect();
+                Some((caller.to_string(), targets))
+            })
+            .collect();
+        self.send_targets.extend(additions);
+    }
+
     /// Scan a namespace for send() calls in function bodies.
     fn scan_namespace_for_send_targets(
         &mut self,
@@ -2624,6 +2677,110 @@ aliased ::ls/emit
         // The rewritten target should report the alias's coordinates.
         assert_eq!(alias_targets[0].namespace, "::user::agent");
         assert_eq!(alias_targets[0].var_name, "aliased");
+    }
+
+    /// The events each function of a project sends, helpers included. The
+    /// `package` source stands for a file of a downloaded package.
+    fn sends_of(project: &str, package: &str) -> BTreeMap<String, Vec<String>> {
+        use crate::lang::parser::parse_hot_file;
+
+        let mut program = parse_hot_file(project, "hot/src/app.hot").expect("parse");
+        let lib = parse_hot_file(package, "pkg/lib/src/lib.hot").expect("parse");
+        program.namespaces.extend(lib.namespaces);
+        let mut compiler = Compiler::new();
+        compiler
+            .compile_program_unchecked(&mut program)
+            .expect("compile");
+        compiler
+            .extract_send_targets(&program)
+            .expect("send target extraction");
+        let call_graph = CallGraph::build(&program);
+        compiler.attribute_helper_send_targets(&program, &call_graph);
+        compiler
+            .get_send_targets()
+            .iter()
+            .map(|(key, targets)| {
+                for target in targets {
+                    assert_eq!(*key, format!("{}/{}", target.namespace, target.var_name));
+                }
+                let events = targets.iter().map(|t| t.event_name.clone()).collect();
+                (key.clone(), events)
+            })
+            .collect()
+    }
+
+    const EMPTY_PACKAGE: &str = "::lib::empty ns\nnothing 1\n";
+
+    #[test]
+    fn a_handler_sends_what_its_helpers_send() {
+        let sends = sends_of(
+            r#"
+::app ns
+
+on-lead
+meta {on-event: "lead:new"}
+fn (event) {
+    ::hot::event/send("lead:seen", event.data)
+    route(event.data)
+}
+
+route fn (lead) { map([lead], (l) { ::app::notify/hot-lead(l) }) }
+
+unrelated fn (x) { x }
+
+::app::notify ns
+
+hot-lead fn (lead) {
+    ::hot::event/send("sales:alert", lead)
+    ::hot::event/send("lead:seen", lead)
+}
+"#,
+            EMPTY_PACKAGE,
+        );
+        // Through two functions and a lambda, in another namespace, sorted,
+        // and once each.
+        assert_eq!(sends["::app/on-lead"], ["lead:seen", "sales:alert"]);
+        assert_eq!(sends["::app/route"], ["lead:seen", "sales:alert"]);
+        assert_eq!(
+            sends["::app::notify/hot-lead"],
+            ["lead:seen", "sales:alert"]
+        );
+        assert!(!sends.contains_key("::app/unrelated"));
+    }
+
+    #[test]
+    fn helpers_that_call_each_other_share_their_sends() {
+        let sends = sends_of(
+            r#"
+::app ns
+
+ping fn (n) { if(gt(n, 0), pong(sub(n, 1)), ::hot::event/send("ping:done", n)) }
+pong fn (n) { if(gt(n, 0), ping(sub(n, 1)), ::hot::event/send("pong:done", n)) }
+"#,
+            EMPTY_PACKAGE,
+        );
+        assert_eq!(sends["::app/ping"], ["ping:done", "pong:done"]);
+        assert_eq!(sends["::app/pong"], ["ping:done", "pong:done"]);
+    }
+
+    #[test]
+    fn what_a_package_sends_inside_is_not_the_callers() {
+        let sends = sends_of(
+            r#"
+::app ns
+
+on-chat
+meta {on-event: "chat:message"}
+fn (event) { ::lib::chat/reply(event.data) }
+"#,
+            r#"
+::lib::chat ns
+
+reply fn (message) { ::hot::event/send("lib:internal", message) }
+"#,
+        );
+        assert_eq!(sends["::lib::chat/reply"], ["lib:internal"]);
+        assert!(!sends.contains_key("::app/on-chat"));
     }
 }
 

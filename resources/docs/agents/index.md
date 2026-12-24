@@ -195,7 +195,7 @@ fn (event) {
 }
 ```
 
-If a handler has no `agent` or `workflow` metadata, Hot still records its triggers and sends. The Hot App can show these as unnamed project-level workflows in the environment-wide workflow graph. This keeps observability complete while letting you add names only where they are useful.
+If a handler has no `agent` or `workflow` metadata, Hot still records its triggers and sends. The Hot App can show these as unnamed project-level workflows in the environment-wide workflow graph. This keeps observability complete while letting you add names only where they are useful. The handlers Hot itself uses for calls and schedules, such as `hot:call`, are not part of your project and are left out.
 
 ## Event Sends
 
@@ -227,11 +227,27 @@ fn (event) {
 }
 ```
 
-Dynamic event names (e.g., `send(event.type, data)`) cannot be resolved statically and are silently skipped.
+A send inside one of your own functions counts for every handler that calls it, through as many functions as it takes. Here `on-order` sends `inventory:reserve`:
+
+```hot
+reserve-stock fn (order: Map) {
+  send("inventory:reserve", order)
+}
+
+on-order meta {agent: OrderAgent, on-event: "order:created"}
+fn (event) {
+  reserve-stock(event.data)
+}
+```
+
+Two kinds of send are not found, and need a [manual declaration](#manual-sends-declarations) to appear in the graph:
+
+- A dynamic event name, such as `send(event.type, data)`.
+- An event that a package function sends inside the package.
 
 ### Manual `sends` Declarations
 
-You can declare sends explicitly in `meta` to document events that are dynamically generated, or to add descriptions:
+You can declare sends explicitly in `meta` to document events with dynamic names, events a package sends for you, or to add descriptions:
 
 ```hot
 on-order meta {

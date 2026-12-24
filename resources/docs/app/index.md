@@ -126,7 +126,7 @@ Streams are especially useful for tracing complex workflows that span multiple f
 
 ## Workflows & Agents {#agents}
 
-The **Workflows & Agents** view brings together named workflows, [agents](/docs/agents), and project-level workflows inferred from deployed handlers, triggers, and sends.
+The **Workflows & Agents** view brings together named workflows, [agents](/docs/agents), and project-level workflows inferred from deployed handlers, triggers, and sends. The handlers Hot itself uses for calls and schedules are left out.
 
 - **All Workflows** — Cards identify each item as a workflow, agent, or unnamed workflow group and show its name, namespace, description, tags, handler count, project, and recent health when applicable. Search by name, namespace, or project, or filter agents by health status.
 - **Graph** — The separate Graph tab shows topology across workflows and agents. Filter by workflow, agent, project, or tag, search for nodes, change the graph direction, and open the inspector.

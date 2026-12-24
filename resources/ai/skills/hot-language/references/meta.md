@@ -51,6 +51,59 @@ sets `attempts`, `delay` (ms), `backoff` (`"fixed"`, `"exponential"` or
 first through `origin_run_id`, so a handler with side effects must be safe to
 run again.
 
+### Named Workflows
+
+A type with `workflow` metadata names a workflow. Event handlers, schedules,
+webhooks and MCP tools join it with `workflows`, a list of such types (not
+strings). The Hot App then shows them under that name, with a graph of the
+events between them.
+
+A name is optional and changes nothing about how handlers run, retry or are
+traced. Add one when several handlers form one process. A lone handler is fine
+without: the app lists handlers in no workflow or agent under "Unnamed
+Workflows".
+
+```hot
+LeadQualification
+meta {
+    doc: "Scores inbound leads and routes the good ones to sales.",
+    workflow: {name: "Lead Qualification", tags: ["sales", "ai"]},
+}
+type {}
+
+on-lead
+meta {on-event: "lead:new", workflows: [LeadQualification]}
+fn (event: Event) {
+    score score-lead(event.data)
+    send("lead:scored", merge(event.data, {score: score}))
+}
+
+on-scored
+meta {
+    on-event: "lead:scored",
+    workflows: [LeadQualification],
+    sends: [
+        {event: "lead:hot", doc: "Score of 75 or more"},
+        {event: "lead:nurture", doc: "Any other score"},
+    ],
+}
+fn (event: Event) {
+    outcome if(gte(event.data.score, 75), "hot", "nurture")
+    send(`lead:${outcome}`, event.data)
+}
+```
+
+Hot finds a `send` on its own when the event name is a string or a constant,
+as in `on-lead`. Declare the others in `sends`: a computed name, as in
+`on-scored`, or an event that a package function sends. An entry can be a
+string, or a map whose `doc` appears in the graph. A send inside one of the
+project's own functions counts for the handlers that call it, except in Hot
+3.0.29 and earlier, which look only at the handler's own body. There, declare
+it.
+
+A workflow describes the process. To give handlers a runtime identity with
+config, health and run history, use `agent` metadata instead or as well.
+
 ### Run Timeouts
 
 Since Hot 3.0.1, `timeout` (whole seconds) overrides the worker's run timeout

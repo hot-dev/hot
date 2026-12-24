@@ -231,6 +231,41 @@ impl CallGraph {
         roots
     }
 
+    /// The project's bindings that refer to each of the project's bindings.
+    ///
+    /// Both sides are the project's own: what a package function does inside
+    /// is not looked into, and a package can't refer to project code.
+    pub fn project_callers(&self, program: &Program) -> AHashMap<String, Vec<String>> {
+        let project: AHashSet<String> = program
+            .namespaces
+            .iter()
+            .flat_map(|(ns_path, namespace)| {
+                let ns_str = ns_path.to_string();
+                namespace
+                    .scope
+                    .vars
+                    .keys()
+                    .map(move |var| format!("{}/{}", ns_str, var.sym))
+            })
+            .filter(|fqn| {
+                !is_package_path(self.fn_source_files.get(fqn).map_or("", String::as_str))
+            })
+            .collect();
+
+        let mut callers: AHashMap<String, Vec<String>> = AHashMap::new();
+        for caller in &project {
+            for callee in self.edges.get(caller).into_iter().flatten() {
+                if project.contains(callee) {
+                    callers
+                        .entry(callee.clone())
+                        .or_default()
+                        .push(caller.clone());
+                }
+            }
+        }
+        callers
+    }
+
     /// Resolve all box requirements reachable from a set of root function FQNs.
     ///
     /// Performs a BFS from the roots through the call graph edges, collecting

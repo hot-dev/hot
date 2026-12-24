@@ -22,12 +22,27 @@ Order type {
 }
 
 // ============================================
+// NAMED WORKFLOW
+// ============================================
+
+// Names the workflow its handlers make up, for the Hot App's workflow graph
+Onboarding
+meta {
+    doc: "Creates an account for each signup and welcomes the user.",
+    workflow: {name: "Onboarding", tags: ["users"]}
+}
+type {}
+
+// ============================================
 // SIMPLE EVENT HANDLERS
 // ============================================
 
 // Basic event handler
 on-user-created
-meta {on-event: "user:created"}
+meta {
+    on-event: "user:created",
+    workflows: [Onboarding]
+}
 fn (event) {
     user User(event.data)
     send-welcome-email(user.email, user.name)
@@ -129,7 +144,10 @@ fn (event) {
 
 // Chain events
 on-user-signup
-meta {on-event: "user:signup"}
+meta {
+    on-event: "user:signup",
+    workflows: [Onboarding]
+}
 fn (event) {
     user event.data
 

@@ -248,6 +248,10 @@ impl Engine {
             .compiler
             .extract_send_targets(&program)
             .map_err(|e| e.format_error(color))?;
+        let call_graph = crate::lang::compiler::call_graph::CallGraph::build(&program);
+        engine
+            .compiler
+            .attribute_helper_send_targets(&program, &call_graph);
 
         let event_handlers = engine.compiler.get_event_handlers().clone();
         let scheduled_functions = engine.compiler.get_scheduled_functions().clone();
@@ -260,7 +264,6 @@ impl Engine {
         // Extract context and box requirements using call graph resolution.
         // This only includes requirements reachable from user code,
         // avoiding unnecessary requirements from unused package functions.
-        let call_graph = crate::lang::compiler::call_graph::CallGraph::build(&program);
         let ctx_requirements = call_graph.resolve_user_ctx_requirements(&program);
         let box_requirements = call_graph.resolve_user_box_requirements(&program);
 

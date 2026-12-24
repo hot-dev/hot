@@ -9,7 +9,7 @@ description: >
   languages - always check these references before writing Hot code.
 metadata:
   author: hotdev
-  version: "1.6.0"
+  version: "1.7.0"
   license: Apache-2.0
 ---
 
@@ -293,6 +293,23 @@ fn (event) { process(event.data) }
 daily-sync meta {schedule: "0 2 * * *", retry: {attempts: 5, delay: 10000}}
 fn (event) { sync-data() }
 ```
+
+A handler works the same with or without a named workflow. When several
+handlers form one process, a name is worth adding: the Hot App then shows them
+together under it, instead of under "Unnamed Workflows". A lone handler doesn't
+need one.
+
+```hot
+Onboarding
+meta {doc: "Welcomes new users.", workflow: {name: "Onboarding", tags: ["users"]}}
+type {}
+
+on-signup meta {on-event: "user:signup", workflows: [Onboarding]}
+fn (event: Event) { send("user:created", event.data) }
+```
+
+See [Named Workflows](references/meta.md#named-workflows) for which sends the
+workflow graph finds on its own.
 
 ## Testing
 

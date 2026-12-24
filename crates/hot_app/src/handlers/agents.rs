@@ -127,16 +127,63 @@ fn meta_matches_workflow(meta: &Option<JsonValue>, type_name: &str) -> bool {
         .any(|name| name == type_name)
 }
 
-fn is_unnamed_workflow_meta(
+/// Whether a namespace is the standard library's.
+///
+/// Every build carries the handlers Hot uses to run calls and schedules
+/// (`hot:call`, `hot:schedule` and so on). They are part of Hot, not of the
+/// project's workflows, so the workflow pages leave them out.
+pub(super) fn is_standard_library(ns: &str) -> bool {
+    ns == "::hot" || ns.starts_with("::hot::")
+}
+
+/// Whether a handler belongs to a project's unnamed workflow group: the
+/// project's own, and in no named workflow or known agent.
+fn is_unnamed_workflow_handler(
+    ns: &str,
     meta: &Option<JsonValue>,
     known_agent_types: &AHashSet<String>,
 ) -> bool {
+    if is_standard_library(ns) {
+        return false;
+    }
     if let Some(agent_type) = meta_agent_type_name(meta)
         && known_agent_types.contains(&agent_type)
     {
         return false;
     }
     meta_workflow_type_names(meta).is_empty()
+}
+
+/// The builds that have an unnamed workflow group, with their project's name.
+fn unnamed_workflow_builds(
+    handlers: &[EventHandlerWithProject],
+    schedules: &[ScheduleWithProject],
+    webhooks: &[WebhookWithProject],
+    mcp_tools: &[McpToolWithProject],
+    known_agent_types: &AHashSet<String>,
+) -> AHashMap<Uuid, String> {
+    let mut builds = AHashMap::new();
+    for h in handlers {
+        if is_unnamed_workflow_handler(&h.ns, &h.meta, known_agent_types) {
+            builds.insert(h.build_id, h.project_name.clone());
+        }
+    }
+    for s in schedules {
+        if is_unnamed_workflow_handler(&s.ns, &s.meta, known_agent_types) {
+            builds.insert(s.build_id, s.project_name.clone());
+        }
+    }
+    for w in webhooks {
+        if is_unnamed_workflow_handler(&w.ns, &w.meta, known_agent_types) {
+            builds.insert(w.build_id, w.project_name.clone());
+        }
+    }
+    for t in mcp_tools {
+        if is_unnamed_workflow_handler(&t.ns, &t.meta, known_agent_types) {
+            builds.insert(t.build_id, t.project_name.clone());
+        }
+    }
+    builds
 }
 
 fn count_handlers_for_agent(
@@ -211,22 +258,26 @@ fn count_unnamed_handlers_for_build(
 ) -> i64 {
     let mut count = 0i64;
     for h in handlers {
-        if h.build_id == build_id && is_unnamed_workflow_meta(&h.meta, known_agent_types) {
+        if h.build_id == build_id && is_unnamed_workflow_handler(&h.ns, &h.meta, known_agent_types)
+        {
             count += 1;
         }
     }
     for s in schedules {
-        if s.build_id == build_id && is_unnamed_workflow_meta(&s.meta, known_agent_types) {
+        if s.build_id == build_id && is_unnamed_workflow_handler(&s.ns, &s.meta, known_agent_types)
+        {
             count += 1;
         }
     }
     for w in webhooks {
-        if w.build_id == build_id && is_unnamed_workflow_meta(&w.meta, known_agent_types) {
+        if w.build_id == build_id && is_unnamed_workflow_handler(&w.ns, &w.meta, known_agent_types)
+        {
             count += 1;
         }
     }
     for t in mcp_tools {
-        if t.build_id == build_id && is_unnamed_workflow_meta(&t.meta, known_agent_types) {
+        if t.build_id == build_id && is_unnamed_workflow_handler(&t.ns, &t.meta, known_agent_types)
+        {
             count += 1;
         }
     }
@@ -388,7 +439,8 @@ fn build_unnamed_handler_displays(
 ) -> Vec<templates::AgentHandlerDisplay> {
     let mut displays = Vec::new();
     for h in handlers {
-        if h.build_id == build_id && is_unnamed_workflow_meta(&h.meta, known_agent_types) {
+        if h.build_id == build_id && is_unnamed_workflow_handler(&h.ns, &h.meta, known_agent_types)
+        {
             displays.push(templates::AgentHandlerDisplay {
                 handler_type: "Event".to_string(),
                 trigger: h.event_type.clone(),
@@ -402,7 +454,8 @@ fn build_unnamed_handler_displays(
         }
     }
     for s in schedules {
-        if s.build_id == build_id && is_unnamed_workflow_meta(&s.meta, known_agent_types) {
+        if s.build_id == build_id && is_unnamed_workflow_handler(&s.ns, &s.meta, known_agent_types)
+        {
             displays.push(templates::AgentHandlerDisplay {
                 handler_type: "Schedule".to_string(),
                 trigger: s.cron.clone(),
@@ -416,7 +469,8 @@ fn build_unnamed_handler_displays(
         }
     }
     for w in webhooks {
-        if w.build_id == build_id && is_unnamed_workflow_meta(&w.meta, known_agent_types) {
+        if w.build_id == build_id && is_unnamed_workflow_handler(&w.ns, &w.meta, known_agent_types)
+        {
             displays.push(templates::AgentHandlerDisplay {
                 handler_type: "Webhook".to_string(),
                 trigger: format!("{} {}/{}", w.method, w.service, w.path),
@@ -430,7 +484,8 @@ fn build_unnamed_handler_displays(
         }
     }
     for t in mcp_tools {
-        if t.build_id == build_id && is_unnamed_workflow_meta(&t.meta, known_agent_types) {
+        if t.build_id == build_id && is_unnamed_workflow_handler(&t.ns, &t.meta, known_agent_types)
+        {
             displays.push(templates::AgentHandlerDisplay {
                 handler_type: "MCP Tool".to_string(),
                 trigger: format!("{}/{}", t.service, t.name),
@@ -614,27 +669,13 @@ pub async fn agents_list_handler(
             });
         }
 
-        let mut unnamed_build_projects: AHashMap<Uuid, String> = AHashMap::new();
-        for h in &handlers {
-            if is_unnamed_workflow_meta(&h.meta, &known_agent_types) {
-                unnamed_build_projects.insert(h.build_id, h.project_name.clone());
-            }
-        }
-        for s in &schedules {
-            if is_unnamed_workflow_meta(&s.meta, &known_agent_types) {
-                unnamed_build_projects.insert(s.build_id, s.project_name.clone());
-            }
-        }
-        for w in &webhooks {
-            if is_unnamed_workflow_meta(&w.meta, &known_agent_types) {
-                unnamed_build_projects.insert(w.build_id, w.project_name.clone());
-            }
-        }
-        for t in &mcp_tools {
-            if is_unnamed_workflow_meta(&t.meta, &known_agent_types) {
-                unnamed_build_projects.insert(t.build_id, t.project_name.clone());
-            }
-        }
+        let unnamed_build_projects = unnamed_workflow_builds(
+            &handlers,
+            &schedules,
+            &webhooks,
+            &mcp_tools,
+            &known_agent_types,
+        );
 
         for (build_id, project_name) in unnamed_build_projects {
             let handler_count = count_unnamed_handlers_for_build(
@@ -1135,4 +1176,113 @@ pub async fn unnamed_workflow_detail_handler(
     };
 
     Html(template.render().unwrap()).into_response()
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An event handler row, as the database returns it for one build.
+    pub(in crate::handlers) fn handler(
+        build_id: Uuid,
+        ns: &str,
+        var: &str,
+        meta: JsonValue,
+    ) -> EventHandlerWithProject {
+        EventHandlerWithProject {
+            event_handler_id: Uuid::now_v7(),
+            build_id,
+            event_type: meta["on-event"].as_str().unwrap_or_default().to_string(),
+            ns: ns.to_string(),
+            var: var.to_string(),
+            meta: Some(meta),
+            value: None,
+            file: None,
+            line: None,
+            column: None,
+            position: None,
+            project_id: Uuid::nil(),
+            project_name: "shop".to_string(),
+        }
+    }
+
+    /// The handlers Hot puts in every build.
+    pub(in crate::handlers) fn hot_handlers(build_id: Uuid) -> Vec<EventHandlerWithProject> {
+        [
+            ("::hot::lang", "call-event-handler", "hot:call"),
+            ("::hot::lang", "schedule-event-handler", "hot:schedule"),
+            (
+                "::hot::lang",
+                "schedule-new-event-handler",
+                "hot:schedule:new",
+            ),
+            (
+                "::hot::lang",
+                "schedule-cancel-event-handler",
+                "hot:schedule:cancel",
+            ),
+        ]
+        .into_iter()
+        .map(|(ns, var, event)| handler(build_id, ns, var, json!({"on-event": event})))
+        .collect()
+    }
+
+    #[test]
+    fn a_project_with_only_hots_own_handlers_has_no_unnamed_workflow() {
+        let build_id = Uuid::now_v7();
+        let handlers = hot_handlers(build_id);
+        let agents = AHashSet::new();
+        assert!(unnamed_workflow_builds(&handlers, &[], &[], &[], &agents).is_empty());
+        assert_eq!(
+            count_unnamed_handlers_for_build(&handlers, &[], &[], &[], &agents, build_id),
+            0
+        );
+        // No handlers is what the workflow's own page answers "not found" to.
+        assert!(
+            build_unnamed_handler_displays(&handlers, &[], &[], &[], &agents, build_id).is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unnamed_workflow_has_the_projects_own_handlers() {
+        let build_id = Uuid::now_v7();
+        let mut handlers = hot_handlers(build_id);
+        handlers.extend([
+            handler(
+                build_id,
+                "::shop::orders",
+                "on-order",
+                json!({"on-event": "order:placed"}),
+            ),
+            // Only the namespace decides. This one is the project's.
+            handler(
+                build_id,
+                "::hotel::rooms",
+                "on-booked",
+                json!({"on-event": "room:booked"}),
+            ),
+            handler(
+                build_id,
+                "::shop::leads",
+                "on-lead",
+                json!({"on-event": "lead:new", "workflows": ["::shop::leads/Leads"]}),
+            ),
+        ]);
+        let agents = AHashSet::new();
+
+        let builds = unnamed_workflow_builds(&handlers, &[], &[], &[], &agents);
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[&build_id], "shop");
+        assert_eq!(
+            count_unnamed_handlers_for_build(&handlers, &[], &[], &[], &agents, build_id),
+            2
+        );
+        let triggers: Vec<String> =
+            build_unnamed_handler_displays(&handlers, &[], &[], &[], &agents, build_id)
+                .into_iter()
+                .map(|display| display.trigger)
+                .collect();
+        assert_eq!(triggers, ["order:placed", "room:booked"]);
+    }
 }
