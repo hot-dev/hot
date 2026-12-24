@@ -3290,6 +3290,35 @@ fn (): Str { "unused" }
     }
 
     #[test]
+    fn check_reports_an_mcp_auth_map_without_a_usable_issuer() {
+        let conf = crate::val::Val::map_empty();
+        let codes = |auth: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            let src_paths = write_timed_src(
+                temp.path(),
+                &format!("mcp: {{service: \"billing\", auth: {auth}}}"),
+            );
+            check_json(&src_paths, &conf)
+                .into_iter()
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
+        for auth in [
+            "{scopes: [\"a\"]}",
+            "{issuer: \"http://auth.example.com\"}",
+            "{issuer: \"https://auth.example.com\", scope: \"a\"}",
+        ] {
+            assert_eq!(codes(auth), ["invalid-mcp-auth"], "{auth}");
+        }
+        for auth in [
+            "\"none\"",
+            "{issuer: \"https://auth.example.com/\", scopes: [\"a:read\"]}",
+        ] {
+            assert!(codes(auth).is_empty(), "{auth}");
+        }
+    }
+
+    #[test]
     fn check_validates_timeout_on_any_function_and_accepts_whole_seconds() {
         let conf = crate::val::Val::map_empty();
         // A function that is not a handler can still start a run as a call.

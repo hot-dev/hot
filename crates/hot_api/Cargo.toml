@@ -30,12 +30,14 @@ tower = { workspace = true, features = ["limit"] }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
 url = { workspace = true }
+jsonwebtoken = { workspace = true }
 jsonschema = { workspace = true }
 ipnet = { workspace = true }
 
 sqlx = { workspace = true }
 
 [dev-dependencies]
+aws-lc-rs = { workspace = true }
 hot = { workspace = true, features = ["s3-storage", "test-utils"] }
 tower = { workspace = true, features = ["util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

@@ -24,6 +24,7 @@ pub mod hasher;
 pub mod lang;
 pub mod log;
 pub mod lsp;
+pub mod mcp_auth;
 pub mod net;
 pub mod notification_queue;
 pub mod outbound;

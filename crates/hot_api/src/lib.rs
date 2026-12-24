@@ -5,6 +5,7 @@ pub mod client_ip;
 pub mod domain_resolver;
 pub mod handlers;
 pub mod models;
+mod oauth;
 pub mod openapi;
 pub mod rate_limit;
 pub mod server;

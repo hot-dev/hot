@@ -613,10 +613,11 @@ fn run_eval_and_repl_use_variables_from_the_local_database() {
     // In a folder of its own: `hot run` reads every file beside the one it runs.
     write(
         &workspace.dir.path().join("scripts/once.hot"),
-        "::once ns\n\nvalue ::hot::ctx/get(\"alpha.token\")\n",
+        "::once ns\n\nhandlers [::alpha::hook/on-lead]\n\nvalue ::hot::ctx/get(\"alpha.token\")\n",
     );
     let output = |args: &[&str]| workspace.command(hot_binary()).args(args).output().unwrap();
-    for args in [["eval", "add(1, 2)"], ["run", "scripts/once.hot"]] {
+    let handlers = "[::alpha::hook/on-lead]";
+    for args in [["eval", handlers], ["run", "scripts/once.hot"]] {
         let output = output(&args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let error = text(&output);
@@ -624,7 +625,7 @@ fn run_eval_and_repl_use_variables_from_the_local_database() {
     }
 
     workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"from-database\""]);
-    assert_eq!(workspace.hot(&["eval", "add(1, 2)"]).trim(), "3");
+    workspace.hot(&["eval", handlers]);
     let read = "::hot::ctx/get(\"alpha.token\")";
     for args in [["eval", read], ["run", "scripts/once.hot"]] {
         let out = workspace.hot(&args);
@@ -652,7 +653,7 @@ fn run_eval_and_repl_use_variables_from_the_local_database() {
     assert!(out.contains("from-database"), "{out}");
 
     // Another project's variable doesn't count.
-    let output = output(&["eval", "add(1, 2)", "-p", "beta"]);
+    let output = output(&["eval", "[::beta::hook/on-lead]", "-p", "beta"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output).contains("variable 'beta.token'"));
 }
@@ -690,10 +691,10 @@ fn a_variable_that_cannot_be_decrypted_is_left_out_with_a_warning() {
         &workspace.dir.path().join("hot/ctx.hot"),
         "::hot::run::ctx ns\n\n::hot::ctx/set(\"alpha.token\", \"from-file\")\n",
     );
-    let eval = || {
+    let eval = |code: &str| {
         workspace
             .command(hot_binary())
-            .args(["eval", "::hot::ctx/get(\"alpha.token\")"])
+            .args(["eval", code])
             .output()
             .unwrap()
     };
@@ -703,7 +704,7 @@ fn a_variable_that_cannot_be_decrypted_is_left_out_with_a_warning() {
             Some(other) => std::fs::write(&key, other).unwrap(),
             None => std::fs::remove_file(&key).unwrap(),
         }
-        let output = eval();
+        let output = eval("::hot::ctx/get(\"alpha.token\")");
         assert_eq!(output.status.code(), Some(0), "{}", text(&output));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
@@ -718,7 +719,7 @@ fn a_variable_that_cannot_be_decrypted_is_left_out_with_a_warning() {
     }
 
     std::fs::remove_file(workspace.dir.path().join("hot/ctx.hot")).unwrap();
-    let output = eval();
+    let output = eval("[::alpha::hook/on-lead]");
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output).contains("Missing required context variable 'alpha.token'"));
 }

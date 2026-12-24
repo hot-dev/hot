@@ -231,6 +231,12 @@ pub enum CompilerError {
         message: String,
         location: Option<ErrorLocation>,
     },
+    /// An MCP tool's `auth` map that names no usable identity provider
+    InvalidMcpAuth {
+        func_name: String,
+        message: String,
+        location: Option<ErrorLocation>,
+    },
     /// Invalid event handler (e.g., missing event parameter)
     InvalidEventHandler {
         func_name: String,
@@ -623,6 +629,9 @@ impl CompilerError {
                 f(message);
             }
             Self::InvalidRunTimeout {
+                func_name, message, ..
+            }
+            | Self::InvalidMcpAuth {
                 func_name, message, ..
             } => {
                 f(func_name);
@@ -1281,6 +1290,27 @@ impl fmt::Display for CompilerError {
                     write!(f, "Invalid timeout on '{}': {}", func_name, message)
                 }
             }
+            CompilerError::InvalidMcpAuth {
+                func_name,
+                message,
+                location,
+            } => {
+                if let Some(loc) = location {
+                    write!(
+                        f,
+                        "{}:{}:{}: {}",
+                        loc.file
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<source>".to_string()),
+                        loc.line,
+                        loc.column,
+                        message
+                    )
+                } else {
+                    write!(f, "Invalid MCP auth on '{}': {}", func_name, message)
+                }
+            }
             CompilerError::InvalidEventHandler {
                 func_name,
                 event_type,
@@ -1772,6 +1802,7 @@ impl CompilerErrors {
             CompilerError::InvalidScheduledFunction { location, .. } => location.as_ref(),
             CompilerError::InvalidSchedule { location, .. } => location.as_ref(),
             CompilerError::InvalidRunTimeout { location, .. } => location.as_ref(),
+            CompilerError::InvalidMcpAuth { location, .. } => location.as_ref(),
             CompilerError::InvalidEventHandler { location, .. } => location.as_ref(),
             CompilerError::InvalidFunctionSyntax { location, .. } => location.as_ref(),
             CompilerError::OpenEnumMatchMissingDefault { location, .. } => location.as_ref(),
@@ -2143,6 +2174,22 @@ impl CompilerErrors {
                          The worker caps it at `worker.max-run-timeout`.",
                     );
             }
+            CompilerError::InvalidMcpAuth {
+                func_name, message, ..
+            } => {
+                report = report
+                    .with_code("invalid-mcp-auth")
+                    .with_message(format!("Invalid MCP `auth` on '{}'", func_name))
+                    .with_label(
+                        Label::new((source_name.as_str(), span_start..span_end))
+                            .with_message(message)
+                            .with_color(label_color),
+                    )
+                    .with_help(
+                        "Name the identity provider whose access tokens may call this tool, like \
+                         `auth: {issuer: \"https://acme.us.auth0.com/\", scopes: [\"invoices:read\"]}`.",
+                    );
+            }
             CompilerError::InvalidEventHandler {
                 func_name,
                 event_type,
@@ -2507,6 +2554,7 @@ impl CompilerError {
             CompilerError::InvalidScheduledFunction { location, .. } => location.as_ref(),
             CompilerError::InvalidSchedule { location, .. } => location.as_ref(),
             CompilerError::InvalidRunTimeout { location, .. } => location.as_ref(),
+            CompilerError::InvalidMcpAuth { location, .. } => location.as_ref(),
             CompilerError::InvalidEventHandler { location, .. } => location.as_ref(),
             CompilerError::InvalidFunctionSyntax { location, .. } => location.as_ref(),
             CompilerError::OpenEnumMatchMissingDefault { location, .. } => location.as_ref(),
@@ -2572,6 +2620,7 @@ impl CompilerError {
             CompilerError::InvalidScheduledFunction { .. } => "invalid-scheduled-function",
             CompilerError::InvalidSchedule { .. } => "invalid-schedule",
             CompilerError::InvalidRunTimeout { .. } => "invalid-timeout",
+            CompilerError::InvalidMcpAuth { .. } => "invalid-mcp-auth",
             CompilerError::InvalidEventHandler { .. } => "invalid-event-handler",
             CompilerError::InvalidFunctionSyntax { .. } => "invalid-function-syntax",
             CompilerError::OpenEnumMatchMissingDefault { .. } => "open-enum-match-missing-default",

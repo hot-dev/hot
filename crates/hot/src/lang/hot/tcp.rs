@@ -116,27 +116,29 @@ impl crate::val::ValBox for TcpConnectionHandle {
 // Option parsing helpers
 // ----------------------------------------------------------------------------
 
+/// The `timeout` option. Options are a plain map or a typed value such as
+/// `ReadOptions({...})`; `Val::get` reads the fields of both.
 fn opt_timeout(
     fn_name: &str,
     opts: Option<&Val>,
     allow_infinite: bool,
 ) -> Result<Option<Duration>, Val> {
     let ms = match opts {
-        Some(Val::Map(m)) => match m.get(&Val::from("timeout")) {
-            Some(Val::Int(i)) if *i >= 0 => *i as u64,
+        Some(opts @ Val::Map(_)) => match opts.get("timeout") {
+            Some(Val::Int(i)) if i >= 0 => i as u64,
             Some(Val::Int(i)) => {
                 return Err(err_val(format!(
                     "{}: timeout must be >= 0 (0 = no timeout), got {}",
                     fn_name, i
                 )));
             }
+            Some(Val::Null) | None => DEFAULT_TIMEOUT_MS,
             Some(_) => {
                 return Err(err_val(format!(
                     "{}: timeout must be an Int (milliseconds)",
                     fn_name
                 )));
             }
-            None => DEFAULT_TIMEOUT_MS,
         },
         Some(Val::Null) | None => DEFAULT_TIMEOUT_MS,
         Some(_) => {
@@ -293,13 +295,10 @@ fn connect_with_policy(
         Err(e) => return HotResult::Err(e),
     };
 
-    let nodelay = match args.get(2) {
-        Some(Val::Map(m)) => match m.get(&Val::from("nodelay")) {
-            Some(Val::Bool(b)) => *b,
-            _ => true,
-        },
-        _ => true,
-    };
+    let nodelay = !matches!(
+        args.get(2).and_then(|opts| opts.get("nodelay")),
+        Some(Val::Bool(false))
+    );
 
     if policy.egress_proxy().is_some() {
         // The proxy would be bypassed: it carries HTTP(S) only.
@@ -720,10 +719,79 @@ mod tests {
 
         tokio::task::spawn_blocking(move || {
             let conn = unwrap_ok(connect(&[Val::from("127.0.0.1"), Val::Int(port as i64)]));
-            let mut opts: ValIndexMap = ValIndexMap::default();
-            opts.insert(Val::from("timeout"), Val::Int(200));
-            let err = expect_err(read(&[conn, Val::Int(16), Val::map(opts)]));
-            assert!(err.to_string().contains("timed out"), "got: {:?}", err);
+            let plain = crate::val!({"timeout": 200});
+            let typed = crate::val!({"$type": "::hot::tcp/ReadOptions", "$val": plain.clone()});
+            for options in [plain, typed] {
+                for read in [read, read_exact] {
+                    let started = std::time::Instant::now();
+                    let err = expect_err(read(&[conn.clone(), Val::Int(16), options.clone()]));
+                    assert!(err.to_string().contains("timed out"), "got: {:?}", err);
+                    assert!(started.elapsed() < Duration::from_secs(10), "{options:?}");
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A typed `TcpOptions({...})` or `ReadOptions({...})` means what the
+    /// plain map with the same fields means.
+    #[test]
+    fn typed_options_are_read_like_plain_ones() {
+        let typed = |fields: Val| crate::val!({"$type": "::hot::tcp/TcpOptions", "$val": fields});
+        for (fields, expected) in [
+            (crate::val!({"timeout": 700}), Some(700)),
+            (crate::val!({"timeout": 0}), None),
+            (crate::val!({"timeout": null}), Some(DEFAULT_TIMEOUT_MS)),
+            (crate::val!({"nodelay": false}), Some(DEFAULT_TIMEOUT_MS)),
+        ] {
+            for options in [fields.clone(), typed(fields)] {
+                assert_eq!(
+                    opt_timeout("::hot::tcp/connect", Some(&options), true).unwrap(),
+                    expected.map(Duration::from_millis),
+                    "{options:?}"
+                );
+            }
+        }
+        for fields in [crate::val!({"timeout": -1}), crate::val!({"timeout": "1s"})] {
+            for options in [fields.clone(), typed(fields)] {
+                assert!(opt_timeout("::hot::tcp/connect", Some(&options), true).is_err());
+            }
+        }
+        // Isolation refuses an unlimited wait in either form.
+        let unlimited = typed(crate::val!({"timeout": 0}));
+        assert!(opt_timeout("::hot::tcp/read", Some(&unlimited), false).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nodelay_is_read_from_typed_options() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::task::spawn_blocking(move || {
+            for (nodelay, options) in [
+                (true, crate::val!({"nodelay": true})),
+                (false, crate::val!({"nodelay": false})),
+                (
+                    true,
+                    crate::val!({"$type": "::hot::tcp/TcpOptions", "$val": {"nodelay": true}}),
+                ),
+                (
+                    false,
+                    crate::val!({"$type": "::hot::tcp/TcpOptions", "$val": {"nodelay": false}}),
+                ),
+            ] {
+                let conn = unwrap_ok(connect(&[
+                    Val::from("127.0.0.1"),
+                    Val::Int(port as i64),
+                    options.clone(),
+                ]));
+                let handle = extract_handle("test", &conn).unwrap();
+                let stream = handle.inner.stream.blocking_lock();
+                let TcpStreamState::Plain(stream) = &*stream else {
+                    panic!("a new connection is plain");
+                };
+                assert_eq!(stream.nodelay().unwrap(), nodelay, "{options:?}");
+            }
         })
         .await
         .unwrap();

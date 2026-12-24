@@ -20,6 +20,7 @@ use super::artifacts::{
 use super::call_graph::CallGraph;
 use crate::lang::ast::{FnCall, FnCallArg, Meta, Namespace, NsPath, Program, Ref, Value, Var};
 use crate::lang::errors::{CompilerErrors, CompilerResult};
+use crate::mcp_auth::McpAuth;
 use crate::val::Val;
 use crate::val::ValIndexMap;
 use ahash::AHashSet;
@@ -219,6 +220,15 @@ fn merge_alias_meta(target_meta: Option<&Val>, alias_meta: &Val) -> Val {
     }
 }
 
+/// The `auth` setting in a function's `mcp` meta.
+fn mcp_auth_from_config(mcp_config: &ValIndexMap) -> Result<McpAuth, String> {
+    let setting = mcp_config
+        .get(&Val::from("auth"))
+        .map(crate::db::resolve_meta_val)
+        .and_then(|setting| serde_json::to_value(setting).ok());
+    McpAuth::parse(setting.as_ref())
+}
+
 /// Why a `meta {schedule: ...}` string is not a recurring schedule, when it
 /// names one run instead: a date or datetime (`2026-11-01`,
 /// `2026-11-01T10:00:00Z`), a delay (`10 minutes`, `in 2h`, `1 day from now`)
@@ -301,7 +311,7 @@ impl Compiler {
     /// Extract event handlers from the compiled program
     /// This should be called after compilation is complete
     /// Returns an error if any event handlers have invalid signatures, or any
-    /// function has an invalid `timeout` meta
+    /// function has an invalid `timeout` or `mcp.auth` meta
     pub fn extract_event_handlers(&mut self, program: &Program) -> CompilerResult<()> {
         self.event_handlers.clear();
         self.validation_errors.clear(); // Clear at the start of extraction
@@ -316,27 +326,28 @@ impl Compiler {
             tracing::trace!("Scanning namespace: {}", ns_path.to_string());
             self.scan_namespace_for_event_handlers(&ns_path.to_string(), namespace, program);
             self.validate_run_timeouts(&ns_path.to_string(), namespace, program);
+            self.validate_mcp_auth(&ns_path.to_string(), namespace);
         }
 
         tracing::trace!("Found {} event handler types", self.event_handlers.len());
 
-        // Return validation errors if any were collected
-        if !self.validation_errors.is_empty() {
-            let mut errors = CompilerErrors::new();
+        self.take_validation_errors()
+    }
 
-            // Add source files for pretty error reporting
-            for (path, content) in &self.file_contents {
-                errors.add_source(path.display().to_string(), content.clone());
-            }
-
-            for error in self.validation_errors.drain(..) {
-                errors.add(error);
-            }
-
-            return Err(errors);
+    /// The validation errors collected so far, if any.
+    fn take_validation_errors(&mut self) -> CompilerResult<()> {
+        if self.validation_errors.is_empty() {
+            return Ok(());
         }
-
-        Ok(())
+        let mut errors = CompilerErrors::new();
+        // Add source files for pretty error reporting
+        for (path, content) in &self.file_contents {
+            errors.add_source(path.display().to_string(), content.clone());
+        }
+        for error in self.validation_errors.drain(..) {
+            errors.add(error);
+        }
+        Err(errors)
     }
 
     /// Extract scheduled functions from the compiled program
@@ -365,23 +376,7 @@ impl Compiler {
             self.scheduled_functions.len()
         );
 
-        // Return validation errors if any were collected
-        if !self.validation_errors.is_empty() {
-            let mut errors = CompilerErrors::new();
-
-            // Add source files for pretty error reporting
-            for (path, content) in &self.file_contents {
-                errors.add_source(path.display().to_string(), content.clone());
-            }
-
-            for error in self.validation_errors.drain(..) {
-                errors.add(error);
-            }
-
-            return Err(errors);
-        }
-
-        Ok(())
+        self.take_validation_errors()
     }
 
     /// Get the extracted event handlers
@@ -819,23 +814,20 @@ impl Compiler {
                 let icons = mcp_config.get(&Val::from("icons")).cloned();
                 let annotations = mcp_config.get(&Val::from("annotations")).cloned();
 
-                // Extract auth mode (default: "required")
-                let auth_mode = match mcp_config.get(&Val::from("auth")) {
-                    Some(Val::Str(s)) => {
-                        let mode = s.to_string();
-                        if mode != "required" && mode != "none" {
-                            tracing::warn!(
-                                "MCP tool {} has invalid auth mode '{}': must be 'required' or 'none'. Defaulting to 'required'.",
-                                var_name,
-                                mode
-                            );
-                            "required".to_string()
-                        } else {
-                            mode
-                        }
+                // Extract auth mode (default: "required"). `validate_mcp_auth`
+                // reports a map that is wrong.
+                let auth_mode = match mcp_auth_from_config(&mcp_config) {
+                    Ok(auth) => auth.mode(),
+                    Err(message) => {
+                        tracing::warn!(
+                            "MCP tool {}: {}. Defaulting to \"required\".",
+                            var_name,
+                            message
+                        );
+                        McpAuth::Required.mode()
                     }
-                    _ => "required".to_string(),
-                };
+                }
+                .to_string();
 
                 // Create the MCP tool. We pass the *effective* var so
                 // any source-location / meta lookups downstream see the
@@ -1944,6 +1936,40 @@ impl Compiler {
                 });
             self.validation_errors
                 .push(crate::lang::errors::CompilerError::InvalidRunTimeout {
+                    func_name: format!("{}/{}", ns_name, var_name),
+                    message,
+                    location,
+                });
+        }
+    }
+
+    /// Report every MCP tool whose `auth` map names no usable identity
+    /// provider. Other unknown values were always read as `required`.
+    fn validate_mcp_auth(&mut self, ns_name: &str, namespace: &Namespace) {
+        for (var, _) in &namespace.scope.vars {
+            let Some(mcp_config) = self.extract_mcp_from_var(var) else {
+                continue;
+            };
+            if !matches!(mcp_config.get(&Val::from("auth")), Some(Val::Map(_))) {
+                continue;
+            }
+            let Err(message) = mcp_auth_from_config(&mcp_config) else {
+                continue;
+            };
+            let var_name = var.sym.to_string();
+            // Meta values carry no spans, so diagnostics point at the var.
+            let location = var
+                .src
+                .as_ref()
+                .map(|src| crate::lang::errors::ErrorLocation {
+                    line: src.line,
+                    column: src.column,
+                    position: src.position,
+                    length: var_name.len(),
+                    file: src.file.as_ref().map(std::path::PathBuf::from),
+                });
+            self.validation_errors
+                .push(crate::lang::errors::CompilerError::InvalidMcpAuth {
                     func_name: format!("{}/{}", ns_name, var_name),
                     message,
                     location,
