@@ -162,6 +162,19 @@ impl ProgramCtxRequirements {
     }
 }
 
+/// The secret keys one package function reads and works without only
+/// sometimes: a call can bring its own credential, or the service answers
+/// without one. The function itself doesn't say which, so an unset key is
+/// something to mention, not a fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageKeys {
+    /// The package function that reads the keys
+    pub used_by: String,
+    /// Its keys, sorted. Setting any one of them is taken as enough: a
+    /// package that takes several kinds of credential lists them all.
+    pub keys: Vec<String>,
+}
+
 /// Error for a missing context requirement
 #[derive(Debug, Clone)]
 pub struct MissingCtxError {
@@ -174,22 +187,27 @@ pub struct MissingCtxError {
 }
 
 impl MissingCtxError {
-    /// The `hot check` warning for this key. `meta` declarations don't carry
-    /// per-key spans yet, so the location is the declaring file.
-    pub fn to_compiler_error(&self) -> crate::lang::errors::CompilerError {
+    /// The `hot check` warning for this key, at the function that declares
+    /// it (`meta` values carry no spans of their own). Without `location` it
+    /// points at the start of the declaring file.
+    pub fn to_compiler_error(
+        &self,
+        location: Option<crate::lang::errors::ErrorLocation>,
+    ) -> crate::lang::errors::CompilerError {
         crate::lang::errors::CompilerError::MissingContext {
             key: self.key.clone(),
             required_by: self.namespace.clone(),
-            location: self
-                .source_file
-                .as_ref()
-                .map(|f| crate::lang::errors::ErrorLocation {
-                    line: 1,
-                    column: 1,
-                    position: 0,
-                    length: 1,
-                    file: Some(std::path::PathBuf::from(f)),
-                }),
+            location: location.or_else(|| {
+                self.source_file
+                    .as_ref()
+                    .map(|f| crate::lang::errors::ErrorLocation {
+                        line: 1,
+                        column: 1,
+                        position: 0,
+                        length: 1,
+                        file: Some(std::path::PathBuf::from(f)),
+                    })
+            }),
         }
     }
 }

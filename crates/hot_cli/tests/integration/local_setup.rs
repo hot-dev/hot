@@ -191,6 +191,30 @@ fn webhooks_lists_whole_urls() {
     assert!(none.contains("No webhooks found for project 'gamma'"));
 }
 
+/// `hot webhooks` is a process of its own, so a port on `hot dev`'s command
+/// line reaches it through the running server.
+#[test]
+fn webhooks_starts_with_the_address_of_the_running_dev_server() {
+    let workspace = Workspace::new();
+    let port = free_port();
+    let args = ["dev", "--api.port", &port, "--app.port", &free_port()];
+    let address = format!("http://localhost:{port}/webhook/");
+    let (server, _) = workspace.start(&args, "Setting up live build");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut listed = String::new();
+    while !listed.contains(&address) {
+        assert!(std::time::Instant::now() < deadline, "{listed}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        listed = workspace.hot(&["webhooks", "--local"]);
+    }
+    assert!(!listed.contains(":4999/"), "{listed}");
+
+    // Killed, so it leaves its address behind: nothing answers there.
+    drop(server);
+    let after = workspace.hot(&["webhooks", "--local"]);
+    assert!(after.contains("http://localhost:4999/webhook/"), "{after}");
+}
+
 #[test]
 fn webhooks_without_local_says_where_to_look() {
     let dir = tempfile::tempdir().unwrap();
@@ -321,12 +345,203 @@ impl Drop for Running {
 }
 
 impl Workspace {
+    fn dev_until_ready(&self) -> String {
+        self.output_until(
+            &[
+                "dev",
+                "--api.port",
+                &free_port(),
+                "--app.port",
+                &free_port(),
+            ],
+            "Setting up live build",
+        )
+    }
+
+    /// Gives alpha a package that reads `mail.key` and one of two `sso.*`
+    /// keys, none of them required, and code that calls it.
+    fn use_a_package_with_keys(&self) {
+        let root = self.dir.path();
+        write(
+            &root.join("hot/pkg/lib/hot/src/lib/mail.hot"),
+            "::lib::mail ns\n\n\
+             send-mail\n\
+             meta {ctx: {\"mail.key\": {required: false}, \"mail.url\": {default: \"x\"}}}\n\
+             fn (key: Str?): Str? { or(key, ::hot::ctx/get(\"mail.key\")) }\n\n\
+             sign-in\n\
+             meta {ctx: {\"sso.token\": {required: false}, \"sso.secret\": {required: false}}}\n\
+             fn (): Str? { ::hot::ctx/get(\"sso.token\") }\n\n\
+             unused meta {ctx: {\"unused.key\": {required: false}}} fn (): Int { 1 }\n",
+        );
+        let conf = root.join("hot.hot");
+        let mut text = std::fs::read_to_string(&conf).unwrap();
+        text.push_str(
+            "hot.project.alpha.deps {\"example.com/lib\": {\"local\": \"./hot/pkg/lib\"}}\n",
+        );
+        std::fs::write(&conf, text).unwrap();
+        self.call_the_package("");
+    }
+
+    fn call_the_package(&self, meta: &str) {
+        write(
+            &self.dir.path().join("alpha/src/alpha/mail.hot"),
+            &format!(
+                "::alpha::mail ns\n\n\
+                 notify {meta} fn (): Vec {{ [::lib::mail/send-mail(null), ::lib::mail/sign-in()] }}\n"
+            ),
+        );
+    }
+
+    /// The notes about package keys in a check's JSON output.
+    fn package_notes(&self) -> Vec<String> {
+        let out = self.hot(&[
+            "check",
+            "--check.format",
+            "json-min",
+            "--check.deny-warnings",
+        ]);
+        let diagnostics: Vec<serde_json::Value> = serde_json::from_str(out.trim()).unwrap();
+        diagnostics
+            .iter()
+            .map(|d| {
+                assert_eq!(d["code"], "unset-package-key", "{d}");
+                assert_eq!(d["severity"], 3, "{d}");
+                d["message"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+}
+
+/// A package doesn't require its key, since a call can bring its own. An
+/// unset one is mentioned, and never fails anything.
+#[test]
+fn an_unset_package_key_is_a_note() {
+    let workspace = Workspace::new();
+    workspace.use_a_package_with_keys();
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"set\""]);
+    assert_eq!(
+        workspace.package_notes(),
+        [
+            "Not set: mail.key (used by ::lib::mail/send-mail). \
+             A call that needs it fails without it",
+            "None set: sso.secret, sso.token (used by ::lib::mail/sign-in). \
+             Which ones you need depends on how you sign in: see the package's docs",
+        ]
+    );
+    let check = workspace.hot(&["check", "--check.deny-warnings"]);
+    assert!(check.contains("No issues found"), "{check}");
+    assert!(check.contains("- mail.key"), "{check}");
+    assert!(!check.contains("unused.key"), "{check}");
+    assert!(!check.contains("mail.url"), "{check}");
+    let raw = workspace.hot(&["check", "--check.raw"]);
+    assert!(!raw.contains("mail.key"), "{raw}");
+
+    let required = workspace.hot(&["ctx", "required", "--local"]);
+    assert!(required.contains("SET    alpha.token"), "{required}");
+    assert!(required.contains("UNSET  mail.key"), "{required}");
+    assert!(required.contains("UNSET  sso.token"), "{required}");
+    assert!(required.contains("Deploy will: succeed\n"), "{required}");
+
+    let dev = workspace.dev_until_ready();
+    assert!(dev.contains("- mail.key"), "{dev}");
+    assert!(!dev.contains("required context variable"), "{dev}");
+
+    // Setting it is enough, in the database or in a file, and one of
+    // several is.
+    workspace.paste(set_command(&check));
+    let notes = workspace.package_notes();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("sso.token"), "{notes:?}");
+    write(
+        &workspace.dir.path().join("hot/ctx.hot"),
+        "::hot::ctx/set({\"sso.token\": \"from-file\"})\n",
+    );
+    assert!(workspace.package_notes().is_empty());
+
+    // Like a deploy, `ctx required` counts only what is in the database.
+    workspace.hot(&["ctx", "set", "--local", "sso.token", "\"set\""]);
+    let required = workspace.hot(&["ctx", "required", "--local"]);
+    assert!(required.contains("SET    mail.key"), "{required}");
+    assert!(required.contains("SET    sso.token"), "{required}");
+    assert!(!required.contains("sso.secret"), "{required}");
+}
+
+/// Declaring the key on a function of one's own answers the note.
+#[test]
+fn a_key_the_project_declares_itself_has_no_note() {
+    let workspace = Workspace::new();
+    workspace.use_a_package_with_keys();
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"set\""]);
+    workspace.call_the_package(
+        "meta {ctx: {\"mail.key\": {required: false}, \"sso.token\": {required: false}}}",
+    );
+    assert!(workspace.package_notes().is_empty());
+}
+
+#[test]
+fn eval_needs_only_the_keys_its_expression_reaches() {
+    let workspace = Workspace::new();
+    assert_eq!(workspace.hot(&["eval", "add(1, 2)"]).trim(), "3");
+    let output = workspace
+        .command(hot_binary())
+        .args(["eval", "[::alpha::hook/on-lead]"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", text(&output));
+    let out = text(&output);
+    assert!(out.contains("'alpha.token'"), "{out}");
+}
+
+/// The warning is where the function is, not at the top of its file.
+#[test]
+fn a_missing_key_warning_points_at_the_function() {
+    let workspace = Workspace::new();
+    let out = workspace.hot(&["check", "--check.format", "simple"]);
+    let hook = "alpha/src/alpha/hook.hot";
+    let source = std::fs::read_to_string(workspace.dir.path().join(hook)).unwrap();
+    let line = source.lines().position(|l| l == "on-lead").unwrap() + 1;
+    assert!(out.contains(&format!("{hook}:{line}:1: ")), "{out}");
+}
+
+#[test]
+fn a_new_dev_key_is_reported_as_unignored_only_when_it_is() {
+    let workspace = Workspace::new();
+    let gitignore = workspace.dir.path().join(".gitignore");
+    let set = |ignored: &str| {
+        std::fs::remove_file(workspace.dir.path().join("hot/dev.key")).ok();
+        write(&gitignore, ignored);
+        let output = workspace
+            .command(hot_binary())
+            .args(["ctx", "set", "--local", "alpha.token", "\"set\""])
+            .output()
+            .unwrap();
+        let out = text(&output);
+        assert!(output.status.success(), "{out}");
+        assert!(out.contains("Stored in hot/dev.key"), "{out}");
+        out.contains("Add hot/dev.key to .gitignore")
+    };
+    assert!(!set("hot/dev.key\n"));
+    assert!(!set("*.key\n"));
+    assert!(set("target/\n"));
+}
+
+fn free_port() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port().to_string()
+}
+
+impl Workspace {
     /// Runs a command that doesn't end by itself until its output has `text`,
     /// and returns the output up to then.
     fn output_until(&self, args: &[&str], text: &str) -> String {
+        self.start(args, text).1
+    }
+
+    /// The same, leaving the command running until the caller drops it.
+    fn start(&self, args: &[&str], text: &str) -> (Running, String) {
         let log = self.dir.path().join("running.log");
         let file = std::fs::File::create(&log).unwrap();
-        let _running = Running(
+        let running = Running(
             self.command(hot_binary())
                 .args(args)
                 .stdout(file.try_clone().unwrap())
@@ -338,7 +553,7 @@ impl Workspace {
         loop {
             let out = std::fs::read_to_string(&log).unwrap_or_default();
             if out.contains(text) {
-                return out;
+                return (running, out);
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -367,16 +582,7 @@ fn watch_counts_variables_from_the_database_and_the_context_file() {
 #[test]
 fn dev_warns_only_about_variables_that_are_not_set() {
     let workspace = Workspace::new();
-    let dev = || {
-        let port = || {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port().to_string()
-        };
-        workspace.output_until(
-            &["dev", "--api.port", &port(), "--app.port", &port()],
-            "Setting up live build",
-        )
-    };
+    let dev = || workspace.dev_until_ready();
     let before = dev();
     assert!(
         before.contains("1 required context variable is not set"),

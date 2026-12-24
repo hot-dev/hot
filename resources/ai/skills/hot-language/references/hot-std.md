@@ -103,14 +103,14 @@ pmap fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map          // Parallel 
 map-indexed fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map   // Map with (index, element)
 filter fn (coll: Str | Vec | Map, predicate: Fn): Str | Vec | Map   // Keep matching elements
 remove fn (coll: Str | Vec | Map, predicate: Fn): Str | Vec | Map   // Remove matching elements
-reduce fn (coll: Str | Vec | Map, reducer: Fn, initial: Any): Any   // Fold to single value
-mapcat fn (coll: Str | Vec | Map, f: Fn): Str | Vec | Map           // Map then flatten
+reduce fn (coll: Vec | Map, reducer: Fn, initial: Any): Any         // Fold to single value
+mapcat fn (coll: Vec | Map, f: Fn): Vec                             // Map then flatten
 
 // Access
-first fn (coll: Str | Vec | Map): Any                  // First element
-last fn (coll: Str | Vec | Map): Any                   // Last element
-rest fn (coll: Str | Vec | Map): Str | Vec | Map       // All but first
-butlast fn (coll: Str | Vec | Map): Str | Vec | Map    // All but last
+first fn (coll: Str | Vec): Any                        // First element
+last fn (coll: Str | Vec): Any                         // Last element
+rest fn (coll: Str | Vec): Str | Vec                   // All but first
+butlast fn (coll: Str | Vec): Str | Vec                // All but last
 get fn (coll: Map | Vec | Str | Bytes, key: Any): Any             // Get by key/index (null if missing)
 get fn (coll: Map | Vec | Str | Bytes, key: Any, not-found: Any): Any  // Get with default
 length fn (coll: Str | Vec | Map | Bytes): Int         // Number of elements
@@ -132,19 +132,19 @@ zipmap fn (a: Vec, b: Vec): Map                         // Create map from key v
 slice fn (coll: Str | Vec | Map | Bytes, start: Int): Str | Vec | Map | Bytes         // From start to end
 slice fn (coll: Str | Vec | Map | Bytes, start: Int, end: Int): Str | Vec | Map | Bytes  // From start to end (exclusive)
 partition fn (coll: Str | Vec | Map, size: Int): Str | Vec | Map      // Split into groups of size
-partition-by fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map   // Split when func value changes
+partition-by fn (coll: Vec, func: Fn): Vec                           // Split when func value changes
 
 // Order & uniqueness
-sort fn (coll: Str | Vec | Map): Str | Vec | Map                     // Sort ascending
-sort-by fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map        // Sort by key function
-reverse fn (coll: Str | Vec | Map): Str | Vec | Map                  // Reverse order
-distinct fn (coll: Str | Vec | Map): Str | Vec | Map                 // Remove duplicates
-shuffle fn (coll: Str | Vec | Map): Str | Vec | Map                  // Randomize order
+sort fn (coll: Str | Vec): Str | Vec                                 // Sort ascending
+sort-by fn (coll: Vec, func: Fn): Vec                                // Sort by key function
+reverse fn (coll: Str | Vec): Str | Vec                              // Reverse order
+distinct fn (coll: Str | Vec): Str | Vec                             // Remove duplicates
+shuffle fn (coll: Str | Vec): Str | Vec                              // Randomize order
 
 // Query
-some fn (coll: Str | Vec | Map, predicate: Fn): Bool    // true if any element matches
-all fn (coll: Str | Vec | Map, predicate: Fn): Bool     // true if all elements match
-find-first fn (coll: Vec, predicate: Fn): Any           // First match or null (short-circuits)
+some fn (coll: Vec | Map, predicate: Fn): Bool          // true if any element matches
+all fn (coll: Vec | Map, predicate: Fn): Bool           // true if all elements match
+find-first fn (coll: Vec | Map, predicate: Fn): Any     // First match or null (short-circuits)
 
 // Map-specific
 keys fn (coll: Str | Vec | Map): Str | Vec | Map        // Keys of map (or indices of vec/str)
@@ -164,8 +164,8 @@ assoc-in fn (coll: Map | Vec, path: Vec, value: Any): Map | Vec  // Set nested v
 update-in fn (coll: Map | Vec, path: Vec, func: Fn): Map | Vec   // Apply func to nested value
 
 // Interleave & interpose
-interleave fn (a: Str | Vec | Map, b: Str | Vec | Map): Str | Vec | Map  // Alternate elements
-interpose fn (coll: Str | Vec | Map, separator: Any): Str | Vec | Map    // Insert separator between elements
+interleave fn (a: Str | Vec, b: Str | Vec): Vec                          // Alternate elements
+interpose fn (coll: Str | Vec, separator: Any): Str | Vec                // Insert separator between elements
 
 // Range
 range fn (end: Int | Dec): Vec                                           // [0, 1, ..., end-1]
@@ -265,7 +265,7 @@ to-json fn (value: Any): Str                             // Serialize to JSON st
 
 <!-- hot-check: skip -->
 ```hot
-Uuid fn (): Str                                          // Generate new UUID v4
+Uuid fn (): Uuid                                         // New v4 UUID. Not a Str: use Str(Uuid()) for text, JSON and keys
 is-uuid fn (value: Any): Bool                            // true if value is a valid UUID
 ```
 
@@ -282,13 +282,13 @@ secure-compare fn (a: Str, b: Str): Bool                 // Constant-time string
 
 <!-- hot-check: skip -->
 ```hot
-from-xml fn (s: Str): Map                                // Parse XML string to map
-to-xml fn (value: Map): Str                              // Convert map to XML string
-child fn (node: Map, name: Str): Map                     // Get first child element by name
-children fn (node: Map, name: Str): Vec<Map>             // Get all child elements by name
-text fn (node: Map): Str                                 // Get text content of element
-attr fn (node: Map, name: Str): Str                      // Get attribute value
-at fn (node: Map, path: Str): Any                        // Navigate XML path
+from-xml fn (s: Str): Xml                                // Parse an XML string
+to-xml fn (xml: Xml): Str                                // Convert to an XML string
+child fn (xml: Xml, tag: Str): Xml?                      // First child element by name, or null
+children fn (xml: Xml, tag: Str): Vec<Xml>               // Get all child elements by name
+text fn (xml: Xml): Str                                  // Get text content of element
+attr fn (xml: Xml, name: Str): Str?                      // Attribute value, or null
+at fn (xml: Xml, segments: Vec<Str>): Xml?               // Follow child tags: at(doc, ["a", "b"])
 ```
 
 `from-xml` rejects most web pages, and a document with more than one root element. Use [`::hot::html`](#hothtml) for HTML.
@@ -328,11 +328,11 @@ read-file fn (path: Str): Str                            // Read file as UTF-8 s
 read-file-bytes fn (path: Str): Bytes                    // Read file as bytes
 read-file-stream fn (path: Str): Iter                    // Iterate over Bytes chunks without loading the file
 read-file-stream fn (path: Str, opts: Map): Iter         // opts.chunk-size in bytes, default 64 KB
-write-file fn (path: Str, content: Str): Bool            // Write string to file
-write-file-bytes fn (path: Str, content: Bytes): Bool    // Write bytes to file
+write-file fn (path: Str, content: Str): FileMeta        // Write string to file
+write-file-bytes fn (path: Str, content: Bytes): FileMeta // Write bytes to file
 delete-file fn (path: Str): Bool                         // Delete a file
 file-exists fn (path: Str): Bool                         // Check if file exists
-file-info fn (path: Str): Map                            // Get file metadata
+file-info fn (path: Str): FileMeta                       // Get file metadata
 list-files fn (prefix: Str): Vec<FileMeta>               // List files under a prefix, each with its metadata
 ```
 
@@ -367,7 +367,7 @@ assert-eq fn (expected: Any, actual: Any): Bool          // Assert equality
 assert-eq fn (expected: Any, actual: Any, msg: Str): Bool  // Assert equality with message
 fail fn (msg: Str): Failure                              // Halt with error
 fail fn (msg: Str, data: Any): Failure                   // Halt with error and data
-version fn (): Str                                       // Hot runtime version
+version fn (): Version                                   // Hot runtime version: {version, git-sha}
 ```
 
 ---
@@ -720,7 +720,7 @@ Lazy iterator functions. `Iter`, `next`, `collect`, `for-each`, `take` are also 
 Iter fn (coll: Vec): Iter                                // Create iterator from collection
 next fn (iter: Iter): Next                               // Get next value ({value, done})
 collect fn (iter: Iter): Vec                             // Collect remaining to vector
-for-each fn (iter: Iter, fn: Fn): Any                    // Execute fn for each element
+for-each fn (iter: Iter, fn: Fn): Null                   // Execute fn for each element
 take fn (iter: Iter, n: Int): Vec                        // Take first n elements
 range fn (start: Int, end: Int): Iter                    // Range iterator
 range fn (start: Int, end: Int, step: Int): Iter         // Range iterator with step

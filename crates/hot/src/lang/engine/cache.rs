@@ -500,11 +500,18 @@ impl Engine {
 
         // Run the exact same handler/schedule/ctx/box pre-flight as the full
         // Execute pipeline, but against the merged base + eval AST.
-        let ctx_requirements = Self::validate_compiled_program(
+        let (ctx_requirements, _) = Self::validate_compiled_program(
             &mut compiler,
             &merged_ast,
             options.conf,
-            Self::runtime_context_validation_policy(options.context_storage.as_ref()),
+            Self::runtime_context_validation_policy(
+                options.context_storage.as_ref(),
+                eval_ast
+                    .namespaces
+                    .keys()
+                    .map(|ns| ns.to_string())
+                    .collect(),
+            ),
             options.color,
         )?;
 

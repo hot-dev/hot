@@ -9,12 +9,12 @@
 // so imported variables are already resolved from Ref::Var to Ref::Ns.
 // Namespace aliases are resolved using each namespace's `aliases` map.
 
-use crate::lang::ast::{Meta, Namespace, NsPath, Program, Value};
+use crate::lang::ast::{AstNode, Meta, Namespace, NsPath, Program, Value};
 use crate::lang::compiler::box_checker::{
     BoxRequirement, FnBoxRequirement, ProgramBoxRequirements,
 };
 use crate::lang::compiler::ctx_checker::{
-    CtxKeyConfig, NamespaceCtxRequirements, ProgramCtxRequirements,
+    CtxKeyConfig, NamespaceCtxRequirements, PackageKeys, ProgramCtxRequirements,
 };
 use crate::lang::compiler::reads::{Read, free_reads, type_names};
 use crate::val::Val;
@@ -110,6 +110,21 @@ impl CallGraph {
         graph
     }
 
+    /// Every binding the roots get to, the roots included.
+    fn reachable(&self, roots: &[String]) -> AHashSet<String> {
+        let mut visited = AHashSet::new();
+        let mut queue: Vec<String> = roots.to_vec();
+        while let Some(fqn) = queue.pop() {
+            if !visited.insert(fqn.clone()) {
+                continue;
+            }
+            if let Some(callees) = self.edges.get(&fqn) {
+                queue.extend(callees.iter().filter(|c| !visited.contains(*c)).cloned());
+            }
+        }
+        visited
+    }
+
     /// Resolve all ctx requirements reachable from a set of root function FQNs.
     ///
     /// Performs a BFS from the roots through the call graph edges, collecting
@@ -120,17 +135,11 @@ impl CallGraph {
     /// requirements come back sorted by function FQN, then key. Diagnostics
     /// built from them (`missing-context`) are therefore the same every run.
     pub fn resolve_ctx_requirements(&self, roots: &[String]) -> ProgramCtxRequirements {
-        let mut visited = AHashSet::new();
-        let mut queue: Vec<String> = roots.to_vec();
         // key -> (requiring function, its source file, the key's config)
         let mut all_keys: BTreeMap<String, (String, Option<String>, CtxKeyConfig)> =
             BTreeMap::new();
 
-        while let Some(fqn) = queue.pop() {
-            if !visited.insert(fqn.clone()) {
-                continue;
-            }
-
+        for fqn in self.reachable(roots) {
             // Collect ctx requirements from this function
             if let Some(keys) = self.fn_ctx_requirements.get(&fqn) {
                 let source_file = self.fn_source_files.get(&fqn).cloned();
@@ -161,15 +170,6 @@ impl CallGraph {
                         if merged.required {
                             merged.default = None;
                         }
-                    }
-                }
-            }
-
-            // Enqueue callees
-            if let Some(callees) = self.edges.get(&fqn) {
-                for callee in callees {
-                    if !visited.contains(callee) {
-                        queue.push(callee.clone());
                     }
                 }
             }
@@ -207,9 +207,12 @@ impl CallGraph {
     /// binding's own file decides, not its namespace's: every file without an `ns`
     /// declaration shares the root namespace, which a hot-std file creates first.
     pub fn identify_user_roots(&self, program: &Program) -> Vec<String> {
+        self.user_roots(program, |_, _| true)
+    }
+
+    /// The user bindings `include` takes, by their namespace and value.
+    fn user_roots(&self, program: &Program, include: impl Fn(&str, &Value) -> bool) -> Vec<String> {
         let mut roots = Vec::new();
-        let is_user_code =
-            |fqn: &str| !is_package_path(self.fn_source_files.get(fqn).map_or("", String::as_str));
 
         // Values too: they run when the program starts. An import only
         // names something, so what it names counts where it is used, unless
@@ -222,13 +225,79 @@ impl CallGraph {
                     continue;
                 }
                 let fqn = format!("{}/{}", ns_str, var.sym);
-                if is_user_code(&fqn) {
+                if self.is_user_code(&fqn) && include(&ns_str, value) {
                     roots.push(fqn);
                 }
             }
         }
 
         roots
+    }
+
+    fn is_user_code(&self, fqn: &str) -> bool {
+        !is_package_path(self.fn_source_files.get(fqn).map_or("", String::as_str))
+    }
+
+    /// The ctx requirements of one run (`hot run`, `hot eval`), as opposed to
+    /// everything the project deploys: what `run_namespaces`, the file or
+    /// expression being run, can reach, and the project's top-level values
+    /// that call something, which run when any program of the project starts.
+    /// An event handler the run never calls doesn't count.
+    pub fn resolve_run_ctx_requirements(
+        &self,
+        program: &Program,
+        run_namespaces: &[String],
+    ) -> ProgramCtxRequirements {
+        let roots = self.user_roots(program, |ns, value| {
+            run_namespaces.iter().any(|run| run == ns) || runs_at_start(value)
+        });
+        self.resolve_ctx_requirements(&roots)
+    }
+
+    /// The secret keys that package functions reachable from user code read
+    /// without requiring them. Packages declare a credential this way since
+    /// a call can pass its own, so nothing else reports one that isn't set.
+    ///
+    /// A user function that declares one of the keys itself settles it, as
+    /// required or as `{required: false}`, and it isn't listed.
+    pub fn resolve_user_package_keys(&self, program: &Program) -> Vec<PackageKeys> {
+        let reachable = self.reachable(&self.identify_user_roots(program));
+        let declared_by_user: AHashSet<&str> = reachable
+            .iter()
+            .filter(|fqn| self.is_user_code(fqn))
+            .filter_map(|fqn| self.fn_ctx_requirements.get(fqn))
+            .flatten()
+            .map(|key| key.key.as_str())
+            .collect();
+
+        // keys -> the reachable package function that sorts first
+        let mut by_keys: BTreeMap<Vec<String>, &String> = BTreeMap::new();
+        for fqn in reachable.iter().filter(|fqn| !self.is_user_code(fqn)) {
+            let mut keys: Vec<String> = self
+                .fn_ctx_requirements
+                .get(fqn)
+                .into_iter()
+                .flatten()
+                .filter(|key| !key.required && key.default.is_none() && key.secret)
+                .map(|key| key.key.clone())
+                .collect();
+            keys.sort();
+            keys.dedup();
+            if keys.is_empty() || keys.iter().any(|k| declared_by_user.contains(k.as_str())) {
+                continue;
+            }
+            by_keys
+                .entry(keys)
+                .and_modify(|first| *first = (*first).min(fqn))
+                .or_insert(fqn);
+        }
+        by_keys
+            .into_iter()
+            .map(|(keys, used_by)| PackageKeys {
+                used_by: used_by.clone(),
+                keys,
+            })
+            .collect()
     }
 
     /// Resolve all box requirements reachable from a set of root function FQNs.
@@ -301,6 +370,32 @@ impl CallGraph {
     /// Get the number of functions with box requirements
     pub fn box_function_count(&self) -> usize {
         self.fn_box_requirements.len()
+    }
+}
+
+/// Whether a top-level binding can call something when the program starts. A
+/// function, a type or an arrow only defines something. A name for one, or a
+/// Map of them such as an agent's tools, doesn't call it.
+fn runs_at_start(value: &Value) -> bool {
+    fn literal_runs(literal: &Val) -> bool {
+        match literal {
+            Val::Box(boxed) => match boxed.as_any().downcast_ref::<AstNode>() {
+                Some(AstNode(node)) => runs_at_start(node),
+                None => true,
+            },
+            Val::Map(entries) => entries.values().any(literal_runs),
+            Val::Vec(items) => items.iter().any(literal_runs),
+            _ => false,
+        }
+    }
+    match value {
+        Value::Fn(_)
+        | Value::Lambda(_)
+        | Value::TypeDef(_)
+        | Value::TypeImplementation(_)
+        | Value::Ref(_) => false,
+        Value::Val(literal, _) => literal_runs(literal),
+        _ => true,
     }
 }
 

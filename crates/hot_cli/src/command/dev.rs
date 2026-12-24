@@ -324,6 +324,21 @@ fn report_dev_warning(output: DevDiagnosticOutput, context: &str, diagnostic: &s
     }
 }
 
+fn report_dev_note(output: DevDiagnosticOutput, context: &str, details: &str) {
+    if output.destination == DevDiagnosticDestination::Disabled || !tracing::enabled!(Level::INFO) {
+        return;
+    }
+
+    match output.destination {
+        DevDiagnosticDestination::Console => {
+            info!("{}", context);
+            write_console_diagnostic(details);
+        }
+        DevDiagnosticDestination::Log => info!("{}: {}", context, details),
+        DevDiagnosticDestination::Disabled => unreachable!(),
+    }
+}
+
 pub(crate) async fn run_dev(
     conf: Val,
     context_storage: Option<ahash::AHashMap<String, hot::val::Val>>,
@@ -511,6 +526,13 @@ pub(crate) async fn run_dev(
             std::process::exit(1);
         }
     }
+    if let Some(details) = crate::command::context::package_keys_details(&warnings.package_keys) {
+        report_dev_note(
+            diagnostic_output,
+            "hot.dev: your code calls packages whose keys are not set",
+            &details,
+        );
+    }
 
     // `hot dev` keeps the historical session-scoped queue lifecycle even
     // when SQLite is the backend. Reset at startup (rather than shutdown) so
@@ -666,6 +688,10 @@ pub(crate) async fn run_dev(
         None
     };
 
+    // `hot webhooks --local` is a process of its own and can't see a port
+    // given to this one on the command line.
+    crate::command::webhooks::record_dev_api_url(&hot::env::api_url(&conf));
+
     // Now spawn services in order: API, APP, Scheduler, then Worker
     // API and APP don't depend on build, so they can start immediately
     // Both API and APP need the shared stream pub/sub for real-time SSE updates
@@ -781,6 +807,7 @@ pub(crate) async fn run_dev(
     tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
     watcher_handle.abort();
 
+    crate::command::webhooks::forget_dev_api_url();
     info!("hot.dev: all services shut down");
 
     // Force exit to terminate any orphaned spawn_blocking tasks (e.g., VM compilation)

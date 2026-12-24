@@ -3,8 +3,8 @@
 // This module provides comprehensive error handling for the compiler,
 // including pretty error messages using ariadne and error collection.
 
-use ahash::AHashMap;
 use ariadne::{ColorGenerator, Config, Label, Report, ReportKind, Source};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -1637,7 +1637,12 @@ pub struct CompilerErrors {
     /// `is_empty()` to report failure, so they do not fail compilation, but
     /// they are surfaced by `hot check` and the LSP.
     pub warnings: Vec<CompilerError>,
-    pub source_cache: AHashMap<String, String>,
+    /// Credentials packages read and don't require, none of which is set.
+    /// Worth mentioning, but not a warning: the code may not need them.
+    pub package_keys: Vec<crate::lang::compiler::ctx_checker::PackageKeys>,
+    /// By file name. A `BTreeMap` because a hash map takes more room inside
+    /// every `Result` that can hold these errors.
+    pub source_cache: BTreeMap<String, String>,
 }
 
 impl CompilerErrors {
@@ -1645,7 +1650,8 @@ impl CompilerErrors {
         Self {
             errors: Vec::new(),
             warnings: Vec::new(),
-            source_cache: AHashMap::new(),
+            package_keys: Vec::new(),
+            source_cache: BTreeMap::new(),
         }
     }
 
@@ -1688,10 +1694,12 @@ impl CompilerErrors {
     }
 
     /// Drops the `missing-context` warnings for variables that turn out to
-    /// have a value.
+    /// have a value, and the package keys one of which has.
     pub fn drop_missing_context(&mut self, is_set: impl Fn(&str) -> bool) {
         self.warnings
             .retain(|w| !matches!(w, CompilerError::MissingContext { key, .. } if is_set(key)));
+        self.package_keys
+            .retain(|package| !package.keys.iter().any(|key| is_set(key)));
     }
 
     pub fn warnings_len(&self) -> usize {

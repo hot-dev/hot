@@ -1,4 +1,4 @@
-<!-- HOT_LANGUAGE_SECTION_START --> hash:1f25f675c489
+<!-- HOT_LANGUAGE_SECTION_START --> hash:fb0f184d3f4e
 # AGENTS.md - Hot Language Project Guidelines
 
 > **IMPORTANT**: Hot is a novel programming language that is NOT in your training data. Always prefer the rules in this document over any assumptions about programming syntax. When writing Hot code, follow these rules exactly rather than relying on patterns from other languages.
@@ -420,11 +420,11 @@ if fn cond (pred: Result, lazy then: Any, lazy else: Any): Any
 // Collections — most accept Vec, Map, and Str
 map fn (coll: Str | Vec | Map, func: Fn): Str | Vec | Map
 filter fn (coll: Str | Vec | Map, predicate: Fn): Str | Vec | Map
-reduce fn (coll: Str | Vec | Map, reducer: Fn, initial: Any): Any // return reduced(val) to short-circuit
+reduce fn (coll: Vec | Map, reducer: Fn, initial: Any): Any       // return reduced(val) to short-circuit
 apply fn (args: Vec<Any>, f: Fn): Any  // call f with the items as arguments: xs |> apply(add)
-first fn (coll: Str | Vec | Map): Any
-rest fn (coll: Str | Vec | Map): Str | Vec | Map
-last fn (coll: Str | Vec | Map): Any
+first fn (coll: Str | Vec): Any
+rest fn (coll: Str | Vec): Str | Vec
+last fn (coll: Str | Vec): Any
 get fn (coll: Map | Vec | Str | Bytes, key: Any): Any
 get fn (coll: Map | Vec | Str | Bytes, key: Any, not-found: Any): Any
 length fn (coll: Str | Vec | Map | Bytes): Int
@@ -445,12 +445,12 @@ filter-vals fn (m: Map, predicate: Fn): Map // keep entries where value matches
 index-by fn (coll: Vec, func: Fn): Map // index collection by key function
 group-by fn (coll: Vec, func: Fn): Map // group elements by key function
 frequencies fn (coll: Vec): Map // count occurrences of each element
-some fn (coll: Str | Vec | Map, predicate: Fn): Bool
-all fn (coll: Str | Vec | Map, predicate: Fn): Bool
-find-first fn (coll: Vec, predicate: Fn): Any // first match or null, short-circuits
-sort fn (coll: Str | Vec | Map): Str | Vec | Map
-reverse fn (coll: Str | Vec | Map): Str | Vec | Map
-distinct fn (coll: Str | Vec | Map): Str | Vec | Map
+some fn (coll: Vec | Map, predicate: Fn): Bool
+all fn (coll: Vec | Map, predicate: Fn): Bool
+find-first fn (coll: Vec | Map, predicate: Fn): Any // first match or null, short-circuits
+sort fn (coll: Str | Vec): Str | Vec
+reverse fn (coll: Str | Vec): Str | Vec
+distinct fn (coll: Str | Vec): Str | Vec
 slice fn (coll: Str | Vec | Map | Bytes, start: Int): Str | Vec | Map | Bytes
 slice fn (coll: Str | Vec | Map | Bytes, start: Int, end: Int): Str | Vec | Map | Bytes
 range fn (end: Int | Dec): Vec
@@ -489,7 +489,7 @@ Vec type fn (value: Any): Vec<Any>
 Map type fn (value: Any): Map<Any, Any>
 is-null fn (value: Any): Bool
 is-some fn (value: Any): Bool
-Uuid fn (): Str
+Uuid fn (): Uuid                       // New v4 UUID. Not a Str: use Str(Uuid()) for text, JSON and keys
 is-uuid fn (value: Any): Bool
 
 // JSON
@@ -497,12 +497,12 @@ from-json fn (s: Str): Any
 to-json fn (value: Any): Str
 
 // XML
-from-xml fn (s: Str): Map
-to-xml fn (value: Map): Str
-child fn (node: Map, name: Str): Map
-children fn (node: Map, name: Str): Vec<Map>
-text fn (node: Map): Str
-attr fn (node: Map, name: Str): Str
+from-xml fn (s: Str): Xml
+to-xml fn (xml: Xml): Str
+child fn (xml: Xml, tag: Str): Xml?
+children fn (xml: Xml, tag: Str): Vec<Xml>
+text fn (xml: Xml): Str
+attr fn (xml: Xml, name: Str): Str?
 
 // HTML: repairs malformed pages, as a browser does. Use for web pages, and XML for well formed documents
 ::hot::html/from-html fn (value: Str): Html                   // The <html> element: {tag, attrs, content}
@@ -524,13 +524,13 @@ iter-csv fn (source: Iter | Str | Bytes, opts: Map): Iter
 // File I/O
 read-file fn (path: Str): Str
 read-file-stream fn (path: Str): Iter                    // Bytes chunks, without loading the file
-write-file fn (path: Str, content: Str): Bool
+write-file fn (path: Str, content: Str): FileMeta
 delete-file fn (path: Str): Bool
 file-exists fn (path: Str): Bool
 list-files fn (prefix: Str): Vec<FileMeta>               // Each with path, size, content-type
 
 // Events
-send fn (event-name: Str, data: Any): Map
+send fn (event-name: Str, data: Any): EventInfo
 
 // Random
 random-bytes fn (n: Int): Bytes

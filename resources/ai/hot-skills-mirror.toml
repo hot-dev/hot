@@ -9,4 +9,4 @@ tree_hash = "da29bb753d798dbcf53a5f2959ab5ad9729d463abf730263ca0d79f4710c9999"
 [skills."hot-language"]
 source_path = "resources/ai/skills/hot-language"
 mirror_path = "skills/hot-language"
-tree_hash = "c89978aaa9d0c6363c1841a99ed261058dfd00a9481db6ef23236f02efa8b1ae"
+tree_hash = "57365cf95e00128ed638854fda72fd0e3034d2aa26024f556b487be244f9d138"
