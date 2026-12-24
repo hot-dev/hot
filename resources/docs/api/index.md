@@ -1411,6 +1411,9 @@ Subscribe to real-time events for the entire environment via Server-Sent Events 
 | `stream:created` | A new stream was created |
 | `task:started` | A task started running. Carries `task_id`, `stream_id`, `function_name`, and `task_type` |
 | `task:complete` | A task finished. Carries `task_id`, `stream_id`, `function_name`, `status`, `duration_ms`, and `error` |
+| `env:gap` | Only after a request with `Last-Event-ID`: some events since then are gone. Carries `env_id` |
+
+Each event has an `id`. To get the events you missed after a lost connection, send the last one back in the `Last-Event-ID` header, as with [streams](#continue-after-a-lost-connection).
 
 **Example Events:**
 
@@ -1591,13 +1594,19 @@ POST /v1/streams/{stream_id}/subscribe
 
 Subscribe to an existing stream to receive real-time updates. `POST` is the same subscription for clients that open a stream with a request. It takes no body and returns the same events.
 
-A subscription starts at the newest entry: `stream:data` sent before it opened is not replayed. To publish an event and read everything its run sends, use [Subscribe with Event](#subscribe-with-event-atomic).
+A new subscription starts at the newest entry: `stream:data` sent before it opened is not replayed. A client that lost its connection can [continue where it was](#continue-after-a-lost-connection). To publish an event and read everything its run sends, use [Subscribe with Event](#subscribe-with-event-atomic).
 
 **Query Parameters:**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `project` | string | Optional project ID or name. Only runs of that project are sent |
+
+**Headers:**
+
+| Header | Description |
+|--------|-------------|
+| `Last-Event-ID` | Optional. The last event ID an earlier connection to this stream received. See [Continue After a Lost Connection](#continue-after-a-lost-connection) |
 
 **Response:** `text/event-stream`
 
@@ -1612,6 +1621,7 @@ A subscription starts at the newest entry: `stream:data` sent before it opened i
 | `task:update` | Latest persisted state of a task belonging to this stream |
 | `stream:data` | Real-time data from the run (e.g., AI tokens) |
 | `stream:complete` | The subscription reached its 5 minute limit. The data is `{"type":"stream:complete","stream_id":"..."}` and the connection closes |
+| `stream:gap` | Only after a request with `Last-Event-ID`: some `stream:data` since then is gone. The data is `{"type":"stream:gap","stream_id":"..."}` |
 
 **Example Event:**
 
@@ -1653,6 +1663,24 @@ single stream subscription useful for coordinating several tasks. Use the
 task-specific subscription when the client only needs one task and wants the
 connection to close automatically at that task's terminal state.
 
+##### Continue After a Lost Connection
+
+Some events carry an `id`. The connection also starts with an `id` alone, before any event:
+
+```
+id: 1798070400000-0
+
+event: stream:data
+id: 1798070412345-0
+data: {"type":"stream:data","run_id":"...","data_type":"ai:delta","payload":{"text":"Hello"}}
+```
+
+Keep the last `id` you received. When the connection drops, or ends with `stream:complete`, subscribe to the same stream again with that value in the `Last-Event-ID` header. You then get the `stream:data` you missed, followed by what is new. A browser's `EventSource` does this by itself.
+
+- Don't read anything into an `id`. It is only good for the stream it came from.
+- `run:start`, `run:stop`, `run:fail`, `run:cancel` and `task:update` start over on every connection, because they report the current state. Tell repeated ones apart by `run_id` and `task_id`.
+- Hot keeps about the last 1,000 entries of a stream, and removes them two hours after the last one with the default run timeout. If some of what you missed is gone, the connection begins with `stream:gap`. Read the run's result with [Get Run](#get-run) if you need all of it.
+
 #### Subscribe with Event (Atomic)
 
 ```http
@@ -1682,7 +1710,7 @@ Accept: text/event-stream
 | `stream_id` | No | Continue an existing stream; if omitted, creates a new stream |
 | `event_id` | No | UUID you choose for the event, which makes the request safe to send again |
 
-With an `event_id`, a request that is [the same event](#sending-a-publish-again) as an earlier one publishes nothing new. It subscribes to that event's stream and reports the runs already there, so a client that lost its connection can send the request again. `stream:data` sent while no one was connected isn't repeated.
+With an `event_id`, a request that is [the same event](#sending-a-publish-again) as an earlier one publishes nothing new. It subscribes to that event's stream and reports the runs already there, so a client that lost its connection can send the request again. Add the last event ID as `Last-Event-ID` to get the [`stream:data` you missed](#continue-after-a-lost-connection) as well.
 
 **Query Parameters:**
 

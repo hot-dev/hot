@@ -393,6 +393,21 @@ pub trait StreamSubscriber: Send {
     /// many more were published, skips the oldest of them. Callers that
     /// need every event keep a fallback, such as polling.
     async fn next(&mut self) -> StreamNext;
+
+    /// Where the subscription is in its channel: after the last event `next`
+    /// returned. `subscribe_in_env_after` continues from there, in any
+    /// process. `None` when this subscription can't be continued.
+    fn position(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A subscription that continues from the position of an earlier one.
+pub struct Resumed<S: ?Sized> {
+    pub subscriber: Box<S>,
+    /// Whether every event since then is still there to deliver. When it is
+    /// not, some may be missing before the first one.
+    pub complete: bool,
 }
 
 /// Factory for creating stream subscribers
@@ -417,6 +432,15 @@ pub trait StreamSubscriberFactory: Send + Sync {
         env_id: Uuid,
         stream_id: Uuid,
     ) -> Result<Box<dyn StreamSubscriber>, StreamPubSubError>;
+
+    /// Subscribe as `subscribe_in_env` does, starting after `position`. One
+    /// that this channel can't have given starts at the newest event.
+    async fn subscribe_in_env_after(
+        &self,
+        env_id: Uuid,
+        stream_id: Uuid,
+        position: &str,
+    ) -> Result<Resumed<dyn StreamSubscriber>, StreamPubSubError>;
 }
 
 /// Trait for publishing environment-level events (for dashboard real-time updates)
@@ -436,6 +460,11 @@ pub trait EnvSubscriber: Send {
     /// Returns `None` if the subscription is closed or an error occurred.
     /// Cancel-safe, with the same delivery guarantee as `StreamSubscriber`.
     async fn next(&mut self) -> Option<EnvEvent>;
+
+    /// As `StreamSubscriber::position`.
+    fn position(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Factory for creating environment subscribers
@@ -446,6 +475,24 @@ pub trait EnvSubscriberFactory: Send + Sync {
         &self,
         env_id: Uuid,
     ) -> Result<Box<dyn EnvSubscriber>, StreamPubSubError>;
+
+    /// As `StreamSubscriberFactory::subscribe_in_env_after`.
+    async fn subscribe_env_after(
+        &self,
+        env_id: Uuid,
+        position: &str,
+    ) -> Result<Resumed<dyn EnvSubscriber>, StreamPubSubError>;
+}
+
+/// Positions of both back ends are `<milliseconds>-<number>`, the form of a
+/// Redis stream entry ID.
+fn parse_position(position: &str) -> Option<(u64, u64)> {
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        text.parse().ok().filter(|_| digits)
+    };
+    let (time, sequence) = position.split_once('-')?;
+    Some((number(time)?, number(sequence)?))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -679,6 +726,18 @@ impl StreamSubscriberFactory for StreamPubSub {
             StreamPubSub::Redis(r) => r.subscribe_in_env(env_id, stream_id).await,
         }
     }
+
+    async fn subscribe_in_env_after(
+        &self,
+        env_id: Uuid,
+        stream_id: Uuid,
+        position: &str,
+    ) -> Result<Resumed<dyn StreamSubscriber>, StreamPubSubError> {
+        match self {
+            StreamPubSub::Memory(m) => m.subscribe_in_env_after(env_id, stream_id, position).await,
+            StreamPubSub::Redis(r) => r.subscribe_in_env_after(env_id, stream_id, position).await,
+        }
+    }
 }
 
 #[async_trait]
@@ -740,6 +799,17 @@ impl EnvSubscriberFactory for StreamPubSub {
         match self {
             StreamPubSub::Memory(m) => m.subscribe_env(env_id).await,
             StreamPubSub::Redis(r) => r.subscribe_env(env_id).await,
+        }
+    }
+
+    async fn subscribe_env_after(
+        &self,
+        env_id: Uuid,
+        position: &str,
+    ) -> Result<Resumed<dyn EnvSubscriber>, StreamPubSubError> {
+        match self {
+            StreamPubSub::Memory(m) => m.subscribe_env_after(env_id, position).await,
+            StreamPubSub::Redis(r) => r.subscribe_env_after(env_id, position).await,
         }
     }
 }
