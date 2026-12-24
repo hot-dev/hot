@@ -10,6 +10,11 @@ SIL Open Font License, Version 1.1. See
 resources/app/assets/fonts/LICENSE-FiraSans.txt and
 resources/app/assets/fonts/LICENSE-FiraCode.txt for license details.
 
+The Windows installers include Microsoft Visual C++ Runtime files
+(msvcp140.dll, msvcp140_1.dll, vcruntime140.dll and vcruntime140_1.dll),
+copyright Microsoft Corporation, redistributed unmodified under the Microsoft
+Visual Studio license terms.
+
 Third-party browser libraries:
 
 The Hot App serves these libraries, vendored unmodified from their upstream
