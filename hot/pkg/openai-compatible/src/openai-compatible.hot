@@ -161,7 +161,7 @@ Preset({
 
 OPENROUTER
 meta {
-    doc: "OpenRouter: one key for hundreds of models. Model ids keep their vendor prefix (`anthropic/claude-sonnet-4.5`), so route them as `openrouter/anthropic/claude-sonnet-4.5`."
+    doc: "OpenRouter: one key for hundreds of models. Model ids keep their vendor prefix (`anthropic/claude-sonnet-5.6`), so route them as `openrouter/anthropic/claude-sonnet-5.6`."
 }
 
 Preset({
@@ -698,7 +698,7 @@ meta {
     ```hot
     ::oc ::openai-compatible
 
-    ::openai-compatible::chat/chat(::oc/openrouter(), "anthropic/claude-sonnet-4.5", "Say hi")
+    ::openai-compatible::chat/chat(::oc/openrouter(), "anthropic/claude-sonnet-5.6", "Say hi")
 
     // Another tenant's key, for one call
     ::oc/openrouter({api-key: ::hot::ctx/get("tenant.openrouter.key")})

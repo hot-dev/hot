@@ -37,7 +37,7 @@ meta {
     opts ::ai::chat/ChatOptions({
         chat-fn: ::aws::bedrock::chat-tools/chat-with-tools,
         chat-stream-fn: ::aws::bedrock::chat-tools/chat-with-tools-stream,
-        model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model: "us.anthropic.claude-sonnet-5-6",
         tools: [::ai::tool/from-fn(bigger)]
     })
     answer ::ai::chat/run-loop(opts, "Which is larger, 17 or 25?")
@@ -79,9 +79,12 @@ meta {
       name (the model must call that one). Sent as `toolConfig.toolChoice`.
     - `additional-fields`: `additionalModelRequestFields`, for model
       settings Converse doesn't name, such as Claude's
-      `{thinking: {type: "enabled", budget_tokens: 2048}}`.
+      `{thinking: {type: "adaptive"}}`.
     - `guardrail`: `guardrailConfig`
       (`{guardrailIdentifier, guardrailVersion}`).
+
+    Current Claude models refuse `temperature` and `top-p` unless the value is
+    the default, and refuse a `tool-mode` that makes them call a tool.
     """
 }
 type {
@@ -537,12 +540,12 @@ meta {
     ```hot
     options ::aws::bedrock::chat-tools/ChatRequestOptions({
         max-tokens: 8192,
-        additional-fields: {thinking: {type: "enabled", budget_tokens: 2048}}
+        additional-fields: {thinking: {type: "adaptive"}}
     })
     chat (model, messages, system, tools) {
         ::aws::bedrock::chat-tools/chat-with-tools-options(model, messages, system, tools, options)
     }
-    opts ::ai::chat/ChatOptions({chat-fn: chat, model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat, model: "us.anthropic.claude-sonnet-5-6"})
     ```
     """
 }
@@ -907,7 +910,7 @@ meta {
 
     ```hot
     ::aws::bedrock::chat-tools/is-bedrock-model("bedrock/us.amazon.nova-pro-v1:0")  // => true
-    ::aws::bedrock::chat-tools/is-bedrock-model("claude-sonnet-4-5")              // => false
+    ::aws::bedrock::chat-tools/is-bedrock-model("claude-sonnet-5-6")              // => false
     ```
     """
 }

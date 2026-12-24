@@ -48,7 +48,7 @@ Be concise, privacy-aware, and explicit when forgetting or exporting memory.
 """
 
 agent PersonalAgent({
-    model: ::ctx/get("personal.model", "claude-sonnet-4-5"),
+    model: ::ctx/get("personal.model", "claude-sonnet-5-6"),
     system-prompt: ::ctx/get("personal.system", SYSTEM_PROMPT),
 })
 

@@ -55,7 +55,7 @@ meta {
     **Example**
 
     ```hot
-    body {model: "claude-sonnet-4-5", max_tokens: 256, stream: true, messages: [{role: "user", content: "Hello!"}]}
+    body {model: "claude-sonnet-5-6", max_tokens: 8192, stream: true, messages: [{role: "user", content: "Hello!"}]}
     response ::anthropic::api/call-stream("POST", "/v1/messages", {}, body, "sse", {})
     if(gte(response.status, 400), err(::anthropic::api/refused-stream(response)), response)
     ```
@@ -307,8 +307,8 @@ meta {
 
     ```hot
     response ::anthropic::api/call-stream("POST", "/v1/messages", {}, {
-      model: "claude-sonnet-4-5",
-      max_tokens: 256,
+      model: "claude-sonnet-5-6",
+      max_tokens: 8192,
       stream: true,
       messages: [{role: "user", content: "Hello!"}]
     }, "sse", {})
@@ -347,8 +347,8 @@ meta {
 
     // POST with body
     response ::anthropic::api/request("POST", "https://api.anthropic.com/v1/messages", {}, {
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         messages: [{role: "user", content: "Hello!"}]
     })
 
@@ -397,8 +397,8 @@ meta {
 
     ```hot
     response ::anthropic::api/request-stream("POST", "https://api.anthropic.com/v1/messages", {}, {
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         stream: true,
         messages: [{role: "user", content: "Hello!"}]
     })

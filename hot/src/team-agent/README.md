@@ -204,7 +204,7 @@ hot ctx set gemini.api.key    "..."         # gemini-* models
 hot ctx set xai.api.key       "xai-..."     # grok-* models
 
 # Optional
-hot ctx set brain.model            "claude-sonnet-4-5"
+hot ctx set brain.model            "claude-sonnet-5-6"
 hot ctx set brain.polling.enabled  "true"      # local dev
 hot ctx set telegram.webhook.secret "<random>" # production webhook verification
 ```

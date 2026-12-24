@@ -9,7 +9,7 @@ AWS Bedrock API bindings for foundation model inference (Claude, Titan, Llama, M
 
 // Converse API (unified multi-model interface)
 // Use cross-region inference profile format: us.<provider>.<model>
-response ::bedrock/converse("us.anthropic.claude-3-haiku-20240307-v1:0", [
+response ::bedrock/converse("us.anthropic.claude-haiku-5-5", [
     {role: "user", content: [{text: "Explain quantum computing"}]}
 ])
 
@@ -17,7 +17,7 @@ response ::bedrock/converse("us.anthropic.claude-3-haiku-20240307-v1:0", [
 models ::bedrock/list-foundation-models()
 
 // Get model details
-model ::bedrock/get-foundation-model("anthropic.claude-3-haiku-20240307-v1:0")
+model ::bedrock/get-foundation-model("anthropic.claude-haiku-5-5")
 ```
 
 ## Tool calling with hot-ai
@@ -40,7 +40,7 @@ answer ::ai::chat/run-loop(opts, "What's the weather in Paris?")
 
 `provider-opts` takes the per-call credential keys below (`access-key-id`, `secret-access-key`, `session-token`, `region`, ...); leave it out to use ctx. `::aws::bedrock::chat-tools/provider()` registers Bedrock with `::ai::chat/with-providers` for ids written as `bedrock/<model id>`.
 
-- Reasoning blocks from extended thinking ride on the first call's `ToolCall.meta` and go back on the next turn, as Claude requires. Turn thinking on with `ChatRequestOptions({additional-fields: {thinking: {type: "enabled", budget_tokens: 2048}}})` through `chat-with-tools-options`.
+- Reasoning blocks from extended thinking ride on the first call's `ToolCall.meta` and go back on the next turn, as Claude requires. Claude Sonnet 5.6, Opus 5.6 and Haiku 5.5 think by default. On Claude 4.6 to 4.8, turn it on with `ChatRequestOptions({additional-fields: {thinking: {type: "adaptive"}}})` through `chat-with-tools-options`.
 - The stream arrives as one AWS event stream body, so `run-loop-stream` gets every delta once the reply is in, not token by token.
 - A refused call is an Err holding `AwsError`. An exception inside the stream, a stream with no stop reason and a reply with no text and no call are Errs holding a `ReplyError`.
 
@@ -75,14 +75,14 @@ Where a function's last parameter is already a Map, `opts` comes after it, and a
 
 ## Supported Models
 
-- **Anthropic Claude**: claude-3-opus, claude-3-sonnet, claude-3-haiku, claude-3-5-sonnet
+- **Anthropic Claude**: claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5
 - **Amazon Titan**: titan-text-express, titan-text-lite, titan-embed
 - **Meta Llama**: llama-2-13b, llama-2-70b, llama-3-8b, llama-3-70b
 - **Mistral AI**: mistral-7b, mixtral-8x7b, mistral-large
 - **Cohere**: command, command-light, embed
 - **AI21 Labs**: jurassic-2
 
-**Note:** Model invocation requires cross-region inference profiles (e.g., `us.anthropic.claude-3-haiku-20240307-v1:0`).
+**Note:** Model invocation requires cross-region inference profiles (e.g., `us.anthropic.claude-haiku-5-5`).
 
 ## Required IAM Permissions
 

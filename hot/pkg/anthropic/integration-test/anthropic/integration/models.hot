@@ -33,9 +33,9 @@ fn () {
 test-models-get
 meta ["test"]
 fn () {
-    model ::anthropic::models/get("claude-3-haiku-20240307")
+    model ::anthropic::models/get("claude-haiku-5-5")
 
-    assert-eq("claude-3-haiku-20240307", model.id, "Model id should match")
+    assert-eq("claude-haiku-5-5", model.id, "Model id should match")
     assert(model.display_name, "Model should have display_name")
     assert(model.created_at, "Model should have created_at")
 }
@@ -43,8 +43,8 @@ fn () {
 test-models-get-sonnet
 meta ["test"]
 fn () {
-    model ::anthropic::models/get("claude-sonnet-4-20250514")
+    model ::anthropic::models/get("claude-sonnet-5-6")
 
-    assert-eq("claude-sonnet-4-20250514", model.id, "Model id should match")
+    assert-eq("claude-sonnet-5-6", model.id, "Model id should match")
     assert(model.display_name, "Model should have display_name")
 }
