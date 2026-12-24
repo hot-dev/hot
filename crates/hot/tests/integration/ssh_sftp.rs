@@ -334,12 +334,21 @@ async fn server_with_keys(
     Arc<parking_lot::Mutex<Fs>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let config = Arc::new(server::Config {
-        keys,
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = keys;
+    server_with_config(config).await
+}
+
+async fn server_with_config(
+    mut config: server::Config,
+) -> (
+    u16,
+    Arc<parking_lot::Mutex<Fs>>,
+    tokio::task::JoinHandle<()>,
+) {
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let fs = Arc::new(parking_lot::Mutex::new(Fs::default()));
@@ -672,6 +681,25 @@ async fn public_key_pin_selects_its_host_key_type() {
             "{message}"
         );
         assert!(message.contains(&ed25519_pin), "{message}");
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servers_limited_to_a_large_diffie_hellman_group_are_reachable() {
+    use russh::keys::{Algorithm, PrivateKey};
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let pin = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let mut config = server::Config::default();
+    config.keys = vec![key];
+    config.preferred.kex = vec![russh::kex::DH_G16_SHA512].into();
+    let (port, _, server) = server_with_config(config).await;
+    tokio::task::spawn_blocking(move || {
+        let mut vm = new_vm(Val::map_empty());
+        let conn = ok(connect(&mut vm, &[options(port, &pin)]));
+        ok(close(&mut vm, &[conn]));
     })
     .await
     .unwrap();
