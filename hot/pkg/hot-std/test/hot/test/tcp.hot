@@ -24,6 +24,16 @@ meta ["test"] fn () {
     assert(is-err(::tcp/connect("127.0.0.1", 99999)), "port 99999 is invalid")
 }
 
+// Typed options are read like a plain map: both report the bad timeout
+// instead of connecting with the default one
+test-connect-reads-typed-options
+meta ["test"] fn () {
+    typed ::tcp/connect("127.0.0.1", 1, ::tcp/TcpOptions({timeout: -1}))
+    plain ::tcp/connect("127.0.0.1", 1, {timeout: -1})
+    assert(contains(err-value(typed), "timeout must be >= 0"), "typed timeout is read")
+    assert-eq(err-value(plain), err-value(typed), "both forms give the same error")
+}
+
 // Unresolvable hosts return an error Result
 test-connect-bad-host
 meta ["test"] fn () {

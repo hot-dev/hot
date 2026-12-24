@@ -12,7 +12,6 @@
 use crate::lang::hot::tcp::{TcpStreamState, build_conn_map, extract_handle};
 use crate::lang::hot::r#type::HotResult;
 use crate::val::Val;
-use crate::val::ValIndexMap;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -81,16 +80,18 @@ struct UpgradeOpts {
     client_key_pem: Option<String>,
 }
 
-fn get_str(m: &ValIndexMap, key: &str) -> Option<String> {
-    match m.get(&Val::from(key)) {
+/// A string option. `Val::get` reads the fields of a plain map and of a typed
+/// `TlsOptions({...})` alike.
+fn get_str(opts: &Val, key: &str) -> Option<String> {
+    match opts.get(key) {
         Some(Val::Str(s)) => Some(s.to_string()),
         _ => None,
     }
 }
 
 fn parse_opts(fn_name: &str, opts: Option<&Val>) -> Result<UpgradeOpts, Val> {
-    let m = match opts {
-        Some(Val::Map(m)) => m,
+    let opts = match opts {
+        Some(opts @ Val::Map(_)) => opts,
         Some(Val::Null) | None => {
             return Ok(UpgradeOpts {
                 server_name: None,
@@ -103,8 +104,8 @@ fn parse_opts(fn_name: &str, opts: Option<&Val>) -> Result<UpgradeOpts, Val> {
         Some(_) => return Err(err_val(format!("{}: options must be a map", fn_name))),
     };
 
-    let insecure = match m.get(&Val::from("mode")) {
-        Some(Val::Str(s)) => match &**s {
+    let insecure = match opts.get("mode") {
+        Some(Val::Str(s)) => match &*s {
             "verify-full" => false,
             "insecure" => true,
             other => {
@@ -114,14 +115,14 @@ fn parse_opts(fn_name: &str, opts: Option<&Val>) -> Result<UpgradeOpts, Val> {
                 )));
             }
         },
-        None => false,
+        Some(Val::Null) | None => false,
         Some(_) => {
             return Err(err_val(format!("{}: mode must be a string", fn_name)));
         }
     };
 
-    let client_cert_pem = get_str(m, "client-cert-pem");
-    let client_key_pem = get_str(m, "client-key-pem");
+    let client_cert_pem = get_str(opts, "client-cert-pem");
+    let client_key_pem = get_str(opts, "client-key-pem");
     if client_cert_pem.is_some() != client_key_pem.is_some() {
         return Err(err_val(format!(
             "{}: client-cert-pem and client-key-pem must be provided together",
@@ -130,9 +131,9 @@ fn parse_opts(fn_name: &str, opts: Option<&Val>) -> Result<UpgradeOpts, Val> {
     }
 
     Ok(UpgradeOpts {
-        server_name: get_str(m, "server-name"),
+        server_name: get_str(opts, "server-name"),
         insecure,
-        ca_pem: get_str(m, "ca-pem"),
+        ca_pem: get_str(opts, "ca-pem"),
         client_cert_pem,
         client_key_pem,
     })
@@ -370,6 +371,7 @@ pub fn peer_cert_hash(args: &[Val]) -> HotResult<Val> {
 mod tests {
     use super::*;
     use crate::lang::hot::tcp;
+    use crate::val::ValIndexMap;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
@@ -488,6 +490,10 @@ bFnC3vIJb6vFzmYBofuCaGXWbIQ/HnZsZRgEOTBaN3XlJ5J3WUMER9wT\n\
                 ("server-name", Val::from("localhost")),
                 ("ca-pem", Val::from(TEST_CA_PEM)),
             ]);
+            // A typed `TlsOptions({...})` trusts the same CA.
+            let typed = crate::val!({"$type": "::hot::tls/TlsOptions", "$val": opts.clone()});
+            let typed_conn = unwrap_ok(upgrade(&[connect_plain(port), typed]));
+            unwrap_ok(tcp::close(&[typed_conn]));
             let tls_conn = unwrap_ok(upgrade(&[conn, opts]));
 
             // Map is flagged as TLS
@@ -602,6 +608,15 @@ bFnC3vIJb6vFzmYBofuCaGXWbIQ/HnZsZRgEOTBaN3XlJ5J3WUMER9wT\n\
             // bad mode
             let opts = opts_map(&[("mode", Val::from("yolo"))]);
             expect_err(upgrade(&[conn.clone(), opts]));
+            // Typed options are checked too, and a null field is one not given.
+            for (fields, valid) in [
+                (crate::val!({"mode": "yolo"}), false),
+                (crate::val!({"client-key-pem": "key"}), false),
+                (crate::val!({"mode": null, "ca-pem": null}), true),
+            ] {
+                let typed = crate::val!({"$type": "::hot::tls/TlsOptions", "$val": fields});
+                assert_eq!(parse_opts("test", Some(&typed)).is_ok(), valid, "{typed:?}");
+            }
             unwrap_ok(tcp::close(&[conn]));
         })
         .await
