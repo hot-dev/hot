@@ -43,12 +43,15 @@ pub(crate) async fn run_eval(
     // live-build records are mutated. None means an explicit empty key set,
     // not structural-only validation.
     let ad_hoc_default_db = runs_without_database(conf);
+    // A fresh checkout's local SQLite database is created on first use.
+    crate::command::init::prepare_local_database(conf, providers).await?;
+    let context_storage =
+        crate::command::context::context_for_local_run(conf, &project_name, context_storage)
+            .await?;
     let available_context_keys = context_storage
         .as_ref()
         .map(|storage| storage.keys().cloned().collect())
         .unwrap_or_default();
-    // A fresh checkout's local SQLite database is created on first use.
-    crate::command::init::prepare_local_database(conf, providers).await?;
     setup_live_build_for_dev_with_context(
         conf,
         global_options,
@@ -253,11 +256,15 @@ pub(crate) async fn run_eval(
                 } else {
                     conf.clone()
                 };
-                println!("{}", result.format_with_conf(Some(&display_conf)));
+                let shown = crate::command::run::printed_result(execution_context.as_ref(), result);
+                println!("{}", shown.format_with_conf(Some(&display_conf)));
             }
             Ok(())
         }
-        Err(e) => Err(format!("Evaluation error: {}", e)),
+        Err(e) => Err(format!(
+            "Evaluation error: {}",
+            crate::command::run::mask_error(execution_context.as_ref(), e)
+        )),
     };
     crate::command::run::combine_execution_and_delivery_results(
         result,
