@@ -398,3 +398,140 @@ fn dev_warns_only_about_variables_that_are_not_set() {
     assert!(broken.contains("Source validation failed"), "{broken}");
     assert!(broken.contains("no-such-fn"), "{broken}");
 }
+
+/// Code run from the command line sees the variables `hot ctx set --local` and
+/// Hot App save, as code `hot dev` runs does.
+#[test]
+fn run_eval_and_repl_use_variables_from_the_local_database() {
+    let workspace = Workspace::new();
+    // In a folder of its own: `hot run` reads every file beside the one it runs.
+    write(
+        &workspace.dir.path().join("scripts/once.hot"),
+        "::once ns\n\nvalue ::hot::ctx/get(\"alpha.token\")\n",
+    );
+    let output = |args: &[&str]| workspace.command(hot_binary()).args(args).output().unwrap();
+    for args in [["eval", "add(1, 2)"], ["run", "scripts/once.hot"]] {
+        let output = output(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let error = text(&output);
+        assert!(error.contains("variable 'alpha.token'"), "{error}");
+    }
+
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"from-database\""]);
+    assert_eq!(workspace.hot(&["eval", "add(1, 2)"]).trim(), "3");
+    let read = "::hot::ctx/get(\"alpha.token\")";
+    for args in [["eval", read], ["run", "scripts/once.hot"]] {
+        let out = workspace.hot(&args);
+        assert_eq!(out.trim(), "\"from-database\"", "{args:?}");
+    }
+    let session = |command: &mut Command, input: &str| {
+        use std::io::Write;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        text(&child.wait_with_output().unwrap())
+    };
+    let out = session(
+        workspace.command(hot_binary()).arg("repl"),
+        &format!("{read}\n"),
+    );
+    assert!(out.contains("from-database"), "{out}");
+    let out = session(&mut workspace.command(hot_binary()), read);
+    assert!(out.contains("from-database"), "{out}");
+
+    // Another project's variable doesn't count.
+    let output = output(&["eval", "add(1, 2)", "-p", "beta"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output).contains("variable 'beta.token'"));
+}
+
+/// The precedence is `hot dev`'s: a saved variable overrides the context
+/// file's, which holds for the rest.
+#[test]
+fn a_saved_variable_overrides_the_context_file() {
+    let workspace = Workspace::new();
+    write(
+        &workspace.dir.path().join("hot/ctx.hot"),
+        "::hot::run::ctx ns\n\n\
+         ::hot::ctx/set({\"alpha.token\": \"from-file\", \"alpha.other\": \"file-only\"})\n",
+    );
+    let both = "[::hot::ctx/get(\"alpha.token\"), ::hot::ctx/get(\"alpha.other\")] |> join(\" \")";
+    assert_eq!(
+        workspace.hot(&["eval", both]).trim(),
+        "\"from-file file-only\""
+    );
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"from-database\""]);
+    assert_eq!(
+        workspace.hot(&["eval", both]).trim(),
+        "\"from-database file-only\""
+    );
+}
+
+/// Code that doesn't need an unreadable variable still runs. Code that does
+/// is told it is missing, after a warning that says why.
+#[test]
+fn a_variable_that_cannot_be_decrypted_is_left_out_with_a_warning() {
+    let workspace = Workspace::new();
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"from-database\""]);
+    workspace.hot(&["ctx", "set", "--local", "unused", "\"private-value\""]);
+    write(
+        &workspace.dir.path().join("hot/ctx.hot"),
+        "::hot::run::ctx ns\n\n::hot::ctx/set(\"alpha.token\", \"from-file\")\n",
+    );
+    let eval = || {
+        workspace
+            .command(hot_binary())
+            .args(["eval", "::hot::ctx/get(\"alpha.token\")"])
+            .output()
+            .unwrap()
+    };
+    let key = workspace.dir.path().join("hot/dev.key");
+    for replacement in [Some("ab".repeat(32)), None] {
+        match &replacement {
+            Some(other) => std::fs::write(&key, other).unwrap(),
+            None => std::fs::remove_file(&key).unwrap(),
+        }
+        let output = eval();
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "\"from-file\""
+        );
+        let warnings = String::from_utf8_lossy(&output.stderr);
+        for name in ["'alpha.token'", "'unused'"] {
+            assert!(warnings.contains(name), "{warnings}");
+        }
+        assert!(warnings.contains("hot ctx set --local"), "{warnings}");
+        assert!(!key.exists() || replacement.is_some(), "made a new key");
+    }
+
+    std::fs::remove_file(workspace.dir.path().join("hot/ctx.hot")).unwrap();
+    let output = eval();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output).contains("Missing required context variable 'alpha.token'"));
+}
+
+#[test]
+fn a_failed_eval_does_not_print_a_secret() {
+    let workspace = Workspace::new();
+    workspace.hot(&["ctx", "set", "--local", "alpha.token", "\"private-value\""]);
+    for code in [
+        "fail(::hot::ctx/get(\"alpha.token\"))",
+        "err(::hot::ctx/get(\"alpha.token\"))",
+    ] {
+        let output = workspace
+            .command(hot_binary())
+            .args(["eval", code])
+            .output()
+            .unwrap();
+        let out = text(&output);
+        assert!(out.contains("<secret>"), "{code}: {out}");
+        assert!(!out.contains("private-value"), "{code}: {out}");
+    }
+}

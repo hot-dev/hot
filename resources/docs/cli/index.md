@@ -591,6 +591,10 @@ that `hot context list` shows beside the key. `hot ctx` is an alias for
 `hot context`. For `hot context required`, see
 [Required context variables](#required-context-variables).
 
+`hot dev`, `hot run`, `hot eval` and `hot repl` use these variables. A variable
+set here overrides the same key in `hot/ctx.hot` or a `--ctx` file. `hot test`
+reads only the files.
+
 ### hot conf
 
 Show current configuration or generate configuration templates:

@@ -116,6 +116,35 @@ pub(crate) async fn finalize_cli_delivery(
     )
 }
 
+/// A failed run's error as the terminal and CI logs get it: like the run's
+/// records, without its secrets.
+pub(crate) fn mask_error(
+    ctx: Option<&hot::lang::event::ExecutionContext>,
+    error: String,
+) -> String {
+    match ctx {
+        Some(ctx) => {
+            hot::lang::masking::RecordMask::new(&ctx.secret_values, &ctx.secret_value_hashes)
+                .mask_text(&error)
+                .into_owned()
+        }
+        None => error,
+    }
+}
+
+/// A run's result as it is printed. An Err reports a failure, so it is masked
+/// as [`mask_error`] does. Any other result is the program's output, and stays
+/// whole.
+pub(crate) fn printed_result(ctx: Option<&hot::lang::event::ExecutionContext>, result: Val) -> Val {
+    match ctx {
+        Some(ctx) if result.is_err() => {
+            hot::lang::masking::RecordMask::new(&ctx.secret_values, &ctx.secret_value_hashes)
+                .mask_val(result)
+        }
+        _ => result,
+    }
+}
+
 pub(crate) async fn run_run(
     file_path: &str,
     conf: &Val,
@@ -171,12 +200,15 @@ pub(crate) async fn run_run(
     // live-build records are mutated. None means an explicit empty key set,
     // not structural-only validation.
     let ad_hoc_default_db = runs_without_database(conf);
+    // A fresh checkout's local SQLite database is created on first use.
+    crate::command::init::prepare_local_database(conf, providers).await?;
+    let context_storage =
+        crate::command::context::context_for_local_run(conf, &project_name, context_storage)
+            .await?;
     let available_context_keys = context_storage
         .as_ref()
         .map(|storage| storage.keys().cloned().collect())
         .unwrap_or_default();
-    // A fresh checkout's local SQLite database is created on first use.
-    crate::command::init::prepare_local_database(conf, providers).await?;
     setup_live_build_for_dev_with_context(
         conf,
         global_options,
@@ -358,7 +390,7 @@ pub(crate) async fn run_run(
                 emitter_clone,
                 execution_context_clone,
                 event_publisher_clone, // Event publisher for send() support
-                context_storage,       // Context storage from ctx.hot
+                context_storage,       // Context files, then the database
                 db_pool_clone,
                 file_storage,
                 store_clone,
@@ -387,36 +419,15 @@ pub(crate) async fn run_run(
                 } else {
                     conf.clone()
                 };
-                // An Err reports a failure, as the case below does. Any other
-                // result is the program's output, and stays whole.
-                let masked = execution_context
-                    .as_ref()
-                    .filter(|_| result.is_err())
-                    .map(|ctx| {
-                        hot::lang::masking::RecordMask::new(
-                            &ctx.secret_values,
-                            &ctx.secret_value_hashes,
-                        )
-                        .mask_val(result.clone())
-                    });
-                let shown = masked.as_ref().unwrap_or(&result);
+                let shown = printed_result(execution_context.as_ref(), result.clone());
                 println!("{}", shown.format_with_conf(Some(&display_conf)));
             }
             Ok(result)
         }
-        Err(e) => {
-            // Terminal output and CI logs get what the run's records get.
-            let e = match &execution_context {
-                Some(ctx) => hot::lang::masking::RecordMask::new(
-                    &ctx.secret_values,
-                    &ctx.secret_value_hashes,
-                )
-                .mask_text(&e)
-                .into_owned(),
-                None => e,
-            };
-            Err(format!("Execution error: {}", e))
-        }
+        Err(e) => Err(format!(
+            "Execution error: {}",
+            mask_error(execution_context.as_ref(), e)
+        )),
     };
 
     // Shutdown emitter and event publisher to flush any pending events
