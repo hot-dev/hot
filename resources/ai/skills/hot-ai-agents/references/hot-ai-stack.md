@@ -31,25 +31,30 @@ application or harness.
 ## Project Dependencies
 
 Use published, versioned packages from the `hot.dev` registry. A compatible
-current set for Hot 3.0.1 is:
+current set for Hot 3.0.16 and later is:
 
 ```hot
 hot.project.my-agent.deps {
-    "hot.dev/hot-ai":       "1.8.1",
-    "hot.dev/hot-ai-agent": "1.5.0",
-    "hot.dev/anthropic":    "1.2.5",
+    "hot.dev/hot-ai":       "1.11.1",
+    "hot.dev/hot-ai-agent": "1.5.7",
+    "hot.dev/anthropic":    "1.5.0",
 }
 ```
 
-`hot-ai-agent` 1.5.0 needs Hot 3.0.1, because its runtime stores use the
-atomic `::hot::store` writes. On Hot 3.0.0, pin `hot-ai-agent` 1.4.1.
+`hot-ai` 1.11.1 needs Hot 3.0.16. If the project is on an older Hot, run
+`hot update` first, or keep the versions it already pins.
 
 On Hot 3.0, use at least `hot.dev/anthropic` 1.2.5, `hot.dev/openai` 1.2.8,
 `hot.dev/gemini` 1.1.3, `hot.dev/xai` 1.1.3, and `hot.dev/aws-bedrock` 1.2.2.
 Older versions model provider responses with closed literal unions, which Hot
 3.0 enforces at runtime, so a new value from the provider becomes an error.
-The first four require Hot 3.0. There is no published `hot.dev/qwen` package,
-so don't add it as a dependency.
+The first four require Hot 3.0.
+
+Use `hot.dev/anthropic` 1.5.0 or `hot.dev/aws-bedrock` 1.5.0 or later with
+current Claude models. They think before they answer, and the one-call `chat`
+helpers in older versions can return an empty string for them. Take model names
+from the provider's current model list, not from memory: a retired name fails
+every call.
 
 Preserve a project's existing pins unless an upgrade is requested. Declare
 both AI packages when importing both namespace families; provider packages are
@@ -83,7 +88,7 @@ type {
 }
 
 AGENT_NAME "support"
-agent SupportAgent({model: "claude-sonnet-4-5"})
+agent SupportAgent({model: "claude-sonnet-5-6"})
 rt ::runtime/create-runtime(AGENT_NAME, {
     store-prefix: "support",
     max-errors: 10,
@@ -166,7 +171,7 @@ For streaming, add `on-delta: Fn` and emit normalized
 opts ::chat/ChatOptions({
     chat-fn: ::anth/chat-with-tools,
     chat-stream-fn: ::anth/chat-with-tools-stream,
-    model: "claude-sonnet-4-5",
+    model: "claude-sonnet-5-6",
     system: "Answer only from tool evidence.",
     tools: tools(),
     max-iterations: 8,

@@ -35,7 +35,7 @@ CreateMessageParams type {
     thinking: Map?
 }
 
-// Model ID string (e.g. "claude-sonnet-4-20250514", "claude-3-haiku-20240307")
+// Model ID string (e.g. "claude-sonnet-5-6", "claude-haiku-5-5")
 Model type Str
 
 Message type {
@@ -119,25 +119,31 @@ meta {
     POST /v1/messages - Create a message.
 
     Send a structured list of input messages and receive a model-generated response.
-    Supports system prompts, multi-turn conversations, tool use, temperature control,
-    stop sequences, and token limits.
+    Supports system prompts, multi-turn conversations, tool use, stop sequences,
+    and token limits.
+
+    Current Claude models think by default, and thinking counts against
+    `max_tokens`, so leave room for it. They also refuse `temperature`, `top_p`
+    and `top_k` with a 400 unless the value is the default.
 
     **Example**
 
     ```hot
     // Simple message
     request MessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         messages: [{role: "user", content: "What is the capital of France?"}]
     })
     response ::anthropic::messages/post(request)
-    response.content[0].text // => "The capital of France is Paris."
+    // Claude may think first, so read the text blocks, not the first block
+    filter(response.content, eq(%.type, "text")) |> map(%.text) |> join("")
+    // => "The capital of France is Paris."
 
     // With system prompt
     request MessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         system: "You are a helpful assistant that responds in JSON format.",
         messages: [{role: "user", content: "What is 2+2?"}]
     })
@@ -145,8 +151,8 @@ meta {
 
     // Multi-turn conversation
     request MessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         messages: [
             {role: "user", content: "My name is Alice."},
             {role: "assistant", content: "Nice to meet you, Alice!"},
@@ -157,8 +163,8 @@ meta {
 
     // With tool use
     request MessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 200,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         tools: [
             {
                 name: "get_weather",
@@ -195,21 +201,40 @@ fn (request: MessagesPostRequest): MessagesPostResponse {
 // Convenience Functions
 // ============================================================================
 
+DEFAULT_MAX_TOKENS 8192
+
+reply-text
+meta {
+    no-doc: true,
+    doc: """
+    Internal: the text of a reply's content blocks. Models that think put a
+    thinking block first, so this joins the text blocks instead of reading the
+    first one.
+    """
+}
+fn (content: Vec): Str {
+    filter(content, (b) { eq(b.type, "text") })
+        |> map((b) { or(b.text, "") })
+        |> join("")
+}
+
 chat
 meta {
     doc: """
-    Simple chat - send a message and get a response string.
+    Simple chat - send a message and get the reply's text.
+
+    `max-tokens` defaults to 8192, and thinking counts against it.
 
     **Example**
     ```hot
-    response ::anthropic::messages/chat("claude-sonnet-4-20250514", "What is the capital of France?")
+    response ::anthropic::messages/chat("claude-sonnet-5-6", "What is the capital of France?")
     // Returns: "The capital of France is Paris."
 
     // With system prompt
-    response ::anthropic::messages/chat("claude-sonnet-4-20250514", "Hello!", "You are a helpful assistant.")
+    response ::anthropic::messages/chat("claude-sonnet-5-6", "Hello!", "You are a helpful assistant.")
 
     // With a per-call API key
-    response ::anthropic::messages/chat("claude-sonnet-4-20250514", "Hello!", {api-key: "tenant-key"})
+    response ::anthropic::messages/chat("claude-sonnet-5-6", "Hello!", {api-key: "tenant-key"})
     ```
     """
 }
@@ -235,7 +260,7 @@ fn
     request assoc-some({
         model: model,
         messages: messages,
-        max_tokens: or(max-tokens, 1024)
+        max_tokens: or(max-tokens, DEFAULT_MAX_TOKENS)
     }, "system", system)
 
     result post(MessagesPostRequest(request), opts)
@@ -243,8 +268,7 @@ fn
     match result {
         Result.Err => { err(result) }
         Result.Ok => {
-            first-block result.content[0]
-            or(first-block.text, "")
+            reply-text(result.content)
         }
     }
 }
@@ -309,8 +333,8 @@ meta {
 
     ```hot
     request ::anthropic::messages/MessagesPostRequest({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024,
+        model: "claude-sonnet-5-6",
+        max_tokens: 8192,
         messages: [{role: "user", content: "Hello!"}]
     })
 

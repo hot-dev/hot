@@ -114,7 +114,7 @@ SYSTEM_PROMPT """
 """
 
 brain TeamAgent({
-  model: ::ctx/get("brain.model", "claude-sonnet-4-5"),
+  model: ::ctx/get("brain.model", "claude-sonnet-5-6"),
   service: ::ctx/get("brain.service", "Anthropic"),
   system-prompt: ::ctx/get("brain.system", SYSTEM_PROMPT),
 })
@@ -170,8 +170,8 @@ fn (event) {
 // ============================================================================
 
 MODEL_ALIASES {
-  "claude":   "claude-sonnet-4-5",
-  "sonnet":   "claude-sonnet-4-5",
+  "claude":   "claude-sonnet-5-6",
+  "sonnet":   "claude-sonnet-5-6",
   "opus":     "claude-opus-4-6",
   "gpt":      "gpt-5.2",
   "gpt-mini": "gpt-5-mini",
@@ -179,7 +179,7 @@ MODEL_ALIASES {
   "grok":     "grok-4.3",
 }
 
-DEFAULT_MODEL "claude-sonnet-4-5"
+DEFAULT_MODEL "claude-sonnet-5-6"
 
 // Synthetic identity for scheduled/agent actions (digests, MCP, etc.).
 // Used when no human is "asking", but ::ai::memory still wants an

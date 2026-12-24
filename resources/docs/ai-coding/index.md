@@ -26,7 +26,7 @@ This installs:
 - `.agents/skills/hot-ai-agents/` — agent, model, tool, memory, and AI SDK integration guidance
 - `.claude/skills/` — the same skills for Claude Code
 
-Codex, Cursor, Gemini CLI, GitHub Copilot, OpenCode and other agents read
+Antigravity, Codex, Gemini CLI, GitHub Copilot, Grok Build, OpenCode and other agents read
 skills from `.agents/skills/`. Claude Code reads only `.claude/skills/`, so Hot
 installs a copy there too. A skill folder another tool manages, or a skills
 folder that is a symlink (such as `.claude/skills` linked to `.agents/skills`),

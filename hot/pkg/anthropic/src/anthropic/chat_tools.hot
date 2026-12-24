@@ -28,7 +28,7 @@ meta {
     ```hot
     opts ::ai::chat/ChatOptions({
         chat-opts-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         provider-opts: {api-key: tenant-key}
     })
     answer ::ai::chat/run-loop(opts, "What is 17 + 25?")
@@ -48,16 +48,17 @@ ToolUseInputDelta  ::ai-chat/ToolUseInputDelta
 ToolUseEnd         ::ai-chat/ToolUseEnd
 StreamStop         ::ai-chat/StreamStop
 
-DEFAULT_MAX_TOKENS 1024
+DEFAULT_MAX_TOKENS 8192
 
 ChatRequestOptions
 meta {
     doc: """
     Per-request output controls for Anthropic Messages.
 
-    Claude Opus 5 has thinking enabled by default and counts thinking plus
-    visible text against `max_tokens`, so callers selecting it should use a
-    materially larger ceiling than the legacy 1024-token adapter default.
+    Current Claude models think by default, and thinking plus visible text
+    count against `max-tokens`. The default is 8192. A ceiling that is too low
+    can end a reply before it has any text. The API's effort default varies by
+    model, so set `effort` when it matters.
 
     `cache-control` turns on prompt caching, as Anthropic's own value:
     `{type: "ephemeral"}`, or `{type: "ephemeral", ttl: "1h"}`. It marks the
@@ -106,7 +107,7 @@ meta {
 
     ```hot
     options ::anthropic::chat-tools/ChatRequestOptions({max-tokens: 4096, effort: "high", cache-control: {type: "ephemeral"}})
-    request ::anthropic::chat-tools/apply-request-options({model: "claude-sonnet-4-5", system: "Be brief."}, options)
+    request ::anthropic::chat-tools/apply-request-options({model: "claude-sonnet-5-6", system: "Be brief."}, options)
     request.max_tokens  // 4096
     request.output_config  // {effort: "high"}
     first(request.system).cache_control  // {type: "ephemeral"}
@@ -370,7 +371,7 @@ meta {
 
     Parameters
 
-    - `model` — Anthropic model id (e.g. `"claude-sonnet-4-5"`).
+    - `model` — Anthropic model id (e.g. `"claude-sonnet-5-6"`).
     - `messages` — conversation history as `Vec<::ai::chat/Message>`.
     - `system` — optional system prompt.
     - `tools` — optional `Vec<::ai::tool/Tool>`. When non-null, tools
@@ -389,7 +390,7 @@ meta {
 
     opts ::ai::chat/ChatOptions({
         chat-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         tools: [::tool/from-fn(add)]
     })
 
@@ -418,7 +419,7 @@ meta {
     options ::anthropic::chat-tools/ChatRequestOptions({max-tokens: 4096, effort: "high"})
 
     reply ::anthropic::chat-tools/chat-with-tools-options(
-      "claude-sonnet-4-5",
+      "claude-sonnet-5-6",
       [::ai::chat/user-message("Summarize the release notes.")],
       "Be brief.",
       null,
@@ -506,10 +507,10 @@ meta {
 
     ```hot
     messages [::ai::chat/user-message("How many tokens is this?")]
-    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-4-5")
+    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-5-6")
 
     // With a per-call key
-    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-4-5", {api-key: ::hot::ctx/get("tenant.anthropic-key")})
+    ::anthropic::chat-tools/count-tokens(messages, "claude-sonnet-5-6", {api-key: ::hot::ctx/get("tenant.anthropic-key")})
     ```
     """
 }
@@ -775,7 +776,7 @@ meta {
     }
 
     reply ::anthropic::chat-tools/chat-with-tools-stream(
-        "claude-sonnet-4-5",
+        "claude-sonnet-5-6",
         [::ai::chat/user-message("Hi")],
         null,
         null,
@@ -827,7 +828,7 @@ meta {
     options ::anthropic::chat-tools/ChatRequestOptions({max-tokens: 4096, effort: "high"})
 
     reply ::anthropic::chat-tools/chat-with-tools-stream-options(
-      "claude-sonnet-4-5",
+      "claude-sonnet-5-6",
       [::ai::chat/user-message("Summarize the release notes.")],
       "Be brief.",
       null,

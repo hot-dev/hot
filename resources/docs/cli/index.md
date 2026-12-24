@@ -742,7 +742,7 @@ that directory, which must exist, under the name the shell expects.
 
 ### hot ai
 
-Add AI coding support to help AI assistants understand Hot. This uses the open AGENTS.md and SKILL.md standards, which are supported by Cursor, Claude Code, GitHub Copilot, Windsurf, and many other AI coding tools.
+Add AI coding support to help AI assistants understand Hot. This uses the open AGENTS.md and SKILL.md standards, which are supported by Claude Code, Codex, Grok Build, Antigravity, GitHub Copilot, and many other AI coding tools.
 
 ```bash
 hot ai add              # Add AGENTS.md + bundled skills to project
@@ -764,7 +764,7 @@ Files created:
 - `.agents/skills/hot-ai-agents/` — Hot AI agent and SDK integration guidance
 - `.claude/skills/` — The same skills for Claude Code, which reads only this folder
 
-Most coding agents (Codex, Cursor, Gemini CLI, GitHub Copilot, OpenCode) read
+Most coding agents (Antigravity, Codex, Gemini CLI, GitHub Copilot, Grok Build, OpenCode) read
 `.agents/skills/`. A skill folder another tool manages, or a skills folder that
 is a symlink, is left alone.
 

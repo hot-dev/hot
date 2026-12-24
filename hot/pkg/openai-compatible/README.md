@@ -7,7 +7,7 @@ Presets for OpenAI-compatible APIs, built on [`hot.dev/openai`](https://hot.dev/
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/openai-compatible": "0.1.7"
+"hot.dev/openai-compatible": "0.1.8"
 ```
 
 It pulls in `hot.dev/openai` 1.3.6 and `hot.dev/hot-ai` 1.11.0.
@@ -106,7 +106,7 @@ ask fn (question: Str): Str {
 }
 ```
 
-Each registration's `variant` is `Provider.Compat({name})`, so `reg.variant.name` tells presets apart and none passes for OpenAI. Each preset claims models that start with its prefix (`ollama/`, `vllm/`, `lmstudio/`, `groq/`, `openrouter/`, `deepseek/`, `together/`, `fireworks/`, `mistral/`, `cerebras/`, `perplexity/`, `custom/`) and strips the prefix before the request. OpenRouter ids keep their vendor part: `openrouter/anthropic/claude-sonnet-4.5` is sent as `anthropic/claude-sonnet-4.5`. Built-in hot-ai providers (`claude-*`, `gpt-*`, ...) still resolve as usual.
+Each registration's `variant` is `Provider.Compat({name})`, so `reg.variant.name` tells presets apart and none passes for OpenAI. Each preset claims models that start with its prefix (`ollama/`, `vllm/`, `lmstudio/`, `groq/`, `openrouter/`, `deepseek/`, `together/`, `fireworks/`, `mistral/`, `cerebras/`, `perplexity/`, `custom/`) and strips the prefix before the request. OpenRouter ids keep their vendor part: `openrouter/anthropic/claude-sonnet-5.6` is sent as `anthropic/claude-sonnet-5.6`. Built-in hot-ai providers (`claude-*`, `gpt-*`, ...) still resolve as usual.
 
 To skip routing, bind one provider directly. `chat-opts-fn` and `chat-stream-opts-fn` are the same functions with `provider-opts`:
 
@@ -133,9 +133,9 @@ Build providers inside functions, as in these examples, rather than as namespace
 answer ::chat/chat(::oc/groq(), "llama-3.3-70b-versatile", "Why is the sky blue?", "Be terse.")
 
 response ::chat/complete(::oc/openrouter(), {
-    model: "anthropic/claude-sonnet-4.5",
+    model: "anthropic/claude-sonnet-5.6",
     messages: [::chat/system-message("You are terse."), ::chat/user-message("Hello!")],
-    models: ["anthropic/claude-sonnet-4.5", "openai/gpt-5.2"]
+    models: ["anthropic/claude-sonnet-5.6", "openai/gpt-5.2"]
 })
 text ::chat/reply-text(response)
 
