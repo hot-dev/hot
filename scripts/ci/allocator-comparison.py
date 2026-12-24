@@ -93,11 +93,12 @@ def timed(binary, args, cwd, extra_env, timeout=1800):
     return elapsed, usage.ru_maxrss * RSS_UNIT, code
 
 
-BENCH_LINE = re.compile(r"^(.+?):\s*(\d+(?:\.\d+)?)\s*ms\b")
+# `name: cold=1234ns warm=567ns (result: ...)`, as bench.hot prints it.
+BENCH_LINE = re.compile(r"^(.+?): cold=\d+ns warm=(\d+)ns\b")
 
 
 def benchmarks(extra_args, rounds):
-    """The benchmark suite's rows, fastest of `rounds`, per configuration."""
+    """The benchmark suite's warm times in ms, fastest of `rounds`, per configuration."""
     cwd = os.path.join(ROOT, "benchmarks")
     rows = {label: {} for label, _, _ in CONFIGS}
     for label, binary, env in CONFIGS:
@@ -113,7 +114,7 @@ def benchmarks(extra_args, rounds):
             for line in out.splitlines():
                 match = BENCH_LINE.match(line.strip())
                 if match:
-                    name, ms = match.group(1), float(match.group(2))
+                    name, ms = match.group(1), int(match.group(2)) / 1e6
                     rows[label][name] = min(ms, rows[label].get(name, ms))
     return rows
 
@@ -264,15 +265,15 @@ def main():
         rows = benchmarks(extra, 2 if QUICK else 4)
         raw["benchmarks"][mode] = rows
         base, new = rows["system"], rows["mimalloc"]
-        shared = [name for name in base if name in new and base[name] >= 5]
+        shared = [name for name in base if name in new and base[name] >= 0.01]
         slower = [name for name in shared if new[name] > base[name] * 1.10]
         faster = [name for name in shared if new[name] < base[name] * 0.90]
         total_base = sum(base[name] for name in shared)
         total_new = sum(new[name] for name in shared)
         lines.append(
-            f"- **{mode}:** {len(shared)} rows of 5 ms or more. Total {total_base:.0f} ms system, "
-            f"{sum(rows['system, 4 arenas'].get(name, 0) for name in shared):.0f} ms with 4 arenas, "
-            f"{total_new:.0f} ms mimalloc ({ratio(total_new, total_base)}). "
+            f"- **{mode}:** {len(shared)} rows of 10 µs or more. Total {total_base:.1f} ms system, "
+            f"{sum(rows['system, 4 arenas'].get(name, 0) for name in shared):.1f} ms with 4 arenas, "
+            f"{total_new:.1f} ms mimalloc ({ratio(total_new, total_base)}). "
             f"{len(faster)} more than 10% faster, {len(slower)} more than 10% slower"
             + (f": {', '.join(slower)}." if slower else ".")
         )

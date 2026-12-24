@@ -44,7 +44,7 @@ meta {
     models ::anthropic::models/list()
     first-model first(models.data)
     first-model.id           // => "claude-sonnet-5-6"
-    first-model.display_name // => "Claude Sonnet 4"
+    first-model.display_name // => "Claude Sonnet 5.6"
 
     // List with a limit
     models ::anthropic::models/list(2)
@@ -104,8 +104,8 @@ meta {
     ```hot
     model ::anthropic::models/get("claude-sonnet-5-6")
     model.id           // => "claude-sonnet-5-6"
-    model.display_name // => "Claude Sonnet 4"
-    model.created_at   // => "2025-05-14T..."
+    model.display_name // => "Claude Sonnet 5.6"
+    model.created_at   // => its release date, like "2026-01-31T00:00:00Z"
     ```
     """
 }

@@ -8,20 +8,48 @@ use aes_gcm::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hkdf::Hkdf;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::Sha256;
+use std::path::Path;
 use uuid::Uuid;
 
 pub struct ContextEncryption {
     master_key: [u8; 32],
 }
 
-/// Whether the `.gitignore` of the current directory covers `path`, as the
-/// one `hot init` writes covers the dev key.
-fn is_ignored_by_git(path: &std::path::Path) -> bool {
-    let (gitignore, _) = ignore::gitignore::Gitignore::new(".gitignore");
-    gitignore
-        .matched_path_or_any_parents(path, false)
-        .is_ignore()
+/// Whether git ignores `path`, a file under the current directory.
+fn is_ignored_by_git(path: &Path) -> bool {
+    std::env::current_dir()
+        .ok()
+        .and_then(|dir| ignored_in_repository(&dir, path))
+        .unwrap_or_else(|| {
+            let (everywhere, _) = Gitignore::global();
+            everywhere
+                .matched_path_or_any_parents(path, false)
+                .is_ignore()
+        })
+}
+
+/// What the repository around `dir` says about `path`, a file under it. As in
+/// git, the `.gitignore` nearest to the file wins, and `.git/info/exclude`
+/// comes last. Outside a repository only the ones from `dir` down count.
+fn ignored_in_repository(dir: &Path, path: &Path) -> Option<bool> {
+    let file = dir.join(path);
+    let decide = |rules: &Gitignore| match rules.matched_path_or_any_parents(&file, false) {
+        ignore::Match::None => None,
+        decided => Some(decided.is_ignore()),
+    };
+    let root = dir.ancestors().find(|dir| dir.join(".git").exists());
+    let top = root.unwrap_or(dir);
+    file.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(top))
+        .find_map(|dir| decide(&Gitignore::new(dir.join(".gitignore")).0))
+        .or_else(|| {
+            let mut exclude = GitignoreBuilder::new(root?);
+            exclude.add(root?.join(".git/info/exclude"));
+            decide(&exclude.build().ok()?)
+        })
 }
 
 impl ContextEncryption {
@@ -260,6 +288,37 @@ pub enum EncryptionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_repository_says_whether_the_dev_key_is_ignored() {
+        let key = Path::new("hot/dev.key");
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        let project = root.join("services/api");
+        let write = |path: &str, rules: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, rules).unwrap();
+        };
+        std::fs::create_dir_all(project.join("hot")).unwrap();
+        write(".gitignore", "*.key\n");
+        // Without a repository, a file further up says nothing.
+        assert_eq!(ignored_in_repository(&project, key), None);
+
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        assert_eq!(ignored_in_repository(&project, key), Some(true));
+        write("services/api/.gitignore", "!dev.key\n");
+        assert_eq!(ignored_in_repository(&project, key), Some(false));
+        write("services/api/hot/.gitignore", "/dev.key\n");
+        assert_eq!(ignored_in_repository(&project, key), Some(true));
+
+        write(".gitignore", "target\n");
+        std::fs::remove_file(project.join(".gitignore")).unwrap();
+        std::fs::remove_file(project.join("hot/.gitignore")).unwrap();
+        assert_eq!(ignored_in_repository(&project, key), None);
+        write(".git/info/exclude", "/services/api/hot/dev.key\n");
+        assert_eq!(ignored_in_repository(&project, key), Some(true));
+    }
 
     #[test]
     fn test_key_derivation_deterministic() {

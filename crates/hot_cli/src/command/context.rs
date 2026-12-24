@@ -406,9 +406,18 @@ fn print_package_keys(
 pub(crate) const SEVERAL_KEYS: &str =
     "Which ones you need depends on how you sign in: see the package's docs";
 
+/// The project a printed `hot ctx set` has to name: without `-p` it sets the
+/// default project's variable.
+pub(crate) fn project_in_hint<'a>(conf: &Val, project_name: &'a str) -> Option<&'a str> {
+    (project_name != hot::project::get_default_project_name(conf)).then_some(project_name)
+}
+
 /// Lists package credentials that aren't set, each with the command that sets
 /// it. `None` when there are none.
-pub(crate) fn package_keys_details(package_keys: &[PackageKeys]) -> Option<String> {
+pub(crate) fn package_keys_details(
+    package_keys: &[PackageKeys],
+    project_in_hint: Option<&str>,
+) -> Option<String> {
     if package_keys.is_empty() {
         return None;
     }
@@ -420,7 +429,7 @@ pub(crate) fn package_keys_details(package_keys: &[PackageKeys]) -> Option<Strin
             package.used_by
         ));
         let next = match package.keys.as_slice() {
-            [key] => hot::build::ctx_set_command(key, None),
+            [key] => hot::build::ctx_set_command(key, project_in_hint),
             _ => format!("{SEVERAL_KEYS}."),
         };
         out.push_str(&format!("    {next}\n"));
@@ -513,7 +522,7 @@ pub(crate) async fn context_for_local_run(
                 "Warning: the value saved for context variable '{}' is not used: {reason}. \
                  To save it again: {}",
                 variable.key,
-                hot::build::ctx_set_command(&variable.key, None),
+                hot::build::ctx_set_command(&variable.key, project_in_hint(conf, project_name)),
             ),
         }
     }

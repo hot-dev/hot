@@ -10,7 +10,7 @@ Add this to the `deps` in your `hot.hot` file:
 "hot.dev/openai-compatible": "0.1.8"
 ```
 
-It pulls in `hot.dev/openai` 1.3.6 and `hot.dev/hot-ai` 1.11.0.
+It pulls in `hot.dev/openai` 1.3.8 and `hot.dev/hot-ai` 1.11.1.
 
 ## Setup
 

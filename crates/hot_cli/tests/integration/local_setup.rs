@@ -110,6 +110,14 @@ fn set_command(message: &str) -> &str {
         .unwrap_or_else(|| panic!("no set command: {message}"))
 }
 
+/// The one at the end of a warning's line.
+fn set_command_in_warning(warning: &str) -> &str {
+    let start = warning
+        .find("hot ctx set")
+        .unwrap_or_else(|| panic!("no set command: {warning}"));
+    warning[start..].lines().next().unwrap()
+}
+
 /// Nothing has deployed these projects, as when someone sets the keys a new
 /// project needs before its first `hot dev`.
 #[test]
@@ -208,6 +216,20 @@ fn webhooks_starts_with_the_address_of_the_running_dev_server() {
         listed = workspace.hot(&["webhooks", "--local"]);
     }
     assert!(!listed.contains(":4999/"), "{listed}");
+
+    // An address the user chose, such as a tunnel's, still wins.
+    let output = workspace
+        .command(hot_binary())
+        .args(["webhooks", "--local"])
+        .env("HOT_API_URL", "https://tunnel.example")
+        .output()
+        .unwrap();
+    let chosen = text(&output);
+    assert!(
+        chosen.contains("https://tunnel.example/webhook/"),
+        "{chosen}"
+    );
+    assert!(!chosen.contains(&address), "{chosen}");
 
     // Killed, so it leaves its address behind: nothing answers there.
     drop(server);
@@ -457,6 +479,29 @@ fn an_unset_package_key_is_a_note() {
         "::hot::ctx/set({\"sso.token\": \"from-file\"})\n",
     );
     assert!(workspace.package_notes().is_empty());
+
+    // For another project than the default, the command names it.
+    write(
+        &workspace.dir.path().join("beta/src/beta/mail.hot"),
+        "::beta::mail ns\n\nnotify fn (): Str? { ::lib::mail/send-mail(null) }\n",
+    );
+    let conf = workspace.dir.path().join("hot.hot");
+    let mut text = std::fs::read_to_string(&conf).unwrap();
+    text.push_str("hot.project.beta.deps {\"example.com/lib\": {\"local\": \"./hot/pkg/lib\"}}\n");
+    std::fs::write(&conf, text).unwrap();
+    workspace.hot(&[
+        "ctx",
+        "set",
+        "--local",
+        "beta.token",
+        "\"set\"",
+        "-p",
+        "beta",
+    ]);
+    let check = workspace.hot(&["check", "-p", "beta"]);
+    workspace.paste(set_command(&check));
+    let check = workspace.hot(&["check", "-p", "beta"]);
+    assert!(!check.contains("mail.key"), "{check}");
 
     // Like a deploy, `ctx required` counts only what is in the database.
     workspace.hot(&["ctx", "set", "--local", "sso.token", "\"set\""]);
@@ -717,6 +762,22 @@ fn a_variable_that_cannot_be_decrypted_is_left_out_with_a_warning() {
         assert!(warnings.contains("hot ctx set --local"), "{warnings}");
         assert!(!key.exists() || replacement.is_some(), "made a new key");
     }
+
+    // The printed command saves it for the project that ran.
+    workspace.hot(&[
+        "ctx",
+        "set",
+        "--local",
+        "beta.token",
+        "\"old\"",
+        "-p",
+        "beta",
+    ]);
+    std::fs::write(&key, "cd".repeat(32)).unwrap();
+    let read = ["eval", "::hot::ctx/get(\"beta.token\")", "-p", "beta"];
+    let output = workspace.command(hot_binary()).args(read).output().unwrap();
+    workspace.paste(&set_command_in_warning(&text(&output)).replace("<value>", "new"));
+    assert_eq!(workspace.hot(&read).trim(), "\"new\"");
 
     std::fs::remove_file(workspace.dir.path().join("hot/ctx.hot")).unwrap();
     let output = eval("[::alpha::hook/on-lead]");
