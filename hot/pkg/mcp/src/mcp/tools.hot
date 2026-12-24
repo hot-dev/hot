@@ -17,6 +17,7 @@ meta {
 List tools available on the MCP server (first page).
 
 Returns a Vec of Tool, each with `name`, `description`, and `input-schema` fields.
+Returns err() when the request fails.
 
 **Example**
 
@@ -32,8 +33,13 @@ first(tools).name // => "get_weather"
 }
 fn (session: ::types/Session): Vec<::types/Tool> {
   result ::client/session-request(session, "tools/list", {})
-  map(get(result, "tools", []), ::types/Tool(%))
-    |> filter(::client/valid-tool-for-session(session, %))
+  cond {
+    is-err(result) => { result }
+    => {
+      map(get(result, "tools", []), ::types/Tool(%))
+        |> filter(::client/valid-tool-for-session(session, %))
+    }
+  }
 }
 
 // List tools with explicit cursor for manual pagination.
@@ -43,6 +49,7 @@ meta {
 List tools with an explicit cursor for manual pagination.
 
 Returns a Map with `tools` (Vec of Tool) and `next-cursor` (Str or null).
+Returns err() when the request fails.
 Pass null as the cursor for the first page.
 
 **Example**
@@ -63,14 +70,19 @@ next-page if(is-some(page.next-cursor), ::tools/list-page(session, page.next-cur
 fn (session: ::types/Session, cursor: Str?): Map {
   params {} |> assoc-some("cursor", cursor)
   result ::client/session-request(session, "tools/list", params)
-  {
-    tools: map(get(result, "tools", []), ::types/Tool(%))
-      |> filter(::client/valid-tool-for-session(session, %)),
-    next-cursor: get(result, "nextCursor", null),
-    result-type: get(result, "resultType", "complete"),
-    ttl-ms: get(result, "ttlMs", null),
-    cache-scope: get(result, "cacheScope", null),
-    meta: get(result, "_meta", null)
+  cond {
+    is-err(result) => { result }
+    => {
+      {
+        tools: map(get(result, "tools", []), ::types/Tool(%))
+          |> filter(::client/valid-tool-for-session(session, %)),
+        next-cursor: get(result, "nextCursor", null),
+        result-type: get(result, "resultType", "complete"),
+        ttl-ms: get(result, "ttlMs", null),
+        cache-scope: get(result, "cacheScope", null),
+        meta: get(result, "_meta", null)
+      }
+    }
   }
 }
 
@@ -102,15 +114,18 @@ fn (session: ::types/Session): Vec<::types/Tool> {
 // Recursive pagination helper (TCO).
 collect-pages
 meta {no-doc: true}
-fn cond (session: ::types/Session, method: Str, key: Str, cursor: Str?, acc: Vec): Vec {
-  => {
-    params {} |> assoc-some("cursor", cursor)
-    result ::client/session-request(session, method, params)
-    items map(get(result, key, []), ::types/Tool(%))
-      |> filter(::client/valid-tool-for-session(session, %))
-    combined concat(acc, items)
-    next-cursor get(result, "nextCursor", null)
-    if(is-null(next-cursor), combined, collect-pages(session, method, key, next-cursor, combined))
+fn (session: ::types/Session, method: Str, key: Str, cursor: Str?, acc: Vec): Vec {
+  params {} |> assoc-some("cursor", cursor)
+  result ::client/session-request(session, method, params)
+  cond {
+    is-err(result) => { result }
+    => {
+      items map(get(result, key, []), ::types/Tool(%))
+        |> filter(::client/valid-tool-for-session(session, %))
+      combined concat(acc, items)
+      next-cursor get(result, "nextCursor", null)
+      if(is-null(next-cursor), combined, collect-pages(session, method, key, next-cursor, combined))
+    }
   }
 }
 
@@ -137,12 +152,13 @@ fn cond (result: Result): ::types/ToolResult {
 find-tool
 meta {no-doc: true}
 fn (session: ::types/Session, name: Str): ::types/Tool {
-  tool find-first(list-all(session), eq(%.name, name))
-  if(
-    is-some(tool),
-    tool,
-    err(`MCP tool '${name}' was not returned by tools/list`)
-  )
+  tools list-all(session)
+  tool if(is-err(tools), tools, find-first(tools, eq(%.name, name)))
+  cond {
+    is-err(tool) => { tool }
+    is-some(tool) => { tool }
+    => { err(`MCP tool '${name}' was not returned by tools/list`) }
+  }
 }
 
 call-tool
@@ -301,14 +317,18 @@ fn (session: ::types/Session, tool: ::types/Tool, arguments: Map?): Iter {
     name: tool.name,
     arguments: or(arguments, {})
   }, tool)
-  Iter(map(collect(response.body), (frame) {
-    parsed from-json(frame.data)
-    ::types/StreamEvent({
-      event: frame.event,
-      data: parsed,
-      id: frame.id
-    })
-  }))
+  cond {
+    is-err(response) => { response }
+    => {
+      Iter(map(collect(response.body), (frame) {
+        ::types/StreamEvent({
+          event: frame.event,
+          data: frame.data,
+          id: frame.id
+        })
+      }))
+    }
+  }
 }
 
 call-stream
@@ -345,18 +365,26 @@ fn (session: ::types/Session, name: Str, arguments: Map?): Iter {
     find-tool(session, name),
     null
   )
-  response ::client/session-request-stream-with-tool(session, "tools/call", {
+  response if(
+    is-err(tool),
+    tool,
+    ::client/session-request-stream-with-tool(session, "tools/call", {
       name: name,
       arguments: or(arguments, {})
     }, tool)
-  // response.body is an SSE-parsed iterator yielding
-  // {event: "message", data: "<json-rpc-json>", id: "..."}
-  Iter(map(collect(response.body), (frame) {
-    parsed from-json(frame.data)
-    ::types/StreamEvent({
-      event: frame.event,
-      data: parsed,
-      id: frame.id
-    })
-  }))
+  )
+  cond {
+    is-err(response) => { response }
+    => {
+      // response.body is an SSE-parsed iterator yielding
+      // {event: "message", data: {<json-rpc>}, id: "..."}
+      Iter(map(collect(response.body), (frame) {
+        ::types/StreamEvent({
+          event: frame.event,
+          data: frame.data,
+          id: frame.id
+        })
+      }))
+    }
+  }
 }

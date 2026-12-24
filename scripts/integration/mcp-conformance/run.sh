@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Run the MCP conformance suite against a local Hot server.
+# Run the MCP conformance suite against a local Hot server and the Hot client.
 #
 #   scripts/integration/mcp-conformance/run.sh                    # everything CI runs
-#   scripts/integration/mcp-conformance/run.sh --scenario caching # one scenario
+#   scripts/integration/mcp-conformance/run.sh --scenario caching # one server scenario
+#   scripts/integration/mcp-conformance/run.sh client             # only the client's sign-in
+#   scripts/integration/mcp-conformance/run.sh client --scenario auth/scope-step-up
 #
 # HOT_BIN chooses the hot binary (default: target/debug/hot).
 # MCP_CONFORMANCE_RESULTS keeps each scenario's checks in that directory.
@@ -40,6 +42,31 @@ if [ ! -x "$here/node_modules/.bin/conformance" ]; then
 fi
 
 export MCP_CONFORMANCE_STATE="$state" MCP_CONFORMANCE_API_PORT="$api_port"
+
+# How the hot.dev/mcp client signs in. The suite starts a server for each scenario.
+client_suite() {
+    "$here/node_modules/.bin/conformance" client --command "node $here/client/run.mjs $hot_bin" "$@"
+}
+
+client() {
+    "$hot_bin" init -c "$here/client/hot.hot" >"$server_log" 2>&1
+    if [ "$#" -gt 0 ]; then
+        client_suite "$@"
+        return
+    fi
+    client_suite --suite auth --spec-version 2026-07-28
+    client_suite --suite auth --spec-version 2025-11-25
+    client_suite --scenario auth/client-credentials-basic
+    client_suite --scenario auth/2025-03-26-oauth-metadata-backcompat
+    node "$here/client/refresh.mjs" "$hot_bin"
+}
+
+if [ "${1:-}" = client ]; then
+    shift
+    client "$@"
+    exit
+fi
+
 conf=(-c scripts/integration/mcp-conformance/hot.hot)
 "$hot_bin" init "${conf[@]}" >"$server_log" 2>&1
 "$hot_bin" dev "${conf[@]}" --api.port "$api_port" --app.port "$app_port" >>"$server_log" 2>&1 &
@@ -77,3 +104,5 @@ for scenario in capability-negotiation dispatch-and-envelope lifecycle mrtr-comp
     request-headers request-state-removal required-task-error status-notifications wire-fields; do
     suite --scenario "tasks-$scenario"
 done
+
+client

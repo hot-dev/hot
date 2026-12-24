@@ -1,0 +1,70 @@
+::mcp-conformance::client ns
+meta {
+    doc: """
+The client side of the MCP conformance suite: connects to the suite's server,
+signs in as the user when asked, and lists and calls its tools.
+"""
+}
+
+::auth ::mcp::auth
+::client ::mcp::client
+::env ::hot::env
+::http ::hot::http
+::tools ::mcp::tools
+::types ::mcp::types
+
+options fn (server: Str, scenario: Str, given: Map): ::types/ConnectionOptions {
+  issuer if(is-some(get(given, "client_id", null)), or(get(given, "issuer", null), ::auth/discover(server, null).issuer), null)
+  client filter-vals({
+    client-id: get(given, "client_id", null),
+    client-secret: get(given, "client_secret", null),
+    issuer: issuer
+  }, is-some)
+  user {
+    redirect-uri: ::env/get("MCP_CONFORMANCE_CALLBACK", ""),
+    token-store: "mcp-conformance",
+    client-metadata-url: "https://conformance-test.local/client-metadata.json"
+  }
+
+  auth if(starts-with(scenario, "auth/client-credentials"), client, {...user, ...client})
+  ::types/ConnectionOptions({auth: ::types/AuthOptions(auth)})
+}
+
+// Make a call. When a user has to sign in, do what they would, then try again.
+as-user fn (options: ::types/ConnectionOptions, sign-ins: Int, call: Fn): Any {
+  result call()
+  cond {
+    and(::auth/is-sign-in-required(result), gt(sign-ins, 0)) => {
+      required err-value(result)
+      // The last redirect goes to the callback address, which answers with its query.
+      page ::http/request("GET", required.url, {}, null)
+      done if(is-err(page), page, ::auth/finish-sign-in(options.auth, page.body, required.state))
+      if(is-err(done), done, as-user(options, sub(sign-ins, 1), call))
+    }
+    => { result }
+  }
+}
+
+run
+meta {no-doc: true}
+fn (server: Str, scenario: Str, given: Map): Str {
+  options options(server, scenario, given)
+  info ::types/ClientInfo({name: "hot-conformance", version: "1.0.0"})
+  session as-user(options, 3, () { ::client/connect(server, info, null, options) })
+  tools if(is-err(session), session, as-user(options, 3, () { ::tools/list(session) }))
+  called cond {
+    is-err(tools) => { tools }
+    is-empty(tools) => { "no tools" }
+    => { as-user(options, 3, () { ::tools/call(session, first(tools).name, {}) }) }
+  }
+  // Many scenarios want the client to refuse, and judge it by what it sent.
+  if(is-err(called), `stopped: ${err-message(called)}`, "finished")
+}
+
+main fn () {
+  println(run(
+    ::env/get("MCP_CONFORMANCE_SERVER", ""),
+    ::env/get("MCP_CONFORMANCE_SCENARIO", ""),
+    from-json(::env/get("MCP_CONFORMANCE_CONTEXT", "{}"))
+  ))
+}

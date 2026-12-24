@@ -1,0 +1,461 @@
+::mcp::test::auth ns
+meta {
+    doc: """
+Pure-Hot tests for OAuth sign-in: the rules for challenges, metadata, clients
+and callbacks, and how a request gets its token. Discovery and the token
+endpoint need a network and are covered by the integration suite.
+"""
+}
+
+::auth ::mcp::auth
+::ctx ::hot::ctx
+::store ::hot::store
+::types ::mcp::types
+::uri ::hot::uri
+HttpResponse ::hot::http/HttpResponse
+
+SERVER "https://mcp.example.com/mcp"
+ISSUER "https://auth.example.com"
+
+error-code fn (result: Result): Str? {
+  if(is-err(result), get(err-value(result), "code", null), null)
+}
+
+user-auth fn (store: Str): Map {
+  {redirect-uri: "https://app.example.com/callback", token-store: store, token-store-key: "user-1"}
+}
+
+program-auth fn (id: Str): Map {
+  {issuer: ISSUER, client-id: id, client-secret: "test-secret-value"}
+}
+
+answer fn (status: Int, headers: Map): HttpResponse {
+  HttpResponse({status: status, headers: headers, body: null})
+}
+
+// ============================================================================
+// Challenges and scopes
+// ============================================================================
+
+test-parse-challenge
+meta ["test"]
+fn () {
+  header "Bearer error=\"insufficient_scope\", scope=\"files:read files:write\", resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource\", error_description=\"More, please\""
+  assert-eq({
+    resource-metadata: "https://mcp.example.com/.well-known/oauth-protected-resource",
+    scope: "files:read files:write",
+    error: "insufficient_scope"
+  }, ::auth/parse-challenge({"www-authenticate": header}))
+}
+
+test-parse-challenge-forms
+meta ["test"]
+fn () {
+  assert-eq("a", ::auth/parse-challenge({"WWW-Authenticate": "bearer scope=a"}).scope, "unquoted, other case")
+  assert-eq("a", ::auth/parse-challenge({"www-authenticate": "Basic realm=\"x\", Bearer scope=\"a\""}).scope, "second scheme")
+  assert-eq(null, ::auth/parse-challenge({"www-authenticate": "Bearer"}).scope)
+  assert-eq(null, ::auth/parse-challenge({"www-authenticate": "Basic scope=\"a\""}).scope, "not a Bearer challenge")
+  assert-eq(null, ::auth/parse-challenge({"www-authenticate": "Bearer my_scope=\"a\""}).scope, "another parameter")
+  assert-eq(null, ::auth/parse-challenge({"www-authenticate": "Bearer scope=\"\""}).scope, "empty")
+  assert-eq(null, ::auth/parse-challenge({}).error)
+  assert-eq(null, ::auth/parse-challenge(null).error)
+}
+
+test-scope-union
+meta ["test"]
+fn () {
+  assert-eq("files:read files:write", ::auth/scope-union("files:read", "files:write files:read"))
+  assert-eq("a", ::auth/scope-union(null, " a "))
+  assert-eq(null, ::auth/scope-union(null, ""))
+}
+
+// ============================================================================
+// Discovery rules
+// ============================================================================
+
+test-metadata-urls
+meta ["test"]
+fn () {
+  assert-eq([
+    "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+    "https://mcp.example.com/.well-known/oauth-protected-resource"
+  ], ::auth/resource-metadata-urls("https://mcp.example.com/mcp/"))
+  assert-eq(
+    ["http://localhost:4681/.well-known/oauth-protected-resource"],
+    ::auth/resource-metadata-urls("http://localhost:4681")
+  )
+  assert-eq([
+    "https://auth.example.com/.well-known/oauth-authorization-server/tenant1",
+    "https://auth.example.com/.well-known/openid-configuration/tenant1",
+    "https://auth.example.com/tenant1/.well-known/openid-configuration"
+  ], ::auth/issuer-metadata-urls("https://auth.example.com/tenant1"))
+  assert-eq([
+    "https://auth.example.com/.well-known/oauth-authorization-server",
+    "https://auth.example.com/.well-known/openid-configuration"
+  ], ::auth/issuer-metadata-urls("https://auth.example.com/"))
+}
+
+test-covers-server
+meta ["test"]
+fn () {
+  assert(::auth/covers-server("https://mcp.example.com/mcp", SERVER))
+  assert(::auth/covers-server("https://mcp.example.com", SERVER))
+  assert(::auth/covers-server("https://MCP.example.com:443/", SERVER), "same origin, written differently")
+  assert(not(::auth/covers-server("https://mcp.example.com/mc", SERVER)), "part of a path segment")
+  assert(not(::auth/covers-server("https://mcp.example.com/mcp/other", SERVER)), "below the server")
+  assert(not(::auth/covers-server("https://evil.example.com/mcp", SERVER)), "another host")
+  assert(not(::auth/covers-server("http://mcp.example.com/mcp", SERVER)), "another scheme")
+  assert(not(::auth/covers-server("https://mcp.example.com:8443/mcp", SERVER)), "another port")
+  assert(not(::auth/covers-server(null, SERVER)))
+  assert(not(::auth/covers-server("mcp", SERVER)))
+  assert-eq("invalid_options", error-code(::auth/discover("mcp", null)))
+}
+
+test-is-secure-url
+meta ["test"]
+fn () {
+  assert(::auth/is-secure-url("https://auth.example.com/token"))
+  assert(::auth/is-secure-url("http://127.0.0.1:9000/token"))
+  assert(::auth/is-secure-url("http://api.localhost/token"))
+  assert(not(::auth/is-secure-url("http://auth.example.com/token")))
+  assert(not(::auth/is-secure-url("http://localhost.example.com/token")))
+  assert(not(::auth/is-secure-url("javascript:alert(1)")))
+  assert(not(::auth/is-secure-url("")))
+  assert(not(::auth/is-secure-url("not a url")))
+  assert(not(::auth/is-secure-url("https://auth.example.com:99999/token")))
+  assert(not(::auth/is-secure-url(null)))
+}
+
+test-may-follow
+meta ["test"]
+fn () {
+  assert(::auth/may-follow("https://auth.example.com", SERVER))
+  assert(::auth/may-follow("http://localhost:9000", "http://localhost:4681/mcp"))
+  assert(::auth/may-follow("https://auth.example.com", "http://localhost:4681/mcp"))
+  assert(not(::auth/may-follow("http://localhost:9000", SERVER)), "a remote server names this machine")
+  assert(not(::auth/may-follow("https://127.0.0.1/token", SERVER)))
+  assert(not(::auth/may-follow("http://auth.example.com", "http://localhost:4681/mcp")))
+  named {resource-metadata: "http://localhost:9000/metadata"}
+  assert-eq("insecure_endpoint", error-code(::auth/discover(SERVER, named)))
+}
+
+test-check-issuer-metadata
+meta ["test"]
+fn () {
+  metadata {issuer: ISSUER, token_endpoint: "https://auth.example.com/token"}
+  assert-eq(metadata, ::auth/check-issuer-metadata(ISSUER, metadata))
+  assert-eq(metadata, ::auth/check-issuer-metadata("https://auth.example.com/", metadata), "a final slash")
+  assert-eq("issuer_mismatch", error-code(::auth/check-issuer-metadata("https://other.example.com", metadata)))
+  assert-eq("issuer_mismatch", error-code(::auth/check-issuer-metadata(ISSUER, {token_endpoint: "https://auth.example.com/token"})))
+  assert-eq(
+    "insecure_endpoint",
+    error-code(::auth/check-issuer-metadata(ISSUER, {issuer: ISSUER, token_endpoint: "http://auth.example.com/token"}))
+  )
+}
+
+// ============================================================================
+// Options
+// ============================================================================
+
+test-check-options
+meta ["test"]
+fn () {
+  code (auth) { error-code(::auth/check-options(auth)) }
+  assert-eq("invalid_options", code({}), "neither a user nor a client")
+  assert-eq("invalid_options", code({client-id: "a", client-secret: "test-secret"}), "client without its issuer")
+  assert-eq("invalid_options", code({issuer: ISSUER, client-id: "a"}), "no secret")
+  assert-eq("invalid_options", code({redirect-uri: "https://app.example.com/callback"}), "user without a store")
+  assert-eq("invalid_options", code({redirect-uri: "http://app.example.com/callback", token-store: "t"}), "plain http")
+  assert-eq(null, code({redirect-uri: "http://localhost:4681/callback", token-store: "t"}))
+  assert-eq(null, code(program-auth("a")))
+  assert-eq(null, code(::types/AuthOptions(program-auth("a"))))
+}
+
+test-options-in-connection
+meta ["test"]
+fn () {
+  options ::types/ConnectionOptions({auth: {issuer: ISSUER, client-id: "a", client-secret: "test-secret"}})
+  assert-eq("a", options.auth.client-id)
+  assert-eq("a", ::mcp::ai/validate-config({config: {url: SERVER, auth: options.auth}, name: null}).auth.client-id)
+}
+
+// ============================================================================
+// Token requests and replies
+// ============================================================================
+
+test-client-auth-method
+meta ["test"]
+fn () {
+  both {token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"]}
+  secret {client-id: "a", client-secret: "test-secret"}
+  assert-eq("client_secret_basic", ::auth/client-auth-method(secret, {}))
+  assert-eq("client_secret_basic", ::auth/client-auth-method(secret, both))
+  assert-eq("client_secret_post", ::auth/client-auth-method({...secret, auth-method: "client_secret_post"}, both), "as registered")
+  assert-eq("client_secret_post", ::auth/client-auth-method(secret, {token_endpoint_auth_methods_supported: ["client_secret_post"]}))
+  assert-eq("none", ::auth/client-auth-method({client-id: "a"}, both))
+}
+
+test-token-request
+meta ["test"]
+fn () {
+  client {client-id: "my app", client-secret: "a:b&c", auth-method: "client_secret_basic"}
+  grant {grant_type: "client_credentials", client_id: "my app", client_secret: "a:b&c", resource: SERVER, scope: null}
+  basic ::auth/token-request("https://auth.example.com/token", client, grant)
+  // base64("my%20app:a%3Ab%26c")
+  assert-eq("Basic bXklMjBhcHA6YSUzQWIlMjZj", basic.headers.Authorization)
+  assert-eq({grant_type: "client_credentials", resource: SERVER}, ::uri/decode-query(basic.body))
+
+  post ::auth/token-request("https://auth.example.com/token", {...client, auth-method: "client_secret_post"}, grant)
+  assert-eq(null, get(post.headers, "Authorization", null))
+  assert-eq(
+    {grant_type: "client_credentials", resource: SERVER, client_id: "my app", client_secret: "a:b&c"},
+    ::uri/decode-query(post.body)
+  )
+
+  public ::auth/token-request("https://auth.example.com/token", {client-id: "my app", auth-method: "none"}, grant)
+  assert-eq({grant_type: "client_credentials", resource: SERVER, client_id: "my app"}, ::uri/decode-query(public.body))
+}
+
+test-token-entry
+meta ["test"]
+fn () {
+  grant {client: {client-id: "a"}, issuer: ISSUER, scope: "files:read", refresh-token: "test-refresh-1"}
+  kept ::auth/token-entry(grant, {access_token: "test-access", expires_in: 3600}, 1000)
+  assert-eq(3601000, kept.expires-at)
+  assert-eq("files:read", kept.scope)
+  assert-eq("test-refresh-1", kept.refresh-token)
+
+  given ::auth/token-entry(grant, {
+    access_token: "test-access",
+    expires_in: "60",
+    refresh_token: "test-refresh-2",
+    scope: "files:write"
+  }, 1000)
+  assert-eq(61000, given.expires-at)
+  assert-eq("files:write", given.scope)
+  assert-eq("test-refresh-2", given.refresh-token)
+
+  assert-eq(null, get(::auth/token-entry(grant, {access_token: "test-access"}, 1000), "expires-at", null))
+}
+
+test-usable-token
+meta ["test"]
+fn () {
+  entry {access-token: "test-access", expires-at: 100000}
+  assert-eq("test-access", ::auth/usable-token(entry, 30000, 60000))
+  assert-eq(null, ::auth/usable-token(entry, 50000, 60000), "about to expire")
+  assert-eq("test-access", ::auth/usable-token({access-token: "test-access"}, 50000, 60000), "no expiry given")
+  assert-eq(null, ::auth/usable-token({scope: "files:read"}, 0, 0))
+  assert-eq(null, ::auth/usable-token(null, 0, 0))
+}
+
+// ============================================================================
+// Signing a user in
+// ============================================================================
+
+test-authorization-url
+meta ["test"]
+fn () {
+  url ::auth/authorization-url("https://auth.example.com/authorize?tenant=t1", {
+    client-id: "my-app",
+    redirect-uri: "https://app.example.com/callback",
+    scope: "files:read offline_access",
+    state: "test-state",
+    code-challenge: "test-challenge",
+    resource: SERVER
+  })
+  assert(starts-with(url, "https://auth.example.com/authorize?"))
+  assert-eq({
+    tenant: "t1",
+    response_type: "code",
+    client_id: "my-app",
+    redirect_uri: "https://app.example.com/callback",
+    scope: "files:read offline_access",
+    state: "test-state",
+    code_challenge: "test-challenge",
+    code_challenge_method: "S256",
+    resource: SERVER,
+    prompt: "consent"
+  }, ::uri/decode-query(last(split(url, "authorize?"))))
+}
+
+test-sign-in-scope
+meta ["test"]
+fn () {
+  found {scopes: "a b", metadata: {}}
+  offline {scopes: "a b", metadata: {scopes_supported: ["offline_access"]}}
+  assert-eq("c", ::auth/sign-in-scope(found, "c", null), "the challenge decides")
+  assert-eq("a b", ::auth/sign-in-scope(found, null, null))
+  assert-eq("a c", ::auth/sign-in-scope(found, "c", "a"), "keeps what was granted")
+  assert-eq("a b offline_access", ::auth/sign-in-scope(offline, null, null))
+  assert-eq(null, ::auth/sign-in-scope({scopes: null, metadata: {scopes_supported: ["offline_access"]}}, null, null))
+}
+
+test-check-user-sign-in
+meta ["test"]
+fn () {
+  metadata {
+    authorization_endpoint: "https://auth.example.com/authorize",
+    code_challenge_methods_supported: ["S256"]
+  }
+
+  found {issuer: ISSUER, metadata: metadata}
+  code (auth, value) { error-code(::auth/check-user-sign-in(auth, value)) }
+  assert-eq(null, code({}, found))
+  assert-eq(null, code({issuer: ISSUER}, found))
+  assert-eq("issuer_mismatch", code({issuer: "https://other.example.com"}, found))
+  assert-eq("pkce_unsupported", code({}, {...found, metadata: {authorization_endpoint: "https://auth.example.com/authorize"}}))
+  assert-eq("pkce_unsupported", code({}, {...found, metadata: {...metadata, code_challenge_methods_supported: ["plain"]}}))
+  assert-eq("insecure_endpoint", code({}, {...found, metadata: {...metadata, authorization_endpoint: "javascript:alert(1)"}}))
+}
+
+test-check-callback
+meta ["test"]
+fn () {
+  silent {issuer: ISSUER}
+  sends {issuer: ISSUER, sends-issuer: true}
+  code (pending, query) { error-code(::auth/check-callback(pending, query)) }
+  assert-eq("test-code", ::auth/check-callback(silent, {code: "test-code"}))
+  assert-eq("test-code", ::auth/check-callback(silent, {code: "test-code", iss: ISSUER}))
+  assert-eq("test-code", ::auth/check-callback(sends, {code: "test-code", iss: ISSUER}))
+  assert-eq("issuer_mismatch", code(sends, {code: "test-code"}), "advertised but missing")
+  assert-eq("issuer_mismatch", code(silent, {code: "test-code", iss: "https://evil.example.com"}))
+  assert-eq("issuer_mismatch", code(silent, {code: "test-code", iss: `${ISSUER}/`}), "compared exactly")
+  assert-eq("issuer_mismatch", code(sends, {error: "access_denied", iss: "https://evil.example.com"}), "before the error")
+  assert-eq("access_denied", code(silent, {error: "access_denied", error_description: "No"}))
+  assert-eq("invalid_callback", code(silent, {}))
+  markup err-value(::auth/check-callback(silent, {error: "<b>x</b>", error_description: "<script>alert(1)</script>"}))
+  assert(not(::hot::regex/is-match(`${markup.code}${markup.message}`, "[<>]")), "safe to show on a page")
+}
+
+test-finish-sign-in-rejects
+meta ["test"]
+fn () {
+  auth user-auth("mcp-test-finish")
+  store ::store/Map({name: "mcp-test-finish"})
+  pending (state, created-at) {
+    ::store/put(store, ::auth/sign-in-key(state), {
+      server: SERVER, issuer: ISSUER, state: state, verifier: "test-verifier", created-at: created-at
+    })
+  }
+
+  now ::auth/now-ms()
+  pending("test-old", sub(now, 601000))
+  pending("test-denied", now)
+  assert-eq("invalid_callback", error-code(::auth/finish-sign-in(auth, {code: "test-code"})))
+  assert-eq("invalid_callback", error-code(::auth/finish-sign-in(auth, null)))
+  assert-eq("sign_in_expired", error-code(::auth/finish-sign-in(auth, {state: "test-unknown", code: "c"})))
+  assert-eq("sign_in_expired", error-code(::auth/finish-sign-in(auth, {state: "test-old", code: "c"})))
+
+  denied {state: "test-denied", error: "access_denied"}
+  assert-eq("invalid_callback", error-code(::auth/finish-sign-in(auth, denied, "test-other")), "another browser")
+  assert-eq("invalid_callback", error-code(::auth/finish-sign-in(auth, denied, null)), "no session")
+  assert-eq("access_denied", error-code(::auth/finish-sign-in(auth, denied, "test-denied")))
+  assert-eq("sign_in_expired", error-code(::auth/finish-sign-in(auth, denied, "test-denied")), "works once")
+}
+
+test-sign-in-required
+meta ["test"]
+fn () {
+  required ::types/SignInRequired({message: "m", url: "u", state: "s", server: SERVER})
+  assert(::auth/is-sign-in-required(err(required)))
+  assert(not(::auth/is-sign-in-required(err("timed out"))))
+  assert(not(::auth/is-sign-in-required("ok")))
+}
+
+// ============================================================================
+// Requests
+// ============================================================================
+
+test-authorized-without-auth
+meta ["test"]
+fn () {
+  response ::auth/authorized(SERVER, null, {Authorization: "Bearer own"}, (headers) { answer(200, headers) })
+  assert-eq("Bearer own", response.headers.Authorization)
+}
+
+test-authorized-invalid-options
+meta ["test"]
+fn () {
+  result ::auth/authorized(SERVER, {client-id: "a"}, {}, (headers) { fail("must not send") })
+  assert-eq("invalid_options", error-code(result))
+}
+
+test-authorized-sends-stored-token
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-send"))
+  ::auth/save-entry(SERVER, auth, {access-token: "test-access", scope: "a"})
+  response ::auth/authorized(SERVER, auth, {authorization: "Bearer own", X-Tenant: "t"}, (headers) { answer(200, headers) })
+  assert-eq({X-Tenant: "t", Authorization: "Bearer test-access"}, response.headers)
+
+  other ::auth/authorized(SERVER, {...auth, token-store-key: "user-2"}, {}, (headers) { answer(200, headers) })
+  assert-eq(null, get(other.headers, "Authorization", null), "another user")
+  elsewhere ::auth/authorized("https://other.example.com/mcp", auth, {}, (headers) { answer(200, headers) })
+  assert-eq(null, get(elsewhere.headers, "Authorization", null), "another server")
+
+  assert(::auth/forget-tokens(SERVER, auth))
+  assert(not(::auth/forget-tokens(SERVER, auth)))
+  after ::auth/authorized(SERVER, auth, {}, (headers) { answer(200, headers) })
+  assert-eq(null, get(after.headers, "Authorization", null), "forgotten")
+}
+
+test-authorized-uses-token-of-another-run
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-renewed"))
+  ::auth/save-entry(SERVER, auth, {access-token: "test-access-1"})
+  response ::auth/authorized(SERVER, auth, {}, (headers) {
+    old eq(headers.Authorization, "Bearer test-access-1")
+    if(old, ::auth/save-entry(SERVER, auth, {access-token: "test-access-2"}))
+    answer(if(old, 401, 200), headers)
+  })
+  assert-eq(200, response.status)
+  assert-eq("Bearer test-access-2", response.headers.Authorization)
+}
+
+test-authorized-plain-403
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-403"))
+  ::auth/save-entry(SERVER, auth, {access-token: "test-access", scope: "a b"})
+  refused (header) {
+    ::auth/authorized(SERVER, auth, {}, (headers) { answer(403, {"www-authenticate": header}) })
+  }
+
+  assert-eq(403, refused("Bearer error=\"insufficient_scope\", scope=\"a\"").status, "already has the scope")
+  assert-eq(403, refused("Bearer").status, "no reason given")
+}
+
+test-busy-refresh
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-busy"))
+  now ::auth/now-ms()
+  entry {access-token: "test-access", refresh-token: "test-refresh", lease-until: add(now, 20000)}
+  ::auth/save-entry(SERVER, auth, {...entry, expires-at: add(now, 30000)})
+  assert-eq("test-access", ::auth/current-token(SERVER, auth), "works until it expires")
+  ::auth/save-entry(SERVER, auth, {...entry, expires-at: sub(now, 1)})
+  assert-eq("refresh_in_progress", error-code(::auth/current-token(SERVER, auth)))
+}
+
+test-registration-is-current
+meta ["test"]
+fn () {
+  assert(::auth/is-current({client-id: "a"}, 1000), "no expiry")
+  assert(::auth/is-current({client-id: "a", expires-at: 1001}, 1000))
+  assert(not(::auth/is-current({client-id: "a", expires-at: 1000}, 1000)))
+  assert(not(::auth/is-current(null, 1000)))
+}
+
+test-pending-client
+meta ["test"]
+fn () {
+  auth ::auth/check-options(user-auth("mcp-test-client"))
+  pending {issuer: ISSUER, redirect-uri: auth.redirect-uri, client: {client-id: "a", auth-method: "client_secret_basic"}}
+  ::store/put(::store/Map({name: "mcp-test-client"}), ::auth/registration-key(auth, ISSUER), {client-id: "a", client-secret: "test-secret"})
+  assert-eq("test-secret", ::auth/pending-client(auth, pending).client-secret)
+  assert-eq(null, get(::auth/pending-client(auth, {...pending, issuer: "https://other.example.com"}), "client-secret", null), "another server's secret")
+  replaced {...pending, client: {client-id: "b", auth-method: "none"}}
+  assert-eq(null, get(::auth/pending-client(auth, replaced), "client-secret", null), "another client's secret")
+}

@@ -108,12 +108,125 @@ Options for connecting to an MCP server.
 - `mode` — `"auto"` (default), `"modern"`, or `"legacy"`
 - `headers` — HTTP headers, including authorization, sent on every request
 - `log-level` — optional modern per-request logging threshold
+- `auth` — sign in with OAuth: an `AuthOptions`. It replaces an
+  `Authorization` header in `headers`
 """
 }
 type {
   mode: Str?,
   headers: Map?,
-  log-level: Str?
+  log-level: Str?,
+  auth: AuthOptions?
+}
+
+AuthOptions
+meta {
+    doc: """
+How to sign in to an MCP server that asks for OAuth access tokens. See
+`::mcp::auth`.
+
+With a `redirect-uri` a user signs in; without one the client signs in as
+itself, which needs `issuer`, `client-id` and `client-secret`.
+
+- `redirect-uri` — where the sign-in page sends the user back: the complete URL
+  of a webhook that calls `::mcp::auth/finish-sign-in`
+- `token-store` — the `::hot::store` Map that keeps the tokens. Required with
+  `redirect-uri`; otherwise a token is kept until the run ends
+- `token-store-key` — whose tokens they are, such as a user ID (default
+  `"default"`)
+- `client-id`, `client-secret` — your app's registration at the authorization
+  server
+- `issuer` — the authorization server that `client-id` belongs to. Required
+  with `client-id`
+- `client-metadata-url` — the `https` URL of your app's Client ID Metadata
+  Document, for authorization servers that read those
+- `client-name` — the name to register under when the app has no `client-id`
+  (default `"Hot app"`)
+- `scope` — scopes to ask for when the server doesn't name any, separated by
+  spaces
+
+**Example**
+
+```hot
+::mcp::types/AuthOptions({
+  redirect-uri: ::hot::ctx/get("mcp.redirect-uri"),
+  token-store: "mcp-sign-ins",
+  token-store-key: "user-42"
+})
+```
+"""
+}
+type {
+  redirect-uri: Str?,
+  token-store: Str?,
+  token-store-key: Str?,
+  client-id: Str?,
+  client-secret: Str?,
+  issuer: Str?,
+  client-metadata-url: Str?,
+  client-name: Str?,
+  scope: Str?
+}
+
+SignInRequired
+meta {
+    doc: """
+The value of the Err that a call returns when a user has to sign in first, or
+has to allow more. `::mcp::auth/is-sign-in-required` recognizes it.
+
+- `url` — where to send the user. It works for 10 minutes
+- `state` — identifies the sign-in. Keep it in the user's session to check in
+  `::mcp::auth/finish-sign-in` that the same browser comes back
+- `server` — the MCP server's URL
+- `scope` — the scopes that are asked for
+
+**Example**
+
+```hot
+required ::mcp::types/SignInRequired({
+  message: "Sign in to https://mcp.example.com/mcp",
+  url: "https://auth.example.com/authorize?client_id=my-app",
+  state: "af0ifjsldkj",
+  server: "https://mcp.example.com/mcp"
+})
+required.url  // "https://auth.example.com/authorize?client_id=my-app"
+```
+"""
+}
+type {
+  message: Str,
+  url: Str,
+  state: Str,
+  server: Str,
+  scope: Str?
+}
+
+AuthError
+meta {
+    doc: """
+The value of the Err when signing in to an MCP server fails for another reason
+than a missing user.
+
+- `message` — what went wrong, without any token or secret
+- `code` — the authorization server's OAuth `error`, such as `"access_denied"`,
+  or one of the client's own: `"refresh_in_progress"` (try again shortly),
+  `"sign_in_expired"`, `"invalid_callback"`, `"invalid_options"`,
+  `"client_required"`, `"registration_failed"`, `"issuer_mismatch"`,
+  `"resource_mismatch"`, `"pkce_unsupported"`, `"insecure_endpoint"`,
+  `"metadata_not_found"`, `"metadata_unavailable"`, `"token_request_failed"`
+  or `"invalid_token_response"`
+
+**Example**
+
+```hot
+failure ::mcp::types/AuthError({code: "access_denied", message: "mcp: the sign-in ended with access_denied"})
+failure.code  // "access_denied"
+```
+"""
+}
+type {
+  message: Str,
+  code: Str
 }
 
 Session
@@ -129,6 +242,7 @@ only for legacy servers that assign one.
 - `server-info` - Server name and version
 - `server-capabilities` - What the server supports
 - `headers` - Pre-built headers for subsequent requests
+- `auth` - How the client signs in, if it does
 
 **Example**
 
@@ -158,7 +272,8 @@ type {
   client-capabilities: ClientCapabilities?,
   base-headers: Map?,
   discovery: Map?,
-  log-level: Str?
+  log-level: Str?,
+  auth: AuthOptions?
 }
 
 SubscriptionFilter
