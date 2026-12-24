@@ -76,7 +76,7 @@ The `mcp` metadata is a map with the following fields:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `service` | Yes | Groups tools into a named service. Clients connect to a specific service endpoint. |
-| `auth` | No | `"required"` (default), `"none"`, or a map that names your identity provider. Controls who may call the tool. See [Authentication](#authentication). |
+| `auth` | No | `"required"` (default), `"none"`, `"hot"`, or a map that names your identity provider. Controls who may call the tool. See [Authentication](#authentication). |
 | `name` | No | Override the auto-generated tool name. Defaults to `namespace_function_name` with hyphens normalized to underscores (e.g., `::myapp::weather`'s `get-forecast` becomes `myapp_weather_get_forecast`). |
 | `description` | No | Human-readable description of what the tool does. Helps AI models choose the right tool. |
 | `title` | No | Display title for the tool. |
@@ -420,12 +420,38 @@ A Hot API key, service key or session with [permission](#api-key-permissions) fo
 
 If you host Hot yourself, set `HOT_API_URL` to the address clients use, because tokens are made for that URL. Hot reads the provider's keys under the same [network rules](/docs/configuration/network) as alert deliveries, so a provider on a private network must be on your allowlist.
 
+#### Sign In with a Hot Account {#hot-sign-in}
+
+For tools your own team uses, set `auth: "hot"`. Someone who adds the MCP server to Claude, ChatGPT or another client signs in with their Hot account, and nobody has to create or paste an API key:
+
+```hot
+restart-service
+meta {
+  mcp: {service: "ops", auth: "hot"}
+}
+fn (name: Str): Str {
+  req ::hot::ctx/get("hot.request")
+  restart(name, req.auth.oauth.claims.email)
+}
+```
+
+Any active member of the organization can sign in, and can then call every `"hot"` tool of that service. Hot asks them first, on a page that shows the app's name and where it will be sent. Tools with `auth: "required"` don't take these sign-ins, so a service you already have opens to members only when you change its tools.
+
+**What your function gets.** `hot.request.auth.oauth` has the user's ID as `subject`, and `claims` with their `email`, `name` and `role` (`"admin"` or `"member"`). Check the role yourself for a tool that only admins should use. Runs are recorded under the user who signed in.
+
+**How long it lasts.** An access token works for one hour and for that service only. Clients renew it by themselves; a connection nobody uses for 30 days ends. Users see their apps under **Account > Connected apps** and can disconnect them there. Hot looks up the membership on every call, so someone who leaves the organization loses access at once.
+
+**Clients.** Hot supports Client ID Metadata Documents and dynamic client registration, always with PKCE. A client can only be sent back to an `https` address or to the user's own computer.
+
+If you host Hot yourself, set `HOT_APP_URL` and `HOT_API_URL` to the addresses people and clients use. The App must reach a client's metadata document over the internet, under the same [network rules](/docs/configuration/network) as alert deliveries.
+
 #### Auth Modes Summary
 
 | `auth` value | Default | Behavior |
 |---|---|---|
 | `"required"` | Yes | Hot validates credentials (API key, service key, or session). `hot.request.auth` contains caller identity. |
 | `{issuer: "…"}` | No | Access tokens from your [identity provider](#oauth), or the credentials above. `hot.request.auth` contains caller identity. |
+| `"hot"` | No | A member of your organization who [signs in with their Hot account](#hot-sign-in), or the credentials above. `hot.request.auth` contains caller identity. |
 | `"none"` | No | No Hot credential check. Use for public tools or pass-through auth via `hot.request.headers`. |
 
 #### Secret Headers
@@ -651,7 +677,7 @@ Most MCP-compatible AI clients can connect directly to your Hot MCP endpoint. Co
 
 - **URL**: `https://api.hot.dev/mcp/{org}/{env}/{service}` (or `https://your-domain.com/mcp/{service}` with a [custom domain](#custom-domain-urls))
 - **Transport**: Streamable HTTP (preferred) or HTTP+SSE (deprecated compatibility)
-- **Authentication**: Bearer token (API key, service key, or session). Clients that support OAuth need no token for tools with an [identity provider](#oauth): they sign the user in. Over Streamable HTTP it is not required for tools with `auth: "none"`. The deprecated HTTP+SSE transport needs one on every request, whatever the tool's `auth` setting.
+- **Authentication**: Bearer token (API key, service key, or session). Clients that support OAuth need no token for tools with an [identity provider](#oauth) or [Hot sign-in](#hot-sign-in): they sign the user in. Over Streamable HTTP it is not required for tools with `auth: "none"`. The deprecated HTTP+SSE transport needs one on every request, whatever the tool's `auth` setting.
 
 ## Caller Identity (`hot.request`) {#caller-identity}
 

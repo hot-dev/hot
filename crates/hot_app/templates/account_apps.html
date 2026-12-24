@@ -1,0 +1,46 @@
+{% extends "private_layout.html" %}
+{% block content %}
+<div class="max-w-6xl mx-auto py-6">
+    <div class="mb-6">
+        <h1 class="text-xl sm:text-2xl font-bold leading-6 text-gray-900 dark:text-gray-100">Account</h1>
+        <p class="mt-2 max-w-4xl text-sm text-gray-500 dark:text-gray-400">
+            Manage your account settings and preferences
+        </p>
+        <div class="mt-4 border-b border-gray-200 dark:border-gray-700">
+            {% let account_tab = "apps" %}{% include "account_tabs.html" %}
+        </div>
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
+        <div class="px-4 py-5 sm:px-6 border-b border-gray-200 dark:border-gray-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">Connected apps</h2>
+            <p class="mt-1 max-w-2xl text-sm text-gray-500 dark:text-gray-400">
+                Apps you allowed to use an MCP server as you. A connection that isn't used for 30 days ends by itself.
+            </p>
+        </div>
+        {% if grants.is_empty() %}
+        <p class="px-4 py-8 sm:px-6 text-sm text-gray-500 dark:text-gray-400">
+            No apps are connected. An app such as Claude appears here after you connect it to an MCP server and allow it.
+        </p>
+        {% else %}
+        <ul class="divide-y divide-gray-200 dark:divide-gray-700">
+            {% for grant in grants %}
+            <li class="px-4 py-4 sm:px-6 flex flex-col sm:flex-row sm:items-center gap-3">
+                <div class="min-w-0 flex-1 text-sm">
+                    <div class="font-medium text-gray-900 dark:text-white break-words">{{ grant.client_name }}</div>
+                    <div class="font-mono text-gray-500 dark:text-gray-400 break-all">{{ grant.resource }}</div>
+                    <div class="text-gray-500 dark:text-gray-400">
+                        Allowed {{ grant.created_at.format("%Y-%m-%d") }},
+                        {% if let Some(used) = grant.last_used_at %}last used {{ used.format("%Y-%m-%d") }}{% else %}not used yet{% endif %}
+                    </div>
+                </div>
+                <form method="post" action="/account/apps/{{ grant.grant_id }}/disconnect">
+                    <button type="submit" class="btn btn-secondary btn-sm" aria-label="Disconnect {{ grant.client_name }}">Disconnect</button>
+                </form>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

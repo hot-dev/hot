@@ -1,7 +1,8 @@
 //! MCP services as OAuth protected resources.
 //!
 //! A tool whose `auth` names an identity provider takes that provider's access
-//! tokens. Clients find the provider through the service's Protected Resource
+//! tokens, and one with `auth: "hot"` takes those Hot gives its own users
+//! (`hot_app` issues them). Clients find the provider through the service's Protected Resource
 //! Metadata (RFC 9728), which every 401 and scope challenge points at.
 
 use super::mcp::{McpContext, McpRouteSource};
@@ -18,7 +19,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hot::db::mcp_tool::McpTool;
-use hot::mcp_auth::{McpAuth, McpOAuth};
+use hot::db::oauth::{GrantError, OAuthGrant};
+use hot::db::{BootstrapOperation, DatabaseScope, Org, User};
+use hot::mcp_auth::McpAuth;
 use hot::outbound::DestinationPolicy;
 use hot::val::Val;
 use serde_json::json;
@@ -75,22 +78,28 @@ fn challenged(status: StatusCode, message: &str, challenge: HeaderValue) -> Resp
     response
 }
 
-/// The distinct identity provider settings of a service's tools.
-fn settings(tools: &[McpTool]) -> Vec<McpOAuth> {
-    let mut settings: Vec<McpOAuth> = Vec::new();
-    for tool in tools {
-        if let McpAuth::OAuth(oauth) = tool.auth()
-            && !settings.contains(&oauth)
-        {
-            settings.push(oauth);
+/// The scope of the tokens Hot issues. Clients need not ask for it, so nothing
+/// advertises it: another provider of the service wouldn't know it.
+const HOT_SCOPE: &str = "mcp";
+
+/// The distinct settings of a service's tools that take access tokens.
+fn settings(tools: &[McpTool]) -> Vec<McpAuth> {
+    let mut settings: Vec<McpAuth> = Vec::new();
+    for auth in tools.iter().map(McpTool::auth) {
+        if auth.signs_in() && !settings.contains(&auth) {
+            settings.push(auth);
         }
     }
     settings
 }
 
-fn all_scopes(settings: &[McpOAuth]) -> Vec<String> {
+fn all_scopes(settings: &[McpAuth]) -> Vec<String> {
     let mut scopes: Vec<String> = Vec::new();
-    for scope in settings.iter().flat_map(|setting| &setting.scopes) {
+    for scope in settings
+        .iter()
+        .filter_map(McpAuth::oauth)
+        .flat_map(|setting| &setting.scopes)
+    {
         if !scopes.contains(scope) {
             scopes.push(scope.clone());
         }
@@ -98,11 +107,11 @@ fn all_scopes(settings: &[McpOAuth]) -> Vec<String> {
     scopes
 }
 
-/// A caller an identity provider vouched for.
+/// A caller with an access token.
 pub(super) struct TokenCaller {
     pub token: AccessToken,
     /// The settings that accept the token.
-    accepted: Vec<McpOAuth>,
+    accepted: Vec<McpAuth>,
 }
 
 impl TokenCaller {
@@ -111,19 +120,82 @@ impl TokenCaller {
         match auth {
             McpAuth::None => true,
             McpAuth::Required => false,
-            McpAuth::OAuth(oauth) => self.accepted.iter().any(|accepted| {
-                accepted.issuer == oauth.issuer && accepted.audience == oauth.audience
-            }),
+            McpAuth::Hot => self.accepted.contains(auth),
+            McpAuth::OAuth(oauth) => {
+                self.accepted
+                    .iter()
+                    .filter_map(McpAuth::oauth)
+                    .any(|accepted| {
+                        accepted.issuer == oauth.issuer && accepted.audience == oauth.audience
+                    })
+            }
         }
     }
 }
 
-/// Check a token against the settings that name its issuer.
-async fn verify(
+/// Check a token that Hot issued. The user's access is looked up on every
+/// request, so removing someone from the organization works at once.
+async fn verify_hot_token(
+    db: &hot::db::DatabasePool,
     ctx: &McpContext,
     conf: &Val,
     token: &str,
-    settings: &[McpOAuth],
+) -> Result<AccessToken, TokenError> {
+    const INVALID: TokenError = TokenError::Invalid("The access token is unknown or has expired");
+    fn unavailable(error: impl std::fmt::Display) -> TokenError {
+        tracing::error!("Failed to check an access token: {error}");
+        TokenError::Unavailable("The access token could not be checked".to_string())
+    }
+    let db = db.with_scope(DatabaseScope::Bootstrap(BootstrapOperation::Authentication));
+    let grant = match OAuthGrant::verify_access_token(&db, token).await {
+        Ok(grant) => grant,
+        Err(GrantError::Database(error)) => return Err(unavailable(error)),
+        Err(_) => return Err(INVALID),
+    };
+    if grant.env_id != ctx.env.env_id || grant.service != ctx.service {
+        return Err(TokenError::Invalid(
+            "The access token is for another MCP server",
+        ));
+    }
+    let access = Org::resolve_user_access(&db, &grant.org_id, &grant.user_id)
+        .await
+        .map_err(unavailable)?
+        .filter(|access| access.runtime_allowed)
+        .ok_or(INVALID)?;
+    let user = User::get_user(&db, &grant.user_id)
+        .await
+        .map_err(unavailable)?;
+    if let Err(error) = grant.touch(&db).await {
+        tracing::warn!("Failed to record the use of an access token: {error}");
+    }
+    let issuer = hot::env::app_url(conf);
+    let claims = json!({
+        "iss": issuer,
+        "sub": grant.user_id,
+        "aud": grant.resource,
+        "client_id": grant.client_id,
+        "scope": HOT_SCOPE,
+        "email": user.email,
+        "name": user.name,
+        "role": if access.is_admin { "admin" } else { "member" },
+    });
+    Ok(AccessToken {
+        issuer,
+        subject: Some(grant.user_id.to_string()),
+        client_id: Some(grant.client_id),
+        scopes: vec![HOT_SCOPE.to_string()],
+        claims,
+        user_id: Some(grant.user_id),
+    })
+}
+
+/// Check a token against the settings that name its issuer.
+async fn verify(
+    db: &hot::db::DatabasePool,
+    ctx: &McpContext,
+    conf: &Val,
+    token: &str,
+    settings: &[McpAuth],
 ) -> Result<TokenCaller, Response> {
     let resource = Resource::new(ctx, conf);
     let policy = DestinationPolicy::for_identity_provider(conf);
@@ -131,15 +203,21 @@ async fn verify(
     let mut verified: Option<TokenCaller> = None;
     let mut failure = TokenError::Invalid("The access token is not from an accepted issuer");
     for setting in settings {
-        if issuer.as_deref() != Some(setting.issuer.as_str()) {
-            continue;
-        }
-        let audiences = match &setting.audience {
-            Some(audience) => vec![audience.clone()],
-            // Clients differ on whether the resource ends in a slash.
-            None => vec![resource.url.clone(), format!("{}/", resource.url)],
+        let result = match setting {
+            McpAuth::Hot if OAuthGrant::is_access_token(token) => {
+                verify_hot_token(db, ctx, conf, token).await
+            }
+            McpAuth::OAuth(oauth) if issuer.as_deref() == Some(oauth.issuer.as_str()) => {
+                let audiences = match &oauth.audience {
+                    Some(audience) => vec![audience.clone()],
+                    // Clients differ on whether the resource ends in a slash.
+                    None => vec![resource.url.clone(), format!("{}/", resource.url)],
+                };
+                issuer::verify(token, &oauth.issuer, &audiences, &policy).await
+            }
+            _ => continue,
         };
-        match issuer::verify(token, &setting.issuer, &audiences, &policy).await {
+        match result {
             Ok(token) => verified
                 .get_or_insert_with(|| TokenCaller {
                     token,
@@ -176,6 +254,7 @@ async fn verify(
 /// way. One with an identity provider and no public tool asks the client to
 /// sign in, which is what makes clients offer it when they connect.
 pub(super) async fn service_caller(
+    db: &hot::db::DatabasePool,
     ctx: &McpContext,
     conf: &Val,
     token: Option<&str>,
@@ -186,7 +265,7 @@ pub(super) async fn service_caller(
     }
     let settings = settings(tools);
     if let Some(token) = token {
-        return verify(ctx, conf, token, &settings).await.map(Some);
+        return verify(db, ctx, conf, token, &settings).await.map(Some);
     }
     if settings.is_empty() || tools.iter().any(McpTool::is_public) {
         return Ok(None);
@@ -208,13 +287,13 @@ pub(super) async fn tool_caller(
 ) -> Result<TokenCaller, Response> {
     let auth = tool.auth();
     let settings = match &auth {
-        McpAuth::OAuth(oauth) => vec![oauth.clone()],
+        McpAuth::Hot | McpAuth::OAuth(_) => vec![auth.clone()],
         // The token was made for other tools of the service.
         _ => settings(&service_tools(db, ctx).await?),
     };
-    let caller = verify(ctx, conf, token, &settings).await?;
+    let caller = verify(db, ctx, conf, token, &settings).await?;
     match &auth {
-        McpAuth::None => Ok(caller),
+        McpAuth::None | McpAuth::Hot => Ok(caller),
         McpAuth::Required => Err((
             StatusCode::FORBIDDEN,
             Json(ApiErrorResponse::new(
@@ -259,6 +338,7 @@ pub(super) fn sign_in(ctx: &McpContext, conf: &Val, tool: &McpTool) -> Response 
     );
     let challenge = match tool.auth() {
         McpAuth::OAuth(oauth) => Resource::new(ctx, conf).challenge(None, &oauth.scopes),
+        McpAuth::Hot => Resource::new(ctx, conf).challenge(None, &[]),
         _ => bearer_challenge(&[]),
     };
     challenged(StatusCode::UNAUTHORIZED, &message, challenge)
@@ -285,6 +365,7 @@ pub(super) fn security_schemes(auth: &McpAuth) -> Option<serde_json::Value> {
     match auth {
         McpAuth::Required => None,
         McpAuth::None => Some(json!([{"type": "noauth"}])),
+        McpAuth::Hot => Some(json!([{"type": "oauth2", "scopes": [HOT_SCOPE]}])),
         McpAuth::OAuth(oauth) => Some(json!([{"type": "oauth2", "scopes": oauth.scopes}])),
     }
 }
@@ -387,11 +468,16 @@ async fn metadata(
         if settings.is_empty() {
             return Err(no_metadata());
         }
-        let mut issuers: Vec<&str> = Vec::new();
-        for setting in &settings {
-            if !issuers.contains(&setting.issuer.as_str()) {
-                issuers.push(&setting.issuer);
+        // Hot comes last: clients such as Claude use the first one, and a
+        // service that names a provider is for that provider's users.
+        let mut issuers: Vec<String> = Vec::new();
+        for oauth in settings.iter().filter_map(McpAuth::oauth) {
+            if !issuers.contains(&oauth.issuer) {
+                issuers.push(oauth.issuer.clone());
             }
+        }
+        if settings.contains(&McpAuth::Hot) {
+            issuers.push(hot::env::app_url(&conf));
         }
         let mut body = json!({
             "resource": Resource::new(&ctx, &conf).url,
@@ -735,5 +821,168 @@ mod tests {
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()["access-control-allow-origin"], "*");
         }
+    }
+
+    /// The access token a new member of the organization gets for `billing`.
+    async fn hot_token(ctx: &AuthTestContext) -> (uuid::Uuid, String) {
+        // The example of RFC 7636, appendix B.
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        let db = &ctx.state.0;
+        let org = Org::get_org_by_slug(db, &ctx.org_slug).await.unwrap();
+        let env = hot::db::Env::get_env_by_org_and_name(db, &org.org_id, &ctx.env_name)
+            .await
+            .unwrap();
+        let user_id = uuid::Uuid::now_v7();
+        let email = format!("{user_id}@example.com");
+        let owner = org.created_by_user_id;
+        User::insert_user(db, &user_id, &email, None, Some(&owner))
+            .await
+            .unwrap();
+        hot::db::org::OrgUser::insert_org_user(
+            db,
+            &uuid::Uuid::now_v7(),
+            &org.org_id,
+            &user_id,
+            None,
+            &owner,
+        )
+        .await
+        .unwrap();
+        let grant = hot::db::oauth::NewGrant {
+            user_id,
+            org_id: org.org_id,
+            env_id: env.env_id,
+            service: "billing",
+            resource: RESOURCE,
+            client_id: "client",
+            client_name: "Client",
+            redirect_uri: "https://client.example.com/callback",
+            refreshable: true,
+            code_challenge: CHALLENGE,
+        };
+        let code = OAuthGrant::create(db, grant).await.unwrap();
+        let tokens = OAuthGrant::exchange_code(db, &code, "client", None, VERIFIER, None)
+            .await
+            .unwrap();
+        (user_id, tokens.access_token)
+    }
+
+    #[tokio::test]
+    async fn a_member_signs_in_with_a_hot_account() {
+        let mut ctx = billing(&[
+            ("open", json!("none")),
+            ("read", json!("hot")),
+            ("hot-only", json!("required")),
+        ])
+        .await;
+        let (user_id, token) = hot_token(&ctx).await;
+        let reply = call(&ctx, HeaderMap::new(), "read").await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            reply.challenge,
+            format!("Bearer realm=\"hot\", resource_metadata=\"{METADATA}\"")
+        );
+        let response = get_metadata(&ctx, "billing", Method::GET).await;
+        let metadata = response_json(response).await;
+        assert_eq!(
+            metadata["authorization_servers"],
+            json!(["http://localhost:4680"])
+        );
+
+        let mut listed = list(&ctx, bearer_header(&token)).await;
+        listed.body["result"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|tool| tool["name"].to_string());
+        assert_eq!(names(&listed), ["open", "read"]);
+        // An API key keeps working, and a member's sign-in is no API key.
+        let listed = list(&ctx, bearer_header(&ctx.api_key_token)).await;
+        assert_eq!(listed.status, StatusCode::OK);
+        let reply = call(&ctx, bearer_header(&token), "hot-only").await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN);
+        assert!(
+            crate::auth::authenticate_or_reject(&ctx.state.0, &token)
+                .await
+                .is_err()
+        );
+
+        let db = &ctx.state.0;
+        let org = Org::get_org_by_slug(db, &ctx.org_slug).await.unwrap();
+        let mut context = McpContext {
+            env: hot::db::Env::get_env_by_org_and_name(db, &org.org_id, &ctx.env_name)
+                .await
+                .unwrap(),
+            org: org.clone(),
+            service: "billing".to_string(),
+            auth: None,
+            path: "/mcp/local/development/billing".to_string(),
+            custom_domain: None,
+        };
+        let hot = [McpAuth::Hot];
+        let caller = verify(db, &context, &ctx.state.2, &token, &hot)
+            .await
+            .unwrap_or_else(|response| panic!("{}", response.status()));
+        assert_eq!(caller.token.user_id, Some(user_id));
+        assert_eq!(caller.token.issuer, "http://localhost:4680");
+        assert_eq!(caller.token.subject, Some(user_id.to_string()));
+        assert_eq!(caller.token.claims["role"], "member");
+        assert_eq!(
+            caller.token.claims["email"],
+            format!("{user_id}@example.com")
+        );
+
+        // Not for another service, whatever that one accepts.
+        ctx.service = "weather".to_string();
+        let reply = list(&ctx, bearer_header(&token)).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+        context.service = "weather".to_string();
+        assert!(
+            verify(db, &context, &ctx.state.2, &token, &hot)
+                .await
+                .is_err()
+        );
+        ctx.service = "billing".to_string();
+
+        // Someone who leaves the organization is out at once.
+        let hot::db::DatabasePool::Sqlite(pool) = db.as_ref() else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org_user SET active = 0 WHERE user_id = ? AND org_id = ?")
+            .bind(user_id)
+            .bind(org.org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        for tool in ["open", "read"] {
+            let reply = call(&ctx, bearer_header(&token), tool).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{tool}");
+            assert!(reply.challenge.contains("error=\"invalid_token\""));
+        }
+        let reply = list(&ctx, bearer_header("oa_unknown")).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_service_can_take_hot_accounts_beside_a_provider() {
+        let issuer = "https://auth.example.com/";
+        let ctx = billing(&[
+            ("ours", json!("hot")),
+            (
+                "theirs",
+                json!({"issuer": issuer, "scopes": ["invoices:read"]}),
+            ),
+        ])
+        .await;
+        let response = get_metadata(&ctx, "billing", Method::GET).await;
+        let metadata = response_json(response).await;
+        assert_eq!(
+            metadata["authorization_servers"],
+            json!([issuer, "http://localhost:4680"])
+        );
+        // Hot's scope would mean nothing to the provider.
+        assert_eq!(metadata["scopes_supported"], json!(["invoices:read"]));
+        let (_, token) = hot_token(&ctx).await;
+        assert_eq!(names(&list(&ctx, bearer_header(&token)).await), ["ours"]);
     }
 }

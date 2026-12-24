@@ -20,6 +20,7 @@ pub mod keys;
 pub mod list_query;
 pub mod mcp_tools;
 pub mod oauth;
+pub mod oauth_server;
 pub mod orgs;
 pub mod projects;
 pub mod runs;

@@ -49,6 +49,15 @@ pub fn routes(
             get(notifications_handler).post(notifications_update_handler),
         )
         .route("/account/billing", get(account_billing_handler))
+        .route("/account/apps", get(oauth_server::connected_apps_handler))
+        .route(
+            "/account/apps/{grant_id}/disconnect",
+            axum::routing::post(oauth_server::disconnect_app_handler),
+        )
+        .route(
+            "/oauth/authorize",
+            get(oauth_server::authorize_handler).post(oauth_server::authorize_post_handler),
+        )
         .route(
             "/dashboard/widgets/failed-runs",
             get(failed_runs_widget_handler),
@@ -613,6 +622,40 @@ pub fn routes(
         )
         .with_state(db.clone());
 
+    // What an app's own code calls, from any origin and without cookies.
+    let oauth_routes = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_server::metadata_handler),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    "/oauth/token",
+                    axum::routing::post(oauth_server::token_handler),
+                )
+                .route(
+                    "/oauth/revoke",
+                    axum::routing::post(oauth_server::revoke_handler),
+                )
+                .route(
+                    "/oauth/register",
+                    axum::routing::post(oauth_server::register_handler),
+                )
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+                .layer(SetResponseHeaderLayer::overriding(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                )),
+        )
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::Any)
+                .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+                .allow_headers(tower_http::cors::Any),
+        )
+        .with_state(db.clone());
+
     // Addresses no route matches. The layers run outside in, so a visitor
     // without a session is answered before the session layer would send them
     // to sign in.
@@ -635,5 +678,6 @@ pub fn routes(
         .merge(unknown_routes)
         .layer(middleware::from_fn(crate::auth::reject_cross_origin_writes))
         .merge(webhook_routes)
+        .merge(oauth_routes)
         .layer(axum::Extension(conf))
 }

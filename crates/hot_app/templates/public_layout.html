@@ -48,12 +48,14 @@
                 <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 flex-shrink-0" viewBox="0 0 20 20" fill="currentColor"><path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z"/></svg>
             </button>
 
+            {% block header_action %}
             <!-- Sign In Button -->
             <div class="flex items-center">
                 <a href="/signin" class="btn btn-primary">
                     Sign In
                 </a>
             </div>
+            {% endblock %}
         </div>
     </header>
 

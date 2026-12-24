@@ -12841,6 +12841,16 @@ pub async fn run_with_components_shared_context_and_db(
                                                                     error!("hot.dev: WORKER {} maintenance: session cleanup failed: {}", worker_id, e);
                                                                 }
                                                             }
+                                                            match hot::db::oauth::OAuthGrant::cleanup(db).await {
+                                                                Ok(count) => {
+                                                                    if count > 0 {
+                                                                        debug!("hot.dev: WORKER {} maintenance: cleaned up {} ended sign-ins of apps", worker_id, count);
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    error!("hot.dev: WORKER {} maintenance: sign-in cleanup failed: {}", worker_id, e);
+                                                                }
+                                                            }
                                                         }
                                                         "run_admission_cleanup" => {
                                                             match hot::db::Run::delete_admissions_older_than(db, hot::db::run::ADMISSION_RETENTION_DAYS, 10_000).await {

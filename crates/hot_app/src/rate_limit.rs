@@ -49,6 +49,15 @@ const OAUTH_CALLBACK_WINDOW: Duration = Duration::from_secs(10 * 60);
 const OAUTH_NEW_IDENTITY_MAX: usize = 20;
 const OAUTH_NEW_IDENTITY_WINDOW: Duration = Duration::from_secs(60 * 60);
 
+/// Hot sign-in for apps: requests one user opens or answers. Each may fetch
+/// the metadata document of a client.
+const OAUTH_AUTHORIZE_MAX_PER_USER: usize = 100;
+const OAUTH_AUTHORIZE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// Hot sign-in for apps: global cap on clients that register themselves.
+const OAUTH_REGISTER_MAX_GLOBAL: usize = 1000;
+const OAUTH_REGISTER_WINDOW: Duration = Duration::from_secs(60 * 60);
+
 /// Authenticated onboarding: repeated org creation attempts by one user.
 const CLAIM_HANDLE_MAX_PER_USER: usize = 30;
 const CLAIM_HANDLE_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -98,6 +107,8 @@ impl SlidingWindow {
                         .max(RESEND_WINDOW)
                         .max(OAUTH_CALLBACK_WINDOW)
                         .max(OAUTH_NEW_IDENTITY_WINDOW)
+                        .max(OAUTH_AUTHORIZE_WINDOW)
+                        .max(OAUTH_REGISTER_WINDOW)
                         .max(CLAIM_HANDLE_WINDOW)
                         .max(CHECKOUT_WINDOW),
                 );
@@ -294,6 +305,36 @@ pub fn check_oauth_new_identity(
         limit,
     )?;
     check_key(conf, email_key("oauth-new-email", email), limit)
+}
+
+/// Record an app's sign-in request that `user_id` opened or answered.
+pub fn check_oauth_authorize(conf: &Val, user_id: &Uuid) -> Result<(), u64> {
+    check_key(
+        conf,
+        format!("oauth-authorize:{user_id}"),
+        Limit::from_conf(
+            conf,
+            "app.abuse-limits.oauth-authorize.max",
+            OAUTH_AUTHORIZE_MAX_PER_USER,
+            "app.abuse-limits.oauth-authorize.window-secs",
+            OAUTH_AUTHORIZE_WINDOW,
+        ),
+    )
+}
+
+/// Record a client registration against the global cap.
+pub fn check_oauth_register(conf: &Val) -> Result<(), u64> {
+    check_key(
+        conf,
+        "oauth-register:global".to_string(),
+        Limit::from_conf(
+            conf,
+            "app.abuse-limits.oauth-register.max",
+            OAUTH_REGISTER_MAX_GLOBAL,
+            "app.abuse-limits.oauth-register.window-secs",
+            OAUTH_REGISTER_WINDOW,
+        ),
+    )
 }
 
 /// Record repeated handle/org creation attempts by one signed-in user.
