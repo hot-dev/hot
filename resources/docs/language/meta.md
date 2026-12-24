@@ -188,6 +188,7 @@ The `mcp` value is a map with these fields:
 | `title` | No | Display title |
 | `input-schema` | No | Override auto-generated input JSON Schema |
 | `output-schema` | No | Override auto-generated output JSON Schema |
+| `task` | No | When a slow call becomes a [task](/docs/mcp#tasks): `true` (at once), a number of seconds, `false` (never) or `"required"`. Default: after 10 seconds. |
 | `annotations` | No | MCP behavioral hints (`readOnlyHint`, `destructiveHint`, etc.) |
 
 Input and output schemas are automatically generated from the function's type signature. Tools are grouped by `service` and accessible via the MCP endpoint at `/mcp/{org}/{env}/{service}`.

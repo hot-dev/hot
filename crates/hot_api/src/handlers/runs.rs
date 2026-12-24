@@ -4,8 +4,8 @@ use crate::ApiStateData;
 use crate::models::*;
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode, header::CONTENT_LENGTH},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use futures::stream::Stream;
@@ -263,6 +263,105 @@ pub async fn get_run(
     Ok(Json(ApiResponse::new(
         run_to_response(&db, blob_store.as_ref(), &run).await,
     )))
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct CancelRunRequest {
+    /// Shown as the reason the run ended. At most 500 characters.
+    pub reason: Option<String>,
+}
+
+/// The reason to record for a cancel request. Its body is optional, with or
+/// without a content type.
+fn cancel_reason(
+    headers: &HeaderMap,
+    body: Result<Option<Json<CancelRunRequest>>, JsonRejection>,
+) -> Result<String, (StatusCode, Json<ApiErrorResponse>)> {
+    let request = match body {
+        Ok(request) => request.map(|Json(request)| request),
+        Err(_)
+            if headers
+                .get(CONTENT_LENGTH)
+                .is_some_and(|length| length == "0") =>
+        {
+            None
+        }
+        Err(rejection) => {
+            let mut error = ApiErrorResponse::for_status(rejection.status());
+            error.error.message = rejection.body_text();
+            return Err((rejection.status(), Json(error)));
+        }
+    };
+    let reason = request.and_then(|request| request.reason);
+    let reason = reason.as_deref().map(str::trim).unwrap_or_default();
+    if reason.chars().count() > 500 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse::bad_request(
+                "`reason` must be at most 500 characters",
+            )),
+        ));
+    }
+    Ok(if reason.is_empty() {
+        "Cancelled through the API".to_string()
+    } else {
+        reason.to_string()
+    })
+}
+
+/// Ask for a run to stop. A running one stops shortly after, one that waits
+/// for its next retry at once. The response has the run as it is now.
+pub async fn cancel_run(
+    State((db, _storage, _conf, stream_pubsub)): State<ApiStateData>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(api_key): Extension<ApiKey>,
+    blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
+    Path(run_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Result<Option<Json<CancelRunRequest>>, JsonRejection>,
+) -> Result<(StatusCode, Json<ApiResponse<RunResponse>>), (StatusCode, Json<ApiErrorResponse>)> {
+    super::require_api_key(&auth, "Only API keys can cancel runs.")?;
+    let reason = cancel_reason(&headers, body)?;
+    let blob_store = blob_store_from_ext(blob_store);
+    let run = authorize_run(&db, &api_key, &run_id).await?;
+    let failed = |error: &dyn std::fmt::Display| {
+        tracing::error!("Failed to cancel run {run_id}: {error}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorResponse::internal_error("Failed to cancel the run")),
+        )
+    };
+    let waiting = run.status == RunStatus::PendingRetry.as_str()
+        && Run::cancel_pending_retry(&db, &run_id, &reason)
+            .await
+            .map_err(run_error)?;
+    if !waiting {
+        // Its retry may have started since.
+        let run = authorize_run(&db, &api_key, &run_id).await?;
+        if run.status != RunStatus::Running.as_str() {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ApiErrorResponse::new(
+                    "run_not_active",
+                    format!("The run has already ended: {}", run.status),
+                )),
+            ));
+        }
+        if run.run_type_id == RunType::Task.as_id() {
+            // The run of a task has the task's ID.
+            hot::lang::hot::task::cancel_task(&db, stream_pubsub.as_deref(), run_id, run.env_id)
+                .await
+                .map_err(|error| failed(&error))?;
+        } else {
+            hot::db::CancelRequest::create(&db, &run.env_id, &run_id, &reason)
+                .await
+                .map_err(|error| failed(&error))?;
+        }
+    }
+    let run = authorize_run(&db, &api_key, &run_id).await?;
+    let response = run_to_response(&db, blob_store.as_ref(), &run).await;
+    Ok((StatusCode::ACCEPTED, Json(ApiResponse::new(response))))
 }
 
 /// Subscribe to durable run snapshots until the run reaches a terminal state.

@@ -1477,6 +1477,9 @@ mod graceful_shutdown {
     use tracing::{error, info, warn};
     use uuid::Uuid;
 
+    /// The reason and time of each cancel request, by run or event.
+    pub type CancelRequests = AHashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>;
+
     /// Tracks the shutdown state and active runs for graceful shutdown
     #[derive(Clone)]
     pub struct ShutdownCoordinator {
@@ -1484,6 +1487,8 @@ mod graceful_shutdown {
         active_runs: Arc<RwLock<AHashSet<Uuid>>>,
         /// Cancellation tokens for active VMs, keyed by run ID
         active_cancel_tokens: Arc<RwLock<AHashMap<Uuid, Arc<AtomicBool>>>>,
+        /// Requests to cancel a run or an event's runs, with their reasons
+        cancel_requests: Arc<tokio::sync::watch::Sender<CancelRequests>>,
         /// Shutdown timeout duration
         timeout_duration: Duration,
         /// Shutdown initiated flag
@@ -1496,6 +1501,7 @@ mod graceful_shutdown {
             Self {
                 active_runs: Arc::new(RwLock::new(AHashSet::new())),
                 active_cancel_tokens: Arc::new(RwLock::new(AHashMap::new())),
+                cancel_requests: Arc::new(tokio::sync::watch::Sender::default()),
                 timeout_duration: Duration::from_secs(timeout_secs),
                 shutdown_initiated: Arc::new(RwLock::new(false)),
             }
@@ -1521,6 +1527,34 @@ mod graceful_shutdown {
         pub fn register_cancel_token(&self, run_id: Uuid, token: Arc<AtomicBool>) {
             if let Ok(mut tokens) = self.active_cancel_tokens.write() {
                 tokens.insert(run_id, token);
+            }
+        }
+
+        /// Note requests to cancel runs, and forget the old ones.
+        pub fn add_cancel_requests(&self, requests: CancelRequests) {
+            self.cancel_requests.send_if_modified(|known| {
+                let oldest = chrono::Utc::now() - hot::db::cancel_request::KEPT;
+                known.retain(|_, (_, created_at)| *created_at > oldest);
+                let before = known.len();
+                known.extend(requests);
+                known.len() > before
+            });
+        }
+
+        /// Wait until somebody asks for a run, or for the runs of its event,
+        /// to be cancelled. Returns the reason.
+        pub async fn cancel_requested(&self, run_id: Uuid, event_id: Uuid) -> String {
+            let mut requests = self.cancel_requests.subscribe();
+            loop {
+                {
+                    let known = requests.borrow_and_update();
+                    if let Some((reason, _)) = known.get(&run_id).or_else(|| known.get(&event_id)) {
+                        return reason.clone();
+                    }
+                }
+                if requests.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
             }
         }
 
@@ -8549,6 +8583,7 @@ async fn execute_single_event_handler_inner(
         default_budget,
         budget_rx,
         claim,
+        shutdown_coordinator.cancel_requested(run_id, event_message.body.event.event_id),
         Arc::clone(&stopped),
         external_cancel.clone(),
     );
@@ -8565,7 +8600,7 @@ async fn execute_single_event_handler_inner(
         }
         masked[..end].to_string()
     };
-    let publish_worker_failure_events = |masked_error: String| {
+    let publish_worker_end_events = |masked_error: String, cancelled: bool| {
         if let Some(ref publisher) = stream_publisher {
             let run_type = if event_message.body.event.event_type == "hot:call" {
                 "call"
@@ -8575,23 +8610,53 @@ async fn execute_single_event_handler_inner(
                 "event"
             }
             .to_string();
-            let stream_event = StreamEvent::RunFail {
-                run_id,
-                env_id: event_message.body.event.env_id,
-                stream_id,
-                event_id: Some(event_message.body.event.event_id),
-                error: Some(masked_error.clone()),
-            };
-            let env_event = EnvEvent::RunFail {
-                run_id,
-                env_id: event_message.body.event.env_id,
-                stream_id,
-                event_id: Some(event_message.body.event.event_id),
-                project_id: Some(build.project_id),
-                fn_name: Some(function_name.clone()),
-                run_type,
-                duration_ms: None,
-                error: Some(masked_error),
+            let env_id = event_message.body.event.env_id;
+            let event_id = Some(event_message.body.event.event_id);
+            let project_id = Some(build.project_id);
+            let fn_name = Some(function_name.clone());
+            let text = Some(masked_error);
+            let (stream_event, env_event) = if cancelled {
+                (
+                    StreamEvent::RunCancel {
+                        run_id,
+                        env_id,
+                        stream_id,
+                        event_id,
+                        reason: text.clone(),
+                    },
+                    EnvEvent::RunCancel {
+                        run_id,
+                        env_id,
+                        stream_id,
+                        event_id,
+                        project_id,
+                        fn_name,
+                        run_type,
+                        duration_ms: None,
+                        reason: text,
+                    },
+                )
+            } else {
+                (
+                    StreamEvent::RunFail {
+                        run_id,
+                        env_id,
+                        stream_id,
+                        event_id,
+                        error: text.clone(),
+                    },
+                    EnvEvent::RunFail {
+                        run_id,
+                        env_id,
+                        stream_id,
+                        event_id,
+                        project_id,
+                        fn_name,
+                        run_type,
+                        duration_ms: None,
+                        error: text,
+                    },
+                )
             };
             let publisher_clone = Arc::clone(publisher);
             let start_pub = run_start_publisher.clone();
@@ -8604,10 +8669,10 @@ async fn execute_single_event_handler_inner(
                     publisher_clone.publish_env(env_event),
                 );
                 if let Err(e) = stream_res {
-                    tracing::warn!("Failed to publish stream failure event: {}", e);
+                    tracing::warn!("Failed to publish the end of a stopped run: {}", e);
                 }
                 if let Err(e) = env_res {
-                    tracing::warn!("Failed to publish env failure event: {}", e);
+                    tracing::warn!("Failed to publish the end of a stopped run: {}", e);
                 }
             });
         }
@@ -8651,11 +8716,17 @@ async fn execute_single_event_handler_inner(
             if let Some(token) = &external_cancel {
                 token.store(true, std::sync::atomic::Ordering::Release);
             }
-            let stop_error = stop.error();
-            error!(
+            let cancelled = stop == RunStop::Cancelled;
+            let stop_error = stopped.message(stop);
+            let note = format!(
                 "Event handler '{}' stopped for event '{}' (run {}); freeing executor slot: {}",
                 function_name, event_message.body.event.event_type, run_id, stop_error
             );
+            if cancelled {
+                info!("{note}");
+            } else {
+                error!("{note}");
+            }
             // Route the timeout through the emitter so it is treated like any other
             // run failure: the database writer applies the handler/schedule retry
             // policy (a timed-out run may be retried) and publishes the standard
@@ -8663,10 +8734,18 @@ async fn execute_single_event_handler_inner(
             // If `run:start` never ran (e.g. timed out during compilation), insert
             // the failed run row directly via `record_unstarted_run` instead of
             // emitting `run:fail` against a nonexistent row.
-            if !stop.records_failure() {
+            if !stop.records_end() {
                 // Another worker took the event over and records how the run ends.
             } else if stopped.settle().is_none() {
                 // The program's own end is recorded; only its thread hangs.
+            } else if cancelled && !had_started {
+                let run = event_handler_run_row(event_message, build, event_handler, run_id);
+                if let Err(error) =
+                    hot::db::Run::record_cancelled_before_start(db, &run, &stop_error).await
+                {
+                    warn!(%run_id, "Could not record a cancelled run: {error}");
+                }
+                publish_worker_end_events(mask_worker_failure(&stop_error), true);
             } else if !had_started {
                 record_unstarted_run(
                     db,
@@ -8678,13 +8757,13 @@ async fn execute_single_event_handler_inner(
                     false,
                 )
                 .await;
-                publish_worker_failure_events(mask_worker_failure(&stop_error));
+                publish_worker_end_events(mask_worker_failure(&stop_error), cancelled);
             } else if let Some(ref em) = emitter {
                 stopped.record_unless_program_did(|| {
-                    em.emit(stop.failure(&execution_context_for_events));
+                    em.emit(stopped.end_event(stop, &execution_context_for_events));
                 });
                 flush_stopped_run(em.as_ref(), run_id).await;
-                publish_worker_failure_events(mask_worker_failure(&stop_error));
+                publish_worker_end_events(mask_worker_failure(&stop_error), cancelled);
             } else {
                 match bounded_run_result_write(
                     RUN_RESULT_FLUSH_TIMEOUT,
@@ -8704,12 +8783,12 @@ async fn execute_single_event_handler_inner(
                         );
                     }
                 }
-                publish_worker_failure_events(mask_worker_failure(&stop_error));
+                publish_worker_end_events(mask_worker_failure(&stop_error), cancelled);
             }
             // The RunRegistration guard unregisters the run as this return
             // unwinds — the run stops counting as active now, even though the
             // detached VM thread may keep executing.
-            return Err(stop_error);
+            return if cancelled { Ok(()) } else { Err(stop_error) };
         }
     };
     // Release the CPU RunSlot immediately once the VM handle has settled (or
@@ -8723,18 +8802,24 @@ async fn execute_single_event_handler_inner(
         && run_has_started.load(std::sync::atomic::Ordering::Acquire)
         && let Some(stop) = stopped.settle()
     {
-        let stop_error = stop.error();
-        error!(
+        let cancelled = stop == RunStop::Cancelled;
+        let stop_error = stopped.message(stop);
+        let note = format!(
             "Event handler '{}' stopped for event '{}' (run {}): {}",
             function_name, event_message.body.event.event_type, run_id, stop_error
         );
-        if stop.records_failure() {
+        if cancelled {
+            info!("{note}");
+        } else {
+            error!("{note}");
+        }
+        if stop.records_end() {
             if let Some(ref em) = emitter {
                 flush_stopped_run(em.as_ref(), run_id).await;
             }
-            publish_worker_failure_events(mask_worker_failure(&stop_error));
+            publish_worker_end_events(mask_worker_failure(&stop_error), cancelled);
         }
-        return Err(stop_error);
+        return if cancelled { Ok(()) } else { Err(stop_error) };
     }
 
     // Handle result (rest of function continues as before)
@@ -8753,7 +8838,7 @@ async fn execute_single_event_handler_inner(
             // neither stays stuck until the 25h zombie reaper / caller timeout.
             if panicked_or_aborted
                 && run_has_started.load(std::sync::atomic::Ordering::Acquire)
-                && !stopped.reason().is_some_and(|s| !s.records_failure())
+                && !stopped.reason().is_some_and(|s| !s.records_end())
             {
                 hard_stopped.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(ref em) = emitter {
@@ -8809,7 +8894,7 @@ async fn execute_single_event_handler_inner(
                         }
                     }
                 }
-                publish_worker_failure_events(masked_error.clone());
+                publish_worker_end_events(masked_error.clone(), false);
             }
             return Err(masked_error);
         }
@@ -9220,13 +9305,15 @@ async fn claim_lost(
 enum RunStop {
     TimedOut(RunBudget),
     ClaimLost(ClaimLoss),
+    /// Somebody asked for it. The run's `RunStopNote` has the reason.
+    Cancelled,
 }
 
 impl RunStop {
-    /// Whether this worker records the stopped run's failure. Not once
+    /// Whether this worker records how the stopped run ended. Not once
     /// another worker has taken the event over: that worker runs the event's
     /// handlers again under the same run ids and records how they end.
-    fn records_failure(&self) -> bool {
+    fn records_end(&self) -> bool {
         !matches!(self, RunStop::ClaimLost(ClaimLoss::Lost))
     }
 
@@ -9241,6 +9328,7 @@ impl RunStop {
                 "Run stopped: its worker could not refresh its claim on the event for {} seconds",
                 unconfirmed.as_secs()
             ),
+            RunStop::Cancelled => "Run cancelled".to_string(),
         }
     }
 
@@ -9267,6 +9355,8 @@ impl RunStop {
 struct RunStopNote {
     /// Set when the worker decides to stop the run.
     stop: OnceLock<RunStop>,
+    /// Why somebody asked to cancel the run.
+    cancel_reason: OnceLock<String>,
     /// The run's budget and the deadline its program watches, once loaded.
     limit: OnceLock<(RunBudget, RunDeadline)>,
     /// How the run ended: stopped, or (`None`) by itself.
@@ -9277,6 +9367,35 @@ struct RunStopNote {
 }
 
 impl RunStopNote {
+    /// The event that records how a run stopped for `stop` ended.
+    fn end_event(
+        &self,
+        stop: RunStop,
+        context: &ExecutionContext,
+    ) -> hot::lang::emitter::EngineEvent {
+        if stop != RunStop::Cancelled {
+            return stop.failure(context);
+        }
+        hot::lang::emitter::EngineEvent::run_cancel(
+            context,
+            val!({
+                "$type": "::hot::run/Cancellation",
+                "$val": {
+                    "msg": self.message(stop),
+                    "data": Val::Null,
+                },
+            }),
+        )
+    }
+
+    /// What people read about a stop.
+    fn message(&self, stop: RunStop) -> String {
+        match (stop, self.cancel_reason.get()) {
+            (RunStop::Cancelled, Some(reason)) => reason.clone(),
+            _ => stop.error(),
+        }
+    }
+
     fn stop(&self, stop: RunStop) {
         let _ = self.stop.set(stop);
     }
@@ -9313,23 +9432,61 @@ impl RunStopNote {
     }
 }
 
+/// How often a worker looks for requests to cancel a run.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Keep the coordinator's cancel requests up to date.
+async fn watch_cancel_requests(
+    db: &DatabasePool,
+    coordinator: &graceful_shutdown::ShutdownCoordinator,
+) {
+    // A request written just before a poll can become visible after it.
+    const OVERLAP: chrono::Duration = chrono::Duration::seconds(10);
+    let mut last: Option<tokio::time::Instant> = None;
+    let mut ticks = tokio::time::interval(CANCEL_POLL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let started = tokio::time::Instant::now();
+        let age = last.map_or(hot::db::cancel_request::KEPT, |last| {
+            chrono::Duration::from_std(started - last).unwrap_or(hot::db::cancel_request::KEPT)
+                + OVERLAP
+        });
+        match hot::db::CancelRequest::recent(db, age).await {
+            Ok(requests) => {
+                last = Some(started);
+                if !requests.is_empty() {
+                    coordinator.add_cancel_requests(requests);
+                }
+            }
+            Err(error) => debug!("Could not read cancel requests: {error}"),
+        }
+    }
+}
+
 /// Wait until the worker must stop a run: at its budget (see
-/// `run_budget_reached`), or when the claim fence reports its event's claim
-/// lost. Then note the stop in `stopped`, fire the cooperative cancel token,
-/// and after `RUN_TIMEOUT_HARD_GRACE` more (none without a token) return, so
-/// the caller frees the executor slot. A run that recorded its own end first
-/// gets that long again, as its thread is about to hand over the result.
+/// `run_budget_reached`), when the claim fence reports its event's claim lost,
+/// or when `cancel_request` gives a reason. Then note the stop in `stopped`,
+/// fire the cooperative cancel token, and after `RUN_TIMEOUT_HARD_GRACE` more
+/// (none without a token) return, so the caller frees the executor slot. A run
+/// that recorded its own end first gets that long again, as its thread is
+/// about to hand over the result.
 async fn run_must_stop(
     run_started: tokio::time::Instant,
     default_budget: RunBudget,
     budget_rx: tokio::sync::oneshot::Receiver<RunBudget>,
     claim: Option<tokio::sync::watch::Receiver<Option<ClaimLoss>>>,
+    cancel_request: impl Future<Output = String>,
     stopped: Arc<RunStopNote>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> RunStop {
     let stop = tokio::select! {
         budget = run_budget_reached(run_started, default_budget, budget_rx) => RunStop::TimedOut(budget),
         Some(loss) = claim_lost(claim) => RunStop::ClaimLost(loss),
+        reason = cancel_request => {
+            let _ = stopped.cancel_reason.set(reason);
+            RunStop::Cancelled
+        }
     };
     stopped.stop(stop);
     if let Some(token) = cancel {
@@ -9347,7 +9504,7 @@ async fn run_must_stop(
 /// stop as its failure, whatever end its program came to: a bare "Execution
 /// cancelled", or a result it reached although a wait was cut off. A run whose
 /// event another worker took over records no end at all (see
-/// `RunStop::records_failure`).
+/// `RunStop::records_end`).
 struct StoppedRunEmitter {
     inner: Arc<dyn EngineEventEmitter>,
     run_id: Uuid,
@@ -9372,8 +9529,9 @@ impl EngineEventEmitter for StoppedRunEmitter {
                     *program_recorded = true;
                     match self.stopped.settle() {
                         None => self.inner.emit(event),
-                        Some(stop) if stop.records_failure() => {
-                            self.inner.emit(stop.failure(&event.execution_context));
+                        Some(stop) if stop.records_end() => {
+                            let end = self.stopped.end_event(stop, &event.execution_context);
+                            self.inner.emit(end);
                         }
                         Some(_) => {}
                     }
@@ -10827,6 +10985,17 @@ pub async fn run_with_components_shared_context_and_db(
                         }
                     }
                 }
+            }
+        });
+    }
+
+    if let Some(cancel_db) = db.clone() {
+        let coordinator = Arc::clone(&shutdown_coordinator);
+        let mut cancel_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = watch_cancel_requests(&cancel_db, &coordinator) => {}
+                _ = cancel_shutdown.wait_for(|stopping| *stopping) => {}
             }
         });
     }
@@ -12850,6 +13019,12 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 Err(e) => {
                                                                     error!("hot.dev: WORKER {} maintenance: sign-in cleanup failed: {}", worker_id, e);
                                                                 }
+                                                            }
+                                                            if let Err(e) = hot::db::CancelRequest::cleanup(db).await {
+                                                                error!("hot.dev: WORKER {} maintenance: cancel request cleanup failed: {}", worker_id, e);
+                                                            }
+                                                            if let Err(e) = hot::db::McpTask::cleanup(db).await {
+                                                                error!("hot.dev: WORKER {} maintenance: MCP task cleanup failed: {}", worker_id, e);
                                                             }
                                                         }
                                                         "run_admission_cleanup" => {
@@ -14923,6 +15098,7 @@ mod tests {
             default,
             budget_rx,
             None,
+            std::future::pending(),
             Arc::clone(&stopped),
             Some(Arc::clone(&cancel)),
         ));
@@ -14942,6 +15118,83 @@ mod tests {
 
         assert_eq!(stop.await.unwrap(), RunStop::TimedOut(budget));
         assert_eq!(started.elapsed(), secs(1_800) + RUN_TIMEOUT_HARD_GRACE);
+    }
+
+    /// A request names a run, or the event whose runs should stop. It may
+    /// come before the run does.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_request_stops_a_run_and_gives_the_reason() {
+        let secs = std::time::Duration::from_secs;
+        let coordinator = ShutdownCoordinator::new(1);
+        let request = |target: Uuid, reason: &str, age: chrono::Duration| {
+            let requested = (reason.to_string(), chrono::Utc::now() - age);
+            coordinator.add_cancel_requests(AHashMap::from_iter([(target, requested)]));
+        };
+        let (run_id, event_id) = (Uuid::now_v7(), Uuid::now_v7());
+        let stopped = Arc::new(RunStopNote::default());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_budget_tx, budget_rx) = tokio::sync::oneshot::channel();
+        let waiting = coordinator.clone();
+        let stop = tokio::spawn(run_must_stop(
+            tokio::time::Instant::now(),
+            RunBudget::new(None, secs(300), secs(3_600)),
+            budget_rx,
+            None,
+            async move { waiting.cancel_requested(run_id, event_id).await },
+            Arc::clone(&stopped),
+            Some(Arc::clone(&cancel)),
+        ));
+        request(Uuid::now_v7(), "Another run", chrono::Duration::zero());
+        tokio::time::sleep(secs(1)).await;
+        assert_eq!(stopped.reason(), None);
+        request(run_id, "Not needed", chrono::Duration::zero());
+        assert_eq!(stop.await.unwrap(), RunStop::Cancelled);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(stopped.message(RunStop::Cancelled), "Not needed");
+
+        let of_event = coordinator.cancel_requested(Uuid::now_v7(), event_id);
+        request(event_id, "The whole event", chrono::Duration::zero());
+        assert_eq!(of_event.await, "The whole event");
+
+        // One from long ago stops nothing, not even a run that waited.
+        let late = Uuid::now_v7();
+        request(late, "Long ago", chrono::Duration::hours(25));
+        request(Uuid::now_v7(), "Now", chrono::Duration::zero());
+        let none = coordinator.cancel_requested(late, Uuid::now_v7());
+        assert!(tokio::time::timeout(secs(5), none).await.is_err());
+    }
+
+    /// What the API writes reaches the runs of a worker.
+    #[tokio::test]
+    async fn a_worker_finds_new_cancel_requests() {
+        let db = hot::db::test_db().await;
+        let env_id = hot::db::insert_test_data(&db).await.unwrap().env_id;
+        let coordinator = ShutdownCoordinator::new(1);
+        let (earlier, later) = (Uuid::now_v7(), Uuid::now_v7());
+        let ask = async |run_id: Uuid, reason: &str| {
+            hot::db::CancelRequest::create(&db, &env_id, &run_id, reason)
+                .await
+                .unwrap();
+        };
+        ask(earlier, "Before the worker").await;
+        let found = async {
+            let first = coordinator.cancel_requested(earlier, Uuid::nil()).await;
+            ask(later, "While it runs").await;
+            // The first reason stands.
+            ask(later, "Asked again").await;
+            (
+                first,
+                coordinator.cancel_requested(later, Uuid::nil()).await,
+            )
+        };
+        tokio::select! {
+            _ = watch_cancel_requests(&db, &coordinator) => unreachable!(),
+            found = tokio::time::timeout(std::time::Duration::from_secs(20), found) => {
+                let (first, second) = found.expect("the worker reads the requests");
+                assert_eq!(first, "Before the worker");
+                assert_eq!(second, "While it runs");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -15848,6 +16101,7 @@ mod tests {
             budget,
             budget_rx,
             Some(claim),
+            std::future::pending(),
             Arc::new(RunStopNote::default()),
             None,
         ));
@@ -15895,6 +16149,7 @@ mod tests {
             budget,
             budget_rx,
             Some(claim),
+            std::future::pending(),
             Arc::clone(&stopped),
             Some(Arc::clone(&cancel)),
         ));
@@ -15954,6 +16209,7 @@ mod tests {
                 budget,
                 budget_rx,
                 Some(claim),
+                std::future::pending(),
                 Arc::new(RunStopNote::default()),
                 None,
             );
@@ -16491,6 +16747,7 @@ mod tests {
                 budget,
                 budget_rx,
                 None,
+                std::future::pending(),
                 Arc::clone(&stopped),
                 cancel,
             );
@@ -17549,6 +17806,8 @@ fn (url: Str, wait: Int): Int {
             )
             .unwrap(),
         );
+        let coordinator = Arc::new(ShutdownCoordinator::new(1));
+        let newest_event = std::cell::Cell::new(Uuid::nil());
         // Run one event through the worker, timing it from the moment the
         // handler is handed over.
         let run = |event_type: &str,
@@ -17557,6 +17816,8 @@ fn (url: Str, wait: Int): Int {
                    worker_conf: Val,
                    claim: Option<watch::Receiver<Option<ClaimLoss>>>| {
             let event_id = Uuid::now_v7();
+            newest_event.set(event_id);
+            let shutdown_coordinator = Arc::clone(&coordinator);
             let stream_id = Uuid::now_v7();
             let event_message = EventMessage {
                 id: event_id,
@@ -17607,7 +17868,6 @@ fn (url: Str, wait: Int): Int {
             let env_id = test_data.env_id;
             let ends = Arc::new(RunEnds::default());
             async move {
-                let shutdown_coordinator = Arc::new(ShutdownCoordinator::new(1));
                 let run_id = Uuid::now_v7();
                 shutdown_coordinator.register_run(run_id);
                 let started = std::time::Instant::now();
@@ -17726,6 +17986,37 @@ fn (url: Str, wait: Int): Int {
         result.unwrap();
         assert_eq!(ends, succeeded());
         assert!(elapsed >= secs(3.5), "{elapsed:?}");
+
+        // A run somebody cancels stops long before its own timeout. It ends
+        // as cancelled with their reason, also when its program handles the
+        // failed request, and its event is done.
+        for (event_type, var) in [
+            ("timeout-test:patient", "patient"),
+            ("timeout-test:forgiving", "forgiving"),
+        ] {
+            let running = run(
+                event_type,
+                ("::timeout-test", var),
+                val!({"url": slow_server.clone(), "wait": 30_000}),
+                val!({"worker": {"run-timeout": 30, "max-run-timeout": 3_600}}),
+                None,
+            );
+            let request = ("Not needed".to_string(), chrono::Utc::now());
+            let requests = AHashMap::from_iter([(newest_event.get(), request)]);
+            let coordinator = Arc::clone(&coordinator);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                coordinator.add_cancel_requests(requests);
+            });
+            let (result, elapsed, ends) = running.await;
+            result.unwrap();
+            assert_eq!(
+                ends,
+                [("run:cancel".to_string(), "Not needed".to_string())],
+                "{var}"
+            );
+            assert!(elapsed < secs(1.9), "{var}: {elapsed:?}");
+        }
 
         // A run whose worker loses its claim on the event stops at once,
         // long before its own timeout.

@@ -39,7 +39,7 @@ if [ ! -x "$here/node_modules/.bin/conformance" ]; then
     npm ci --prefix "$here" --ignore-scripts --no-audit --no-fund
 fi
 
-export MCP_CONFORMANCE_STATE="$state"
+export MCP_CONFORMANCE_STATE="$state" MCP_CONFORMANCE_API_PORT="$api_port"
 conf=(-c scripts/integration/mcp-conformance/hot.hot)
 "$hot_bin" init "${conf[@]}" >"$server_log" 2>&1
 "$hot_bin" dev "${conf[@]}" --api.port "$api_port" --app.port "$app_port" >>"$server_log" 2>&1 &
@@ -71,3 +71,9 @@ fi
 # the lists cannot go stale.
 suite --suite all --spec-version 2026-07-28 --expected-failures "$here/expected-failures.2026-07-28.yml"
 suite --suite all --spec-version 2025-11-25 --expected-failures "$here/expected-failures.2025-11-25.yml"
+
+# Extensions are in no release's suite.
+for scenario in capability-negotiation dispatch-and-envelope lifecycle mrtr-composition mrtr-input \
+    request-headers request-state-removal required-task-error status-notifications wire-fields; do
+    suite --scenario "tasks-$scenario"
+done

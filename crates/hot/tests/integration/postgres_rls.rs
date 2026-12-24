@@ -69,6 +69,61 @@ async fn upsert_test_webhook(
     .await
 }
 
+/// An environment writes requests that every worker reads, and tasks that
+/// only the environment itself reads.
+async fn cancel_requests_and_mcp_tasks_stay_in_their_env(
+    pool: &ScopedPgPool,
+    [(a, env_a), (b, env_b)]: [(&ScopedPgPool, Uuid); 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use db::{CancelRequest, DatabasePool, MaintenanceOperation, McpTask};
+    let maintenance = |operation| {
+        DatabasePool::Postgres(pool.with_scope(DatabaseScope::Maintenance {
+            operation,
+            org_id: None,
+        }))
+    };
+    let a = DatabasePool::Postgres(a.clone());
+    let b = DatabasePool::Postgres(b.clone());
+    let hour = chrono::Duration::hours(1);
+    let run = Uuid::now_v7();
+    for reason in ["Not needed", "Asked again"] {
+        CancelRequest::create(&a, &env_a, &run, reason).await?;
+    }
+    assert!(
+        CancelRequest::create(&a, &env_b, &Uuid::now_v7(), "Forged")
+            .await
+            .is_err()
+    );
+    let worker = maintenance(MaintenanceOperation::Queue);
+    let seen = CancelRequest::recent(&worker, hour).await?;
+    assert_eq!(seen[&run].0, "Not needed");
+    assert!(!CancelRequest::recent(&b, hour).await?.contains_key(&run));
+
+    let call = serde_json::json!({"name": "report"});
+    let mut task = McpTask::new(env_a, "billing", None, call, Uuid::now_v7());
+    task.insert(&a).await?;
+    task.round = 1;
+    assert!(task.save(&a).await?);
+    let found = async |db: &DatabasePool, env_id: Uuid| {
+        McpTask::get(db, &env_id, "billing", None, &task.task_id).await
+    };
+    assert_eq!(found(&a, env_a).await?.unwrap().round, 1);
+    for env_id in [env_a, env_b] {
+        assert!(found(&b, env_id).await?.is_none());
+    }
+    // Only the retention job deletes, and only what is old.
+    let retention = maintenance(MaintenanceOperation::Retention);
+    CancelRequest::cleanup(&retention).await?;
+    McpTask::cleanup(&retention).await?;
+    assert!(found(&a, env_a).await?.is_some());
+    assert!(
+        CancelRequest::recent(&worker, hour)
+            .await?
+            .contains_key(&run)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn scoped_pool_enforces_isolation_under_a_restricted_login()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -328,6 +383,7 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
             .await
             .is_err()
     );
+    cancel_requests_and_mcp_tasks_stay_in_their_env(&pool, [(&a, env_a), (&b, env_b)]).await?;
     assert!(
         sqlx::query("CREATE TABLE hot.forbidden_runtime_ddl(id integer)")
             .execute(&a)

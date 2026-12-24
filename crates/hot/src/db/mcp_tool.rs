@@ -144,7 +144,53 @@ pub struct McpTool {
     pub position: Option<i32>,
 }
 
+/// When a call becomes a task, for a client that supports MCP tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTaskMode {
+    Never,
+    /// Once it takes this long.
+    After(std::time::Duration),
+    /// At once. Other clients cannot call the tool.
+    Required,
+}
+
+impl McpTaskMode {
+    const DEFAULT: Self = Self::After(std::time::Duration::from_secs(10));
+
+    /// The `task` setting in a tool's `mcp` meta: `true` (at once), `false`,
+    /// `"required"`, or a number of seconds.
+    pub fn parse(setting: Option<&JsonValue>) -> Option<Self> {
+        Some(match setting {
+            None | Some(JsonValue::Null) => Self::DEFAULT,
+            Some(JsonValue::Bool(true)) => Self::After(std::time::Duration::ZERO),
+            Some(JsonValue::Bool(false)) => Self::Never,
+            Some(JsonValue::String(text)) if text == "required" => Self::Required,
+            Some(JsonValue::Number(seconds)) => {
+                Self::After(std::time::Duration::try_from_secs_f64(seconds.as_f64()?).ok()?)
+            }
+            Some(_) => return None,
+        })
+    }
+
+    pub fn wait(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Never => None,
+            Self::After(wait) => Some(wait),
+            Self::Required => Some(std::time::Duration::ZERO),
+        }
+    }
+}
+
 impl McpTool {
+    /// When a call of this tool becomes a task.
+    pub fn task_mode(&self) -> McpTaskMode {
+        let setting = self
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("mcp")?.get("task"));
+        McpTaskMode::parse(setting).unwrap_or(McpTaskMode::DEFAULT)
+    }
+
     /// Who may call this tool. Only exact `none` is public. Missing, malformed,
     /// or unknown values fail closed as `Required`.
     pub fn auth(&self) -> McpAuth {

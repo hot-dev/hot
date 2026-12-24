@@ -26,7 +26,12 @@ use axum::{
 };
 use base64::Engine;
 use futures::StreamExt;
-use hot::db::{build::Build, mcp_tool::McpTool, org::Org, project::Project};
+use hot::db::{
+    build::Build,
+    mcp_tool::{McpTaskMode, McpTool},
+    org::Org,
+    project::Project,
+};
 use hot::permission::actions;
 use hot::stream::{
     McpSseTransportPrincipal, McpSseTransportSessionBinding, McpSseTransportSessionStore,
@@ -49,6 +54,8 @@ use uuid::Uuid;
 
 use crate::ApiStateData;
 use crate::models::ApiErrorResponse;
+
+use super::mcp_tasks;
 
 // ============================================================================
 // MCP Protocol Types
@@ -117,10 +124,10 @@ pub struct JsonRpcError {
 // JSON-RPC error codes
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
-const INVALID_PARAMS: i32 = -32602;
-const INTERNAL_ERROR: i32 = -32603;
+pub(super) const INVALID_PARAMS: i32 = -32602;
+pub(super) const INTERNAL_ERROR: i32 = -32603;
 const HEADER_MISMATCH: i32 = -32020;
-const UNSUPPORTED_CLIENT_CAPABILITY: i32 = -32021;
+pub(super) const UNSUPPORTED_CLIENT_CAPABILITY: i32 = -32021;
 const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -138,18 +145,20 @@ const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const META_LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+/// The extension for calls that a client follows as a task.
+pub(super) const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProtocolEra {
+pub(super) enum ProtocolEra {
     Modern,
     Legacy,
 }
 
 #[derive(Clone, Debug)]
-struct ProtocolContext {
-    era: ProtocolEra,
-    log_level: Option<String>,
-    client_capabilities: JsonValue,
+pub(super) struct ProtocolContext {
+    pub(super) era: ProtocolEra,
+    pub(super) log_level: Option<String>,
+    pub(super) client_capabilities: JsonValue,
 }
 
 impl ProtocolContext {
@@ -163,6 +172,16 @@ impl ProtocolContext {
 
     fn is_modern(&self) -> bool {
         self.era == ProtocolEra::Modern
+    }
+
+    /// Whether the client can follow a call as a task.
+    pub(super) fn supports_tasks(&self) -> bool {
+        self.is_modern()
+            && self
+                .client_capabilities
+                .get("extensions")
+                .and_then(|extensions| extensions.get(TASKS_EXTENSION))
+                .is_some_and(JsonValue::is_object)
     }
 
     fn should_emit_info_logs(&self) -> bool {
@@ -355,23 +374,24 @@ fn server_info() -> ServerInfo {
     }
 }
 
-fn server_capabilities() -> ServerCapabilities {
+fn server_capabilities(era: ProtocolEra) -> ServerCapabilities {
     ServerCapabilities {
         tools: Some(ToolsCapability {
             list_changed: false,
         }),
         logging: Some(LoggingCapability {}),
-        extensions: None,
+        extensions: (era == ProtocolEra::Modern)
+            .then(|| serde_json::json!({ (TASKS_EXTENSION): {} })),
     }
 }
 
-fn modern_result_meta() -> JsonValue {
+pub(super) fn modern_result_meta() -> JsonValue {
     serde_json::json!({
         (META_SERVER_INFO): server_info()
     })
 }
 
-fn json_rpc_http_response(
+pub(super) fn json_rpc_http_response(
     status: StatusCode,
     id: Option<JsonValue>,
     code: i32,
@@ -449,6 +469,7 @@ fn expected_mcp_name(request: &JsonRpcRequest) -> Option<&str> {
     match request.method.as_str() {
         "tools/call" | "prompts/get" => params.get("name")?.as_str(),
         "resources/read" => params.get("uri")?.as_str(),
+        method if mcp_tasks::is_method(method) => params.get("taskId")?.as_str(),
         _ => None,
     }
 }
@@ -562,13 +583,14 @@ fn validate_modern_request(
     if matches!(
         request.method.as_str(),
         "tools/call" | "prompts/get" | "resources/read"
-    ) {
+    ) || mcp_tasks::is_method(&request.method)
+    {
         let body_name = expected_mcp_name(request).ok_or_else(|| {
             json_rpc_http_response(
                 StatusCode::BAD_REQUEST,
                 request.id.clone(),
                 INVALID_PARAMS,
-                "Named MCP request is missing params.name or params.uri",
+                "Named MCP request is missing params.name, params.uri or params.taskId",
                 None,
             )
         })?;
@@ -1363,6 +1385,7 @@ fn mcp_http_sse_message_semaphore() -> Arc<tokio::sync::Semaphore> {
 }
 
 /// Resolved context for an MCP request, including optional authentication.
+#[derive(Clone)]
 pub(super) struct McpContext {
     pub(super) org: Org,
     pub(super) env: hot::db::env::Env,
@@ -1989,7 +2012,9 @@ async fn mcp_handler_inner(
                     .unwrap_or_else(|response| response),
             )
         }
-        "tools/call" => {
+        method
+            if method == "tools/call" || (protocol.is_modern() && mcp_tasks::is_method(method)) =>
+        {
             let (auth, token) = read_credential(db, headers).await?;
             let ctx = source.resolve(db, auth).await?;
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
@@ -2027,22 +2052,25 @@ async fn mcp_handler_inner(
                 }
             };
 
-            handle_tools_call_streaming(
+            let call = CallContext {
                 db,
                 conf,
-                pubsub,
+                stream_pubsub: pubsub,
                 blob_store,
-                &ctx,
+                ctx: &ctx,
                 token,
-                request.id,
-                request.params,
-                mcp_timeout,
                 access_id,
-                client_ip.as_ref(),
+                client_ip: client_ip.as_ref(),
                 headers,
-                protocol,
-            )
-            .await
+                protocol: &protocol,
+            };
+            if method == "tools/call" {
+                handle_tools_call_streaming(call, request.id, request.params, mcp_timeout).await
+            } else {
+                Ok(mcp_tasks::handle(&call, method, request.id, request.params)
+                    .await
+                    .unwrap_or_else(|response| response))
+            }
         }
         _ => {
             let status = if protocol.is_modern() {
@@ -2078,7 +2106,7 @@ async fn handle_initialize(
 
     let result = InitializeResult {
         protocol_version,
-        capabilities: server_capabilities(),
+        capabilities: server_capabilities(ProtocolEra::Legacy),
         server_info: server_info(),
         instructions: None,
     };
@@ -2092,7 +2120,7 @@ async fn handle_initialize(
 fn handle_discover(id: Option<JsonValue>) -> Json<JsonRpcResponse> {
     let result = DiscoverResult {
         supported_versions: SUPPORTED_PROTOCOL_VERSIONS.to_vec(),
-        capabilities: server_capabilities(),
+        capabilities: server_capabilities(ProtocolEra::Modern),
         result_type: "complete",
         ttl_ms: 0,
         cache_scope: "private",
@@ -2106,7 +2134,7 @@ fn handle_discover(id: Option<JsonValue>) -> Json<JsonRpcResponse> {
 }
 
 /// Check who calls a service, for a request that is not about one tool.
-async fn mcp_service_caller(
+pub(super) async fn mcp_service_caller(
     db: &hot::db::DatabasePool,
     conf: &Val,
     ctx: &McpContext,
@@ -2290,102 +2318,66 @@ fn progress_params(
     Some(params)
 }
 
-/// Handle tools/call with an SSE streaming response for both protocol eras.
-///
-/// Per the MCP Streamable HTTP spec, the server MAY respond to JSON-RPC
-/// requests with `Content-Type: text/event-stream`, sending notifications
-/// before the final JSON-RPC response. This enables:
-/// - Real-time progress updates via `notifications/message` during tool execution
-/// - Stream data events forwarded from the Hot runtime
-/// - Keep-alive to prevent connection timeouts for long-running tools
-///
-/// Setup errors (invalid params, tool not found, etc.) are returned as
-/// `application/json` so the client gets immediate feedback without SSE.
-#[allow(clippy::too_many_arguments)]
-async fn handle_tools_call_streaming(
-    db: &hot::db::DatabasePool,
-    conf: &Val,
-    stream_pubsub: &Arc<hot::stream::StreamPubSub>,
-    blob_store: Option<Arc<hot::blob::BlobStore>>,
-    ctx: &McpContext,
-    token: Option<&str>,
-    id: Option<JsonValue>,
-    params: Option<JsonValue>,
-    timeout_seconds: u64,
-    access_id: Option<Uuid>,
-    client_ip: Option<&ClientIp>,
-    headers: &HeaderMap,
-    protocol: ProtocolContext,
-) -> Result<axum::response::Response, (StatusCode, Json<ApiErrorResponse>)> {
-    let progress_token = progress_token(params.as_ref());
-    // Parse params directly from the already-parsed JSON object.
-    let call_params: ToolsCallParams = match params {
-        Some(p) => match ToolsCallParams::from_json_value(p) {
-            Ok(parsed) => parsed,
-            Err(e) => {
-                tracing::warn!("Invalid tools/call params: {}", e);
-                return Ok(json_rpc_http_response(
-                    StatusCode::BAD_REQUEST,
-                    id,
-                    INVALID_PARAMS,
-                    format!("Invalid params: {}", e),
-                    None,
-                ));
-            }
-        },
-        None => {
-            return Ok(Json(JsonRpcResponse::error(
-                id,
-                INVALID_PARAMS,
-                "Missing params for tools/call".to_string(),
-                None,
-            ))
-            .into_response());
-        }
-    };
-    if protocol.is_modern()
-        && call_params.input_responses.as_ref().is_some_and(|value| {
-            !value
-                .as_object()
-                .is_some_and(|responses| responses.values().all(JsonValue::is_object))
-        })
-    {
-        return Ok(json_rpc_http_response(
-            StatusCode::BAD_REQUEST,
-            id,
-            INVALID_PARAMS,
-            "tools/call inputResponses must be an object of response objects".to_string(),
-            None,
-        ));
-    }
+/// The request that a tool call or a task request came with.
+pub(super) struct CallContext<'a> {
+    pub(super) db: &'a hot::db::DatabasePool,
+    pub(super) conf: &'a Val,
+    pub(super) stream_pubsub: &'a Arc<hot::stream::StreamPubSub>,
+    pub(super) blob_store: Option<Arc<hot::blob::BlobStore>>,
+    pub(super) ctx: &'a McpContext,
+    pub(super) token: Option<&'a str>,
+    pub(super) access_id: Option<Uuid>,
+    pub(super) client_ip: Option<&'a ClientIp>,
+    pub(super) headers: &'a HeaderMap,
+    pub(super) protocol: &'a ProtocolContext,
+}
 
+/// A tool, and what the check of its caller found.
+pub(super) struct ToolAccess {
+    pub(super) tool: McpTool,
+    pub(super) token: Option<crate::oauth::issuer::AccessToken>,
+    /// To check again while a client follows the call.
+    guard_permissions: Vec<(String, String)>,
+}
+
+/// Find a tool and check that the caller may use it.
+pub(super) async fn find_tool(
+    call: &CallContext<'_>,
+    id: &Option<JsonValue>,
+    name: &str,
+) -> Result<ToolAccess, axum::response::Response> {
+    let CallContext {
+        db,
+        conf,
+        ctx,
+        token,
+        ..
+    } = *call;
     // Look up the tool to verify it exists and get the function name
     let tool = match McpTool::get_mcp_tool_by_env_service_and_name(
         db,
         &ctx.env.env_id,
         &ctx.service,
-        &call_params.name,
+        name,
     )
     .await
     {
         Ok(t) => t,
         Err(hot::db::mcp_tool::McpToolError::NotFound) => {
             // A service that asks its callers to sign in answers nobody else.
-            if let Err(response) = mcp_service_caller(db, conf, ctx, token).await {
-                return Ok(response);
-            }
-            return Ok(Json(JsonRpcResponse::error(
-                id,
+            mcp_service_caller(db, conf, ctx, token).await?;
+            return Err(Json(JsonRpcResponse::error(
+                id.clone(),
                 INVALID_PARAMS,
-                format!("Tool not found: {}", call_params.name),
+                format!("Tool not found: {}", name),
                 None,
             ))
             .into_response());
         }
         Err(e) => {
             tracing::error!("Failed to get MCP tool: {}", e);
-            return Ok(Json(JsonRpcResponse::error(
-                id,
+            return Err(Json(JsonRpcResponse::error(
+                id.clone(),
                 INTERNAL_ERROR,
                 "Failed to lookup tool".to_string(),
                 None,
@@ -2402,16 +2394,16 @@ async fn handle_tools_call_streaming(
     if let Some(token) = token {
         match mcp_oauth::tool_caller(db, ctx, conf, token, &tool).await {
             Ok(caller) => access_token = Some(caller.token),
-            Err(response) => return Ok(response),
+            Err(response) => return Err(response),
         }
     } else if !tool.is_public() {
         match &ctx.auth {
             Some((auth_ctx, _)) => {
-                let tool_resource = format!("mcp:{}/{}", ctx.service, call_params.name);
+                let tool_resource = format!("mcp:{}/{}", ctx.service, name);
                 if !auth_ctx.has_permission(&tool_resource, actions::EXECUTE) {
                     let message = format!(
                         "Credential does not have execute permission for tool '{}'",
-                        call_params.name
+                        name
                     );
                     let challenge = crate::auth::bearer_challenge(&[
                         ("error", "insufficient_scope"),
@@ -2419,7 +2411,7 @@ async fn handle_tools_call_streaming(
                     ]);
                     let mut response = json_rpc_http_response(
                         StatusCode::FORBIDDEN,
-                        id,
+                        id.clone(),
                         INVALID_PARAMS,
                         message,
                         None,
@@ -2427,75 +2419,60 @@ async fn handle_tools_call_streaming(
                     response
                         .headers_mut()
                         .insert(axum::http::header::WWW_AUTHENTICATE, challenge);
-                    return Ok(response);
+                    return Err(response);
                 }
                 guard_permissions.push((tool_resource, actions::EXECUTE.to_string()));
             }
-            None => return Ok(mcp_oauth::sign_in(ctx, conf, &tool)),
+            None => return Err(mcp_oauth::sign_in(ctx, conf, &tool)),
         }
     }
 
-    if protocol.is_modern()
-        && let Err(message) = validate_mcp_parameter_headers(
-            headers,
-            tool.input_schema.as_ref().unwrap_or(&serde_json::json!({
-                "type": "object",
-                "additionalProperties": false
-            })),
-            call_params.arguments.as_ref(),
-        )
-    {
-        return Ok(json_rpc_http_response(
-            StatusCode::BAD_REQUEST,
-            id,
-            HEADER_MISMATCH,
-            format!("MCP tool parameter header mismatch: {}", message),
-            None,
-        ));
-    }
+    Ok(ToolAccess {
+        tool,
+        token: access_token,
+        guard_permissions,
+    })
+}
 
-    if protocol.is_modern() {
-        let empty_arguments = serde_json::json!({});
-        let arguments = call_params.arguments.as_ref().unwrap_or(&empty_arguments);
-        let default_input_schema = serde_json::json!({
-            "type": "object",
-            "additionalProperties": false
-        });
-        let input_schema = tool.input_schema.as_ref().unwrap_or(&default_input_schema);
-        if let Err(message) =
-            validate_json_schema_instance(input_schema, arguments, "tool arguments")
-        {
-            let call_result = ToolsCallResult {
-                result_type: Some("complete"),
-                content: vec![ToolResultContent::Text {
-                    text: message,
-                    annotations: None,
-                }],
-                structured_content: None,
-                is_error: Some(true),
-                meta: Some(modern_result_meta()),
-            };
-            return Ok(Json(JsonRpcResponse::success(
-                id,
-                serde_json::to_value(call_result).unwrap_or(JsonValue::Null),
-            ))
-            .into_response());
-        }
-    }
+/// A call that is on its way to a worker.
+pub(super) struct StartedCall {
+    run_id: Uuid,
+    inflight_guard: Option<rate_limit::InFlightGuard>,
+    subscriber: Box<dyn hot::stream::StreamSubscriber>,
+}
 
+/// Send a tool call to the workers, as event `event_id`.
+pub(super) async fn start_tool_call(
+    call: &CallContext<'_>,
+    id: &Option<JsonValue>,
+    access: &ToolAccess,
+    call_params: &ToolsCallParams,
+    event_id: Uuid,
+) -> Result<StartedCall, axum::response::Response> {
+    let CallContext {
+        db,
+        conf,
+        stream_pubsub,
+        ctx,
+        access_id,
+        client_ip,
+        headers,
+        protocol,
+        ..
+    } = *call;
+    let tool = &access.tool;
     let inflight_guard =
         match rate_limit::check_public_org_inflight(db, conf, &ctx.org.org_id, "mcp-tools-call")
             .await
         {
             Ok(guard) => guard,
-            Err(exceeded) => return Ok(rate_limit::rate_limit_response(exceeded)),
+            Err(exceeded) => return Err(rate_limit::rate_limit_response(exceeded)),
         };
 
     // Construct the Hot function name from ns/var
     let function_name = format!("{}/{}", tool.ns, tool.var);
 
     // Create IDs for tracking
-    let event_id = Uuid::now_v7();
     let stream_id = Uuid::now_v7();
     let run_id = Uuid::now_v7();
 
@@ -2504,8 +2481,8 @@ async fn handle_tools_call_streaming(
         // A deployment this runtime can't run, made with another major
         // version of Hot, is unavailable until the project is redeployed.
         Ok(build) if build.runtime_version_error_message().is_some() => {
-            return Ok(Json(JsonRpcResponse::error(
-                id,
+            return Err(Json(JsonRpcResponse::error(
+                id.clone(),
                 INTERNAL_ERROR,
                 format!(
                     "Tool '{}' is unavailable until its project is redeployed for this version of Hot",
@@ -2526,7 +2503,8 @@ async fn handle_tools_call_streaming(
     };
 
     // Resolve user_id: from auth if present, otherwise use org owner
-    let user_id = access_token
+    let user_id = access
+        .token
         .as_ref()
         .and_then(|token| token.user_id)
         .or_else(|| {
@@ -2578,7 +2556,8 @@ async fn handle_tools_call_streaming(
                     return Err((
                         StatusCode::BAD_REQUEST,
                         Json(ApiErrorResponse::bad_request(&msg)),
-                    ));
+                    )
+                        .into_response());
                 }
             }
         }
@@ -2600,10 +2579,10 @@ async fn handle_tools_call_streaming(
         ctx.auth.as_ref(),
         &ctx.org.org_id,
     );
-    if let Some(token) = &access_token {
+    if let Some(token) = &access.token {
         insert_access_token_identity(&mut caller_val, token);
     }
-    insert_modern_mcp_request_context(&mut caller_val, &protocol, &call_params);
+    insert_modern_mcp_request_context(&mut caller_val, protocol, call_params);
 
     // Pre-compute secret value hashes for targeted masking.
     // Only sensitive fields (auth subtree, known sensitive headers, user-declared
@@ -2678,7 +2657,8 @@ async fn handle_tools_call_streaming(
                 "Failed to create event: {}",
                 e
             ))),
-        ));
+        )
+            .into_response());
     }
 
     // Subscribe to pub/sub BEFORE enqueueing to avoid a race condition where
@@ -2699,6 +2679,7 @@ async fn handle_tools_call_streaming(
                     e
                 ))),
             )
+                .into_response()
         })?;
 
     // Now enqueue the message (subscriber is already listening)
@@ -2709,6 +2690,7 @@ async fn handle_tools_call_streaming(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiErrorResponse::internal_error(&e)),
         )
+            .into_response()
     })?;
 
     queue.enqueue(message).await.map_err(|e| {
@@ -2719,17 +2701,290 @@ async fn handle_tools_call_streaming(
                 e
             ))),
         )
+            .into_response()
     })?;
 
-    let tool_name = call_params.name.clone();
     tracing::info!(
         "MCP tools/call: {} ({}) queued with run_id {} [org={}, env={}]",
-        tool_name,
+        call_params.name,
         function_name,
         run_id,
         ctx.org.slug,
         ctx.env.name
     );
+
+    Ok(StartedCall {
+        run_id,
+        inflight_guard,
+        subscriber,
+    })
+}
+
+/// How the run of a call ended.
+pub(super) enum Outcome {
+    Stopped { result: Option<JsonValue> },
+    Failed { error: Option<String> },
+    Cancelled { reason: Option<String> },
+}
+
+/// A JSON-RPC error that a call ended with.
+pub(super) struct CallError {
+    pub(super) code: i32,
+    pub(super) message: String,
+    pub(super) data: Option<JsonValue>,
+}
+
+impl CallError {
+    fn internal(message: String) -> Self {
+        Self {
+            code: INTERNAL_ERROR,
+            message,
+            data: None,
+        }
+    }
+}
+
+/// The result of `tools/call` for how its run ended. A modern client can also
+/// get a request for its input (`"resultType": "input_required"`).
+pub(super) fn call_result(
+    outcome: Outcome,
+    output_schema: Option<&JsonValue>,
+    protocol: &ProtocolContext,
+) -> Result<JsonValue, CallError> {
+    let text = |text: String| {
+        vec![ToolResultContent::Text {
+            text,
+            annotations: None,
+        }]
+    };
+    let (content, structured_content, is_error) = match outcome {
+        Outcome::Stopped { result } => {
+            if let Some(result) = &result {
+                match input_required_result(result, protocol) {
+                    Ok(Some(input_required)) => return Ok(input_required),
+                    Ok(None) => {}
+                    Err(InputRequiredError::MissingCapabilities { message, required }) => {
+                        return Err(CallError {
+                            code: UNSUPPORTED_CLIENT_CAPABILITY,
+                            message,
+                            data: Some(serde_json::json!({"requiredCapabilities": required})),
+                        });
+                    }
+                    Err(InputRequiredError::Invalid(message)) => {
+                        return Err(CallError::internal(message));
+                    }
+                }
+            }
+            let content = match &result {
+                Some(result) => extract_content_from_result(result),
+                None => text("null".to_string()),
+            };
+            let structured_content =
+                structured_content_for_era(result.unwrap_or(JsonValue::Null), protocol);
+            if let Some(output_schema) = output_schema {
+                validate_json_schema_instance(
+                    output_schema,
+                    &structured_content,
+                    "tool structuredContent",
+                )
+                .map_err(CallError::internal)?;
+            }
+            (content, Some(structured_content), None)
+        }
+        Outcome::Failed { error } => (
+            text(error.unwrap_or_else(|| "Unknown error".to_string())),
+            None,
+            Some(true),
+        ),
+        Outcome::Cancelled { reason } => (
+            text(reason.unwrap_or_else(|| "Execution cancelled".to_string())),
+            None,
+            Some(true),
+        ),
+    };
+    let call_result = ToolsCallResult {
+        result_type: protocol.is_modern().then_some("complete"),
+        content,
+        structured_content,
+        is_error,
+        meta: protocol.is_modern().then(modern_result_meta),
+    };
+    Ok(serde_json::to_value(call_result).unwrap_or(JsonValue::Null))
+}
+
+/// Cancels the call when the client is gone before it ended.
+struct CancelOnDrop {
+    db: Arc<hot::db::DatabasePool>,
+    env_id: Uuid,
+    event_id: Option<Uuid>,
+}
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.event_id = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        let Some(event_id) = self.event_id else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (db, env_id) = (self.db.clone(), self.env_id);
+        runtime.spawn(async move {
+            let reason = "The client disconnected";
+            if let Err(error) =
+                hot::db::CancelRequest::create(&db, &env_id, &event_id, reason).await
+            {
+                tracing::warn!("Failed to cancel the call of a client that left: {error}");
+            }
+        });
+    }
+}
+
+/// Handle tools/call with an SSE streaming response for both protocol eras.
+///
+/// Per the MCP Streamable HTTP spec, the server MAY respond to JSON-RPC
+/// requests with `Content-Type: text/event-stream`, sending notifications
+/// before the final JSON-RPC response. This enables:
+/// - Real-time progress updates via `notifications/message` during tool execution
+/// - Stream data events forwarded from the Hot runtime
+/// - Keep-alive to prevent connection timeouts for long-running tools
+///
+/// Setup errors (invalid params, tool not found, etc.) are returned as
+/// `application/json` so the client gets immediate feedback without SSE.
+async fn handle_tools_call_streaming(
+    call: CallContext<'_>,
+    id: Option<JsonValue>,
+    params: Option<JsonValue>,
+    timeout_seconds: u64,
+) -> Result<axum::response::Response, (StatusCode, Json<ApiErrorResponse>)> {
+    let progress_token = progress_token(params.as_ref());
+    // Parse params directly from the already-parsed JSON object.
+    let call_params: ToolsCallParams = match params {
+        Some(p) => match ToolsCallParams::from_json_value(p) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                tracing::warn!("Invalid tools/call params: {}", e);
+                return Ok(json_rpc_http_response(
+                    StatusCode::BAD_REQUEST,
+                    id,
+                    INVALID_PARAMS,
+                    format!("Invalid params: {}", e),
+                    None,
+                ));
+            }
+        },
+        None => {
+            return Ok(Json(JsonRpcResponse::error(
+                id,
+                INVALID_PARAMS,
+                "Missing params for tools/call".to_string(),
+                None,
+            ))
+            .into_response());
+        }
+    };
+    if call.protocol.is_modern()
+        && call_params.input_responses.as_ref().is_some_and(|value| {
+            !value
+                .as_object()
+                .is_some_and(|responses| responses.values().all(JsonValue::is_object))
+        })
+    {
+        return Ok(json_rpc_http_response(
+            StatusCode::BAD_REQUEST,
+            id,
+            INVALID_PARAMS,
+            "tools/call inputResponses must be an object of response objects".to_string(),
+            None,
+        ));
+    }
+
+    let access = match find_tool(&call, &id, &call_params.name).await {
+        Ok(access) => access,
+        Err(response) => return Ok(response),
+    };
+    let CallContext {
+        db,
+        ctx,
+        headers,
+        protocol,
+        ..
+    } = call;
+    let task_mode = access.tool.task_mode();
+    if task_mode == McpTaskMode::Required && !protocol.supports_tasks() {
+        return Ok(mcp_tasks::missing_capability(id));
+    }
+
+    if protocol.is_modern()
+        && let Err(message) = validate_mcp_parameter_headers(
+            headers,
+            access
+                .tool
+                .input_schema
+                .as_ref()
+                .unwrap_or(&serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": false
+                })),
+            call_params.arguments.as_ref(),
+        )
+    {
+        return Ok(json_rpc_http_response(
+            StatusCode::BAD_REQUEST,
+            id,
+            HEADER_MISMATCH,
+            format!("MCP tool parameter header mismatch: {}", message),
+            None,
+        ));
+    }
+
+    if protocol.is_modern() {
+        let empty_arguments = serde_json::json!({});
+        let arguments = call_params.arguments.as_ref().unwrap_or(&empty_arguments);
+        let default_input_schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false
+        });
+        let input_schema = access
+            .tool
+            .input_schema
+            .as_ref()
+            .unwrap_or(&default_input_schema);
+        if let Err(message) =
+            validate_json_schema_instance(input_schema, arguments, "tool arguments")
+        {
+            let call_result = ToolsCallResult {
+                result_type: Some("complete"),
+                content: vec![ToolResultContent::Text {
+                    text: message,
+                    annotations: None,
+                }],
+                structured_content: None,
+                is_error: Some(true),
+                meta: Some(modern_result_meta()),
+            };
+            return Ok(Json(JsonRpcResponse::success(
+                id,
+                serde_json::to_value(call_result).unwrap_or(JsonValue::Null),
+            ))
+            .into_response());
+        }
+    }
+
+    let event_id = Uuid::now_v7();
+    let task_after = task_mode.wait().filter(|_| protocol.supports_tasks());
+    let task = mcp_tasks::new_task(&call, &access, &call_params, event_id);
+    let started = match start_tool_call(&call, &id, &access, &call_params, event_id).await {
+        Ok(started) => started,
+        Err(response) => return Ok(response),
+    };
+    let blob_store = call.blob_store;
+    let protocol = protocol.clone();
 
     // =====================================================================
     // SSE stream: yields MCP notifications/message for progress, then the
@@ -2741,10 +2996,21 @@ async fn handle_tools_call_streaming(
     //   "After all JSON-RPC responses have been sent, the server SHOULD
     //    close the SSE stream."
     // =====================================================================
+    let StartedCall {
+        run_id,
+        inflight_guard,
+        subscriber,
+    } = started;
+    let ToolAccess {
+        tool,
+        guard_permissions,
+        ..
+    } = access;
+    let tool_name = call_params.name;
     let request_id = id;
     let emit_info_logs = !protocol.is_modern() || protocol.should_emit_info_logs();
     let hold_for_rejection = protocol.is_modern();
-    let output_schema = tool.output_schema.clone().map(|schema| {
+    let output_schema = tool.output_schema.map(|schema| {
         if protocol.is_modern() {
             schema
         } else {
@@ -2760,25 +3026,26 @@ async fn handle_tools_call_streaming(
     let stream_db = Arc::new(db.clone());
     let result_db = stream_db.clone();
     let result_blob_store = blob_store;
+    // The spec: a modern client that disconnects has cancelled its call.
+    let cancel_on_drop = CancelOnDrop {
+        db: stream_db.clone(),
+        env_id: ctx.env.env_id,
+        event_id: protocol.is_modern().then_some(event_id),
+    };
     let result_env = ctx.env.env_id;
     let frames = async_stream::stream! {
         use hot::stream::{StreamEvent, StreamNext};
 
         let _inflight_guard = inflight_guard;
+        let mut cancel_on_drop = cancel_on_drop;
         let deadline = tokio::time::Instant::now()
             + tokio::time::Duration::from_secs(timeout_seconds);
         let mut subscriber = subscriber;
         let mut timed_out = false;
         let mut last_progress = None;
+        let mut becomes_task_at = task_after
+            .and_then(|after| tokio::time::Instant::now().checked_add(after));
 
-        // The terminal event carries the result/error directly — no DB
-        // round-trip needed. This avoids a race where the pub/sub event
-        // arrives before the worker has committed the run record to the DB.
-        enum Outcome {
-            Stopped { result: Option<serde_json::Value> },
-            Failed { error: Option<String> },
-            Cancelled { reason: Option<String> },
-        }
         let mut outcome: Option<Outcome> = None;
 
         loop {
@@ -2872,6 +3139,23 @@ async fn handle_tools_call_streaming(
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(becomes_task_at.unwrap_or(deadline)),
+                    if becomes_task_at.is_some() =>
+                {
+                    becomes_task_at = None;
+                    match task.insert(&result_db).await {
+                        Ok(()) => {
+                            cancel_on_drop.disarm();
+                            yield CallFrame::message(&JsonRpcResponse::success(
+                                request_id,
+                                mcp_tasks::created(&task),
+                            ));
+                            return;
+                        }
+                        // The client keeps waiting for the call itself.
+                        Err(error) => tracing::error!("Failed to create an MCP task: {error}"),
+                    }
+                }
                 _ = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
                     break;
@@ -2883,109 +3167,9 @@ async fn handle_tools_call_streaming(
         //
         // We use the result/error carried in the pub/sub event directly,
         // avoiding a DB round-trip and the associated race condition.
-        let response = match outcome {
-            Some(Outcome::Stopped { result }) => {
-                if let Some(ref result) = result {
-                    match input_required_result(result, &protocol) {
-                        Ok(Some(input_required)) => {
-                            let response = JsonRpcResponse::success(request_id, input_required);
-                            yield CallFrame::message(&response);
-                            return;
-                        }
-                        Ok(None) => {}
-                        Err(InputRequiredError::MissingCapabilities { message, required }) => {
-                            yield CallFrame::Rejected(Box::new(JsonRpcResponse::error(
-                                request_id,
-                                UNSUPPORTED_CLIENT_CAPABILITY,
-                                message,
-                                Some(serde_json::json!({"requiredCapabilities": required})),
-                            )));
-                            return;
-                        }
-                        Err(InputRequiredError::Invalid(message)) => {
-                            yield CallFrame::message(&JsonRpcResponse::error(
-                                request_id,
-                                INTERNAL_ERROR,
-                                message,
-                                None,
-                            ));
-                            return;
-                        }
-                    }
-                }
-                let structured_content = structured_content_for_era(
-                    result.clone().unwrap_or(JsonValue::Null),
-                    &protocol,
-                );
-                if let Some(ref output_schema) = output_schema
-                    && let Err(message) = validate_json_schema_instance(
-                        output_schema,
-                        &structured_content,
-                        "tool structuredContent",
-                    )
-                {
-                    let response = JsonRpcResponse::error(
-                        request_id,
-                        INTERNAL_ERROR,
-                        message,
-                        None,
-                    );
-                    yield CallFrame::message(&response);
-                    return;
-                }
-                let content = match result {
-                    Some(ref r) => extract_content_from_result(r),
-                    None => vec![ToolResultContent::Text {
-                        text: "null".to_string(),
-                        annotations: None,
-                    }],
-                };
-                let call_result = ToolsCallResult {
-                    result_type: protocol.is_modern().then_some("complete"),
-                    content,
-                    structured_content: Some(structured_content),
-                    is_error: None,
-                    meta: protocol.is_modern().then(modern_result_meta),
-                };
-                JsonRpcResponse::success(
-                    request_id,
-                    serde_json::to_value(call_result).unwrap_or(JsonValue::Null),
-                )
-            }
-            Some(Outcome::Failed { error }) => {
-                let error_text = error.unwrap_or_else(|| "Unknown error".to_string());
-                let call_result = ToolsCallResult {
-                    result_type: protocol.is_modern().then_some("complete"),
-                    content: vec![ToolResultContent::Text {
-                        text: error_text,
-                        annotations: None,
-                    }],
-                    structured_content: None,
-                    is_error: Some(true),
-                    meta: protocol.is_modern().then(modern_result_meta),
-                };
-                JsonRpcResponse::success(
-                    request_id,
-                    serde_json::to_value(call_result).unwrap_or(JsonValue::Null),
-                )
-            }
-            Some(Outcome::Cancelled { reason }) => {
-                let reason_text = reason.unwrap_or_else(|| "Execution cancelled".to_string());
-                let call_result = ToolsCallResult {
-                    result_type: protocol.is_modern().then_some("complete"),
-                    content: vec![ToolResultContent::Text {
-                        text: reason_text,
-                        annotations: None,
-                    }],
-                    structured_content: None,
-                    is_error: Some(true),
-                    meta: protocol.is_modern().then(modern_result_meta),
-                };
-                JsonRpcResponse::success(
-                    request_id,
-                    serde_json::to_value(call_result).unwrap_or(JsonValue::Null),
-                )
-            }
+        cancel_on_drop.disarm();
+        let ended = match outcome {
+            Some(outcome) => call_result(outcome, output_schema.as_ref(), &protocol),
             None if timed_out => {
                 tracing::warn!(
                     "MCP tools/call timed out after {}s for run_id {}. \
@@ -2993,28 +3177,29 @@ async fn handle_tools_call_streaming(
                     timeout_seconds,
                     run_id
                 );
-                JsonRpcResponse::error(
-                    request_id,
-                    INTERNAL_ERROR,
-                    format!(
-                        "Timeout: tool execution did not complete within {}s. \
-                         The function may still be running in the background.",
-                        timeout_seconds
-                    ),
-                    None,
-                )
+                Err(CallError::internal(format!(
+                    "Timeout: tool execution did not complete within {}s. \
+                     The function may still be running in the background.",
+                    timeout_seconds
+                )))
             }
-            None => {
-                JsonRpcResponse::error(
-                    request_id,
-                    INTERNAL_ERROR,
-                    "Stream pub/sub subscription closed unexpectedly".to_string(),
-                    None,
-                )
-            }
+            None => Err(CallError::internal(
+                "Stream pub/sub subscription closed unexpectedly".to_string(),
+            )),
         };
-
-        yield CallFrame::message(&response);
+        match ended {
+            Ok(result) => {
+                yield CallFrame::message(&JsonRpcResponse::success(request_id, result));
+            }
+            Err(CallError { code, message, data }) => {
+                let response = JsonRpcResponse::error(request_id, code, message, data);
+                if code == UNSUPPORTED_CLIENT_CAPABILITY {
+                    yield CallFrame::Rejected(Box::new(response));
+                } else {
+                    yield CallFrame::message(&response);
+                }
+            }
+        }
     };
 
     let mut frames = Box::pin(crate::auth::guard_stream(
@@ -4640,6 +4825,18 @@ pub(super) mod tests {
         let error =
             validate_modern_request(&request, &modern_headers("tools/call", None)).unwrap_err();
         assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn task_requests_name_their_task_in_the_header() {
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let request = modern_request(method, json!({"taskId": "a"}));
+            let valid = |name| validate_modern_request(&request, &modern_headers(method, name));
+            assert!(valid(Some("a")).is_ok());
+            for name in [None, Some("b")] {
+                assert_eq!(valid(name).unwrap_err().status(), StatusCode::BAD_REQUEST);
+            }
+        }
     }
 
     #[test]

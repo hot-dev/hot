@@ -2,7 +2,8 @@
 
 Runs the official [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
 against a local `hot dev` server, for the current protocol (2026-07-28) and the
-newest one that uses `initialize` (2025-11-25). CI runs it in the Hot Tests job.
+newest one that uses `initialize` (2025-11-25), and its scenarios for the Tasks
+extension. CI runs it in the Hot Tests job.
 
 ```bash
 cargo build --bin hot

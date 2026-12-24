@@ -82,6 +82,7 @@ The `mcp` metadata is a map with the following fields:
 | `title` | No | Display title for the tool. |
 | `input-schema` | No | Override the auto-generated input JSON Schema. By default, Hot generates this from the function's parameter types. |
 | `output-schema` | No | Override the auto-generated output JSON Schema. By default, Hot generates this from the function's return type. |
+| `task` | No | When a call becomes a [task](#tasks): `true` (at once), a number of seconds, `false` (never), or `"required"` (at once, and only for clients that support tasks). Default: after 10 seconds. |
 | `icons` | No | Tool icons for display in MCP clients. |
 | `annotations` | No | MCP tool annotations providing behavioral hints to clients. |
 
@@ -416,7 +417,7 @@ A Hot API key, service key or session with [permission](#api-key-permissions) fo
 
 **Services with several kinds of tools.** A service that has a tool with `auth: "none"` lets clients connect without signing in, and asks them to when they call a tool that needs it. A service without one asks at once. A token that lacks a tool's scope gets a `403` naming the scopes, so the client can ask the user for them. Tools with `auth: "required"` don't take these tokens.
 
-`hot check` reports a map without a usable `issuer` as `invalid-mcp-auth`. The issuer must use `https`, except on `localhost` during development. The deprecated HTTP+SSE transport doesn't take access tokens.
+`hot check` reports a map without a usable `issuer` as `invalid-mcp-meta`. The issuer must use `https`, except on `localhost` during development. The deprecated HTTP+SSE transport doesn't take access tokens.
 
 If you host Hot yourself, set `HOT_API_URL` to the address clients use, because tokens are made for that URL. Hot reads the provider's keys under the same [network rules](/docs/configuration/network) as alert deliveries, so a provider on a private network must be on your allowlist.
 
@@ -499,10 +500,11 @@ Supported methods:
 | `notifications/initialized` | Legacy initialization acknowledgement |
 | `tools/list` | List all available tools for this service |
 | `tools/call` | Execute a tool with arguments. Response may be JSON or SSE (`event: message` containing JSON-RPC payloads). |
+| `tasks/get`, `tasks/update`, `tasks/cancel` | Follow a call that became a [task](#tasks) (2026-07-28) |
 
 Modern requests must include `MCP-Protocol-Version` and `Mcp-Method`.
 `tools/call` also includes `Mcp-Name`, plus any tool parameter headers declared
-with `x-mcp-header`. Every successful modern result has a `resultType`;
+with `x-mcp-header`. For `tasks/*`, `Mcp-Name` is the task's ID. Every successful modern result has a `resultType`;
 discovery and tool lists also carry cache metadata.
 
 Hot-hosted MCP services currently advertise `tools.listChanged: false`, so
@@ -527,7 +529,7 @@ before they read the body:
 
 | Status | When |
 |--------|------|
-| `400` | A malformed request. In 2026-07-28, also missing request metadata (`-32602`), a header that differs from the body (`-32020`), or a tool that asks for input the client can't give (`-32021`, with the missing capabilities in `error.data.requiredCapabilities`). |
+| `400` | A malformed request. In 2026-07-28, also missing request metadata (`-32602`), a header that differs from the body (`-32020`), or something the client can't do, such as input a tool asks for or tasks (`-32021`, with the missing capabilities in `error.data.requiredCapabilities`). |
 | `401` | The tool needs a credential and the request had none, or it was invalid. The response has a `WWW-Authenticate: Bearer` header, with `resource_metadata` and `scope` for [OAuth tools](#oauth). |
 | `403` | The credential doesn't have permission for this tool. The `WWW-Authenticate` header has `error="insufficient_scope"`. |
 | `503` | Hot can't reach the [identity provider](#oauth) of the token and has no recent copy of its keys. |
@@ -540,6 +542,10 @@ Hot learns that a client can't answer a tool's input request only after the tool
 
 - `mcp.timeout` controls Streamable HTTP `tools/call` execution timeout (default: `60` seconds).
 - `mcp.http-sse.session-timeout` controls HTTP+SSE transport session lifetime for `GET /mcp/{org}/{env}/{service}` (default: `300` seconds).
+
+A 2026-07-28 client that closes the connection before the result arrives has
+cancelled its call, as the protocol defines: Hot stops the run within about a
+second and records it as cancelled. Calls of older clients run on.
 
 ### Limits
 
@@ -743,6 +749,56 @@ A client that sent a `progressToken` with its call gets each one as an MCP
 `notifications/progress` message. The protocol wants `progress` to increase, so
 Hot drops an event whose value isn't higher than the last one sent. A client
 that didn't ask for progress gets none.
+
+## Long Calls as Tasks {#tasks}
+
+A client that supports the MCP Tasks extension (`io.modelcontextprotocol/tasks`)
+doesn't have to keep a connection open for a slow tool. When a call takes longer
+than 10 seconds, Hot answers it with a task, and the client asks for the result
+later with `tasks/get`. `mcp.timeout` doesn't apply to a task; the tool's own
+[`timeout`](/docs/language/meta#run-timeout) does.
+
+You don't have to change a tool for this. Set `task` to choose when it happens:
+
+```hot
+build-report
+meta {
+  mcp: {service: "reports", task: true},
+  timeout: 1800,
+}
+fn (month: Str): Map {
+  render-report(month) // takes a few minutes
+}
+```
+
+| `task` | A call becomes a task |
+|--------|-----------------------|
+| not set | after 10 seconds |
+| `true` | at once |
+| a number | after that many seconds |
+| `false` | never |
+| `"required"` | at once. A client without support for tasks gets the error `-32021` instead of a call that would time out. |
+
+`hot check` reports any other value as `invalid-mcp-meta`.
+
+Clients without the extension, and all clients of older protocol versions, get
+the result in the response as before.
+
+- **Input.** A tool can [ask for input](#multi-round-trip-tool-input) in a task
+  too. The task is then `input_required`, and Hot calls the tool again once the
+  client has answered everything with `tasks/update`.
+- **Failure.** A tool that fails completes its task, with `isError` in the
+  result. The task itself is `failed` only when the result can't be sent, such
+  as one that doesn't match the tool's output schema.
+- **Cancelling.** `tasks/cancel` stops the run within about a second. If the run
+  finishes first, the task completes.
+- **Access.** Only the caller who started a task can see it: the same API key,
+  session or service key, or for OAuth the same user and app. For a public tool
+  called without a credential, the task's random ID is what gives access.
+- **Lifetime.** Clients can ask about a task for 24 hours after the call.
+
+A task sends no progress. Clients ask again after the `pollIntervalMs` that Hot
+gives them.
 
 ## Multi Round-Trip Tool Input
 

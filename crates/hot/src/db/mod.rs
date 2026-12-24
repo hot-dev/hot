@@ -170,6 +170,23 @@ macro_rules! log_db_error {
 pub use log_db_error;
 
 // Module declarations for entity files
+/// Run the same statement on either database. SQLite takes `$1` as well.
+/// `execute` gives the number of rows it changed.
+macro_rules! on_pool {
+    ($db:expr, |$pool:ident| $query:expr => rows) => {
+        match $db {
+            DatabasePool::Postgres($pool) => $query.await.map(|result| result.rows_affected()),
+            DatabasePool::Sqlite($pool) => $query.await.map(|result| result.rows_affected()),
+        }
+    };
+    ($db:expr, |$pool:ident| $query:expr) => {
+        match $db {
+            DatabasePool::Postgres($pool) => $query.await,
+            DatabasePool::Sqlite($pool) => $query.await,
+        }
+    };
+}
+
 pub mod access;
 pub mod agent;
 pub mod alert;
@@ -177,6 +194,7 @@ pub mod api_key;
 pub mod blob;
 pub mod build;
 pub mod call;
+pub mod cancel_request;
 pub mod context;
 pub mod domain;
 pub mod email_queue;
@@ -190,6 +208,7 @@ pub mod file;
 pub mod file_upload;
 pub mod hierarchy;
 pub mod invite;
+pub mod mcp_task;
 pub mod mcp_tool;
 pub mod oauth;
 pub mod org;
@@ -225,6 +244,7 @@ pub use agent::{
 };
 pub use build::{Build, BuildError};
 pub use call::{CALL_BLOB_REF_KINDS, Call, CallHeader, CallPurge, CallPurgeScope};
+pub use cancel_request::CancelRequest;
 pub use context::{Context, ContextError};
 pub use domain::{Domain, DomainError};
 pub use email_verification::{EmailVerification, EmailVerificationError, VerificationStatus};
@@ -234,6 +254,7 @@ pub use event_handler::{EventHandler, EventHandlerError, EventHandlerWithProject
 pub use features::Features;
 pub use hierarchy::{HierarchyNode, HierarchyResponse, build_hierarchy};
 pub use invite::{Invite, InviteError, InviteStatus};
+pub use mcp_task::McpTask;
 pub use mcp_tool::{McpServiceSummary, McpTool, McpToolError, McpToolWithProject};
 pub use org::{Org, OrgError, OrgUser};
 pub use org_note::{OrgNote, OrgNoteError};

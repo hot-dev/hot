@@ -31,23 +31,6 @@ const REFRESH_GRACE: Duration = Duration::minutes(1);
 const UNUSED_CLIENT_RETENTION: Duration = Duration::days(30);
 const CLIENT_RETENTION: Duration = Duration::days(400);
 
-/// Run the same statement on either database. SQLite takes `$1` as well.
-/// `execute` gives the number of rows it changed.
-macro_rules! on_pool {
-    ($db:expr, |$pool:ident| $query:expr => rows) => {
-        match $db {
-            DatabasePool::Postgres($pool) => $query.await.map(|result| result.rows_affected()),
-            DatabasePool::Sqlite($pool) => $query.await.map(|result| result.rows_affected()),
-        }
-    };
-    ($db:expr, |$pool:ident| $query:expr) => {
-        match $db {
-            DatabasePool::Postgres($pool) => $query.await,
-            DatabasePool::Sqlite($pool) => $query.await,
-        }
-    };
-}
-
 #[derive(Debug)]
 pub enum GrantError {
     Database(sqlx::Error),

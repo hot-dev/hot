@@ -229,6 +229,21 @@ fn mcp_auth_from_config(mcp_config: &ValIndexMap) -> Result<McpAuth, String> {
     McpAuth::parse(setting.as_ref())
 }
 
+/// Check the `task` setting in a function's `mcp` meta.
+fn check_mcp_task(mcp_config: &ValIndexMap) -> Result<(), String> {
+    let setting = mcp_config
+        .get(&Val::from("task"))
+        .map(crate::db::resolve_meta_val)
+        .and_then(|setting| serde_json::to_value(setting).ok());
+    match crate::db::mcp_tool::McpTaskMode::parse(setting.as_ref()) {
+        Some(_) => Ok(()),
+        None => Err(
+            "The `task` setting of an MCP tool must be true, false, \"required\" or a number of seconds"
+                .to_string(),
+        ),
+    }
+}
+
 /// Why a `meta {schedule: ...}` string is not a recurring schedule, when it
 /// names one run instead: a date or datetime (`2026-11-01`,
 /// `2026-11-01T10:00:00Z`), a delay (`10 minutes`, `in 2h`, `1 day from now`)
@@ -326,7 +341,7 @@ impl Compiler {
             tracing::trace!("Scanning namespace: {}", ns_path.to_string());
             self.scan_namespace_for_event_handlers(&ns_path.to_string(), namespace, program);
             self.validate_run_timeouts(&ns_path.to_string(), namespace, program);
-            self.validate_mcp_auth(&ns_path.to_string(), namespace);
+            self.validate_mcp_meta(&ns_path.to_string(), namespace);
         }
 
         tracing::trace!("Found {} event handler types", self.event_handlers.len());
@@ -814,7 +829,7 @@ impl Compiler {
                 let icons = mcp_config.get(&Val::from("icons")).cloned();
                 let annotations = mcp_config.get(&Val::from("annotations")).cloned();
 
-                // Extract auth mode (default: "required"). `validate_mcp_auth`
+                // Extract auth mode (default: "required"). `validate_mcp_meta`
                 // reports a map that is wrong.
                 let auth_mode = match mcp_auth_from_config(&mcp_config) {
                     Ok(auth) => auth.mode(),
@@ -1944,16 +1959,18 @@ impl Compiler {
     }
 
     /// Report every MCP tool whose `auth` map names no usable identity
-    /// provider. Other unknown values were always read as `required`.
-    fn validate_mcp_auth(&mut self, ns_name: &str, namespace: &Namespace) {
+    /// provider, or whose `task` setting means nothing. Other unknown `auth`
+    /// values were always read as `required`.
+    fn validate_mcp_meta(&mut self, ns_name: &str, namespace: &Namespace) {
         for (var, _) in &namespace.scope.vars {
             let Some(mcp_config) = self.extract_mcp_from_var(var) else {
                 continue;
             };
-            if !matches!(mcp_config.get(&Val::from("auth")), Some(Val::Map(_))) {
-                continue;
-            }
-            let Err(message) = mcp_auth_from_config(&mcp_config) else {
+            let auth = match mcp_config.get(&Val::from("auth")) {
+                Some(Val::Map(_)) => mcp_auth_from_config(&mcp_config).map(drop),
+                _ => Ok(()),
+            };
+            let Err(message) = auth.and_then(|()| check_mcp_task(&mcp_config)) else {
                 continue;
             };
             let var_name = var.sym.to_string();
@@ -1969,7 +1986,7 @@ impl Compiler {
                     file: src.file.as_ref().map(std::path::PathBuf::from),
                 });
             self.validation_errors
-                .push(crate::lang::errors::CompilerError::InvalidMcpAuth {
+                .push(crate::lang::errors::CompilerError::InvalidMcpMeta {
                     func_name: format!("{}/{}", ns_name, var_name),
                     message,
                     location,

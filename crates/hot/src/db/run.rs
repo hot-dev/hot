@@ -4135,6 +4135,93 @@ impl Run {
         Ok(())
     }
 
+    /// The newest run that an event of `env_id` started.
+    pub async fn newest_of_event(
+        db: &crate::db::DatabasePool,
+        env_id: &Uuid,
+        event_id: &Uuid,
+    ) -> Result<Option<Run>, RunError> {
+        let query = "SELECT run_id FROM run WHERE event_id = $1 AND env_id = $2
+             ORDER BY start_time DESC, run_id DESC LIMIT 1";
+        let run_id: Option<Uuid> = match db {
+            crate::db::DatabasePool::Postgres(pool) => {
+                sqlx::query_scalar(query)
+                    .bind(event_id)
+                    .bind(env_id)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(pool) => {
+                sqlx::query_scalar(query)
+                    .bind(event_id)
+                    .bind(env_id)
+                    .fetch_optional(pool)
+                    .await?
+            }
+        };
+        match run_id {
+            Some(run_id) => Self::get_run(db, &run_id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Record a run somebody cancelled before any of its code ran.
+    pub async fn record_cancelled_before_start(
+        db: &crate::db::DatabasePool,
+        run: &UnstartedRun,
+        reason: &str,
+    ) -> Result<(), RunError> {
+        Self::record_unstarted_run(db, run, reason, false).await?;
+        Self::set_cancelled(db, &run.run_id, RunStatus::Failed, reason).await?;
+        Ok(())
+    }
+
+    /// Cancel a failed run whose retry is due later. Returns whether it was
+    /// still waiting for one.
+    pub async fn cancel_pending_retry(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        reason: &str,
+    ) -> Result<bool, RunError> {
+        Self::set_cancelled(db, run_id, RunStatus::PendingRetry, reason).await
+    }
+
+    async fn set_cancelled(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        from: RunStatus,
+        reason: &str,
+    ) -> Result<bool, RunError> {
+        let result = serde_json::json!({
+            "$type": "::hot::run/Cancellation",
+            "$val": {"msg": reason, "data": null}
+        });
+        let query =
+            "UPDATE run SET status_id = $1, stop_time = $2, next_retry_at = NULL, result = $3
+             WHERE run_id = $4 AND status_id = $5";
+        let updated = match db {
+            crate::db::DatabasePool::Postgres(pool) => sqlx::query(query)
+                .bind(RunStatus::Cancelled.as_id())
+                .bind(Utc::now())
+                .bind(&result)
+                .bind(run_id)
+                .bind(from.as_id())
+                .execute(pool)
+                .await?
+                .rows_affected(),
+            crate::db::DatabasePool::Sqlite(pool) => sqlx::query(query)
+                .bind(RunStatus::Cancelled.as_id())
+                .bind(Utc::now())
+                .bind(&result)
+                .bind(run_id)
+                .bind(from.as_id())
+                .execute(pool)
+                .await?
+                .rows_affected(),
+        };
+        Ok(updated > 0)
+    }
+
     /// Mark a pending retry whose retry is queued as failed, and record the
     /// retry's run in `info.retry_run_id`, in one statement, so the attempt
     /// names its retry from the moment it reads as failed.

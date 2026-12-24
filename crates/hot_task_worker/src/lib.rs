@@ -12,6 +12,7 @@
 pub mod box_limits;
 pub mod build_info;
 mod cancellation_quota;
+mod cancelled_run;
 #[cfg(all(target_os = "linux", feature = "kata"))]
 mod cni;
 mod container_cancel;
@@ -7261,8 +7262,13 @@ async fn process_code_task(
 
     let origin_run_id = execution_context.origin_run_id;
 
+    let task_cancelled = Arc::new(AtomicBool::new(false));
     let emitter: Option<Arc<dyn EngineEventEmitter>> =
-        Some(execution_services.shared_emitter(file_storage.as_ref()));
+        Some(Arc::new(cancelled_run::CancelledRunEmitter {
+            inner: execution_services.shared_emitter(file_storage.as_ref()),
+            run_id,
+            cancelled: Arc::clone(&task_cancelled),
+        }));
 
     let db_exec = Arc::clone(&db);
     let sp_exec = Arc::clone(&stream_publisher);
@@ -7492,6 +7498,7 @@ async fn process_code_task(
         _ = cancel_notify.notified() => {
             drop(run_slot_permit);
             tracing::info!(task_id = %task_id, "Task cancelled via $cancel message — signalling VM");
+            task_cancelled.store(true, Ordering::Release);
             vm_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
             let cancellation = task_cancellation_json("Task cancelled via $cancel message", None);
             let link_run_id = ensure_run.await.then_some(&run_id);

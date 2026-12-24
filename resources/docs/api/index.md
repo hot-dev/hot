@@ -1140,6 +1140,32 @@ using the task's `run_id`, or follow the task with the task endpoints.
 GET /v1/runs/{run_id}
 ```
 
+#### Cancel Run
+
+```http
+POST /v1/runs/{run_id}/cancel
+```
+
+```json
+{"reason": "Started by mistake"}
+```
+
+Asks for a run to stop. The body and its `reason` are optional. The credential
+needs `run:<run_id>` with `update`.
+
+Returns `202 Accepted` with the run as it is now. Its worker sees the request
+within about a second and stops the run at the next step of its code, or cuts
+off what it is waiting for. The run then ends as `cancelled`, and its `result`
+has the reason. A run that is `pending_retry` is cancelled at once and not
+tried again. A run that finishes first keeps its own result.
+
+For the run of a task, this cancels the task, as
+[`::hot::task/cancel`](/docs/tasks) does. The `reason` isn't kept then.
+
+Cancelling a run doesn't undo what it already did, and doesn't stop tasks or
+events it started. A run that has already ended answers `409` with
+`run_not_active`.
+
 #### Subscribe to Run
 
 ```http

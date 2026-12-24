@@ -101,6 +101,7 @@ pub(crate) fn authorize(
         ("/v1/runs/{run_id}" | "/v1/runs/{run_id}/subscribe", "GET") => {
             (format!("run:{}", param("run_id")?), "read")
         }
+        ("/v1/runs/{run_id}/cancel", "POST") => (format!("run:{}", param("run_id")?), "update"),
         ("/v1/runs/{run_id}/calls", "DELETE") => (format!("call:{}/*", param("run_id")?), "delete"),
         // A stream's or environment's calls span runs the request does not name.
         ("/v1/streams/{stream_id}/calls" | "/v1/env/calls", "DELETE") => {
@@ -249,6 +250,7 @@ mod tests {
             (Method::PATCH, "/v1/projects/{project_id_or_slug}"),
             (Method::GET, "/v1/runs"),
             (Method::DELETE, "/v1/runs/{run_id}/calls"),
+            (Method::POST, "/v1/runs/{run_id}/cancel"),
             (Method::GET, "/v1/projects/{project_id_or_slug}/context"),
         ] {
             assert_eq!(
@@ -296,6 +298,7 @@ mod tests {
             (Method::POST, "/v1/domains/{domain_id}/verify"),
             (Method::GET, "/v1/runs/{run_id}/subscribe"),
             (Method::DELETE, "/v1/runs/{run_id}/calls"),
+            (Method::POST, "/v1/runs/{run_id}/cancel"),
             (Method::DELETE, "/v1/streams/{stream_id}/calls"),
             (Method::DELETE, "/v1/env/calls"),
         ] {
