@@ -154,10 +154,12 @@ pub fn get(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
 /// individually masked in call logs.
 ///
 /// The top-level container's own hash is also recorded for completeness.
+///
+/// `null`, `true`, "", `[]` and `{}` hold no secret and are in most records (a
+/// call without arguments records `[]`). Masking them because a secret Map has
+/// them only hides ordinary values.
 pub fn hash_secret_value_recursive(value: &Val, hashes: &mut ahash::AHashSet<u64>) {
-    // `true`, `null` and "" are in every record, and hold no secret: masking
-    // them because a secret Map has them only hides ordinary values.
-    if matches!(value, Val::Null | Val::Bool(_)) || matches!(value, Val::Str(s) if s.is_empty()) {
+    if !crate::lang::masking::holds_credential(value) {
         return;
     }
 

@@ -2672,6 +2672,39 @@ mod tests {
         assert!(args.contains("Bearer <secret>"), "{args}");
     }
 
+    /// Marking an empty value, as code does with options it wasn't given, hides
+    /// nothing else in the run's records.
+    #[tokio::test]
+    async fn records_keep_empty_values_after_one_is_marked_secret() {
+        let db = crate::db::test_db().await;
+        let emitter = DatabaseEngineEventEmitter::new_with_pool(db.clone());
+        let execution_context = persisted_execution_context(&db).await;
+        emitter.emit(EngineEvent::run_start(&execution_context));
+        for marked in [
+            crate::val!([]),
+            crate::val!({}),
+            crate::val!({"cookies": [], "key": LATE_SECRET}),
+        ] {
+            execution_context.secret_values.register(&marked);
+        }
+
+        let no_args = record_one_call(&emitter, &execution_context, vec![]).await;
+        let empty_args = record_one_call(
+            &emitter,
+            &execution_context,
+            vec![crate::val!({"unread": [], "none": {}, "key": LATE_SECRET})],
+        )
+        .await;
+        emitter.emit(EngineEvent::run_stop(&execution_context, Val::Null));
+        emitter.shutdown().await.unwrap();
+
+        assert_eq!(stored_args(&db, no_args).await, "[]");
+        assert_eq!(
+            stored_args(&db, empty_args).await,
+            r#"[{"unread":[],"none":{},"key":"<secret>"}]"#
+        );
+    }
+
     /// A call that stops after the secret was registered masks its args as it
     /// stops, even when no flush came between.
     #[tokio::test(flavor = "multi_thread")]
