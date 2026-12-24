@@ -115,6 +115,10 @@ impl SecretValues {
     /// Mask a credential a native has just made, like a signature. No earlier
     /// record can hold it, so nothing already written needs masking again.
     pub fn register_minted(&self, value: &Val) {
+        // Empty Bytes are "" in every encoding.
+        if !holds_credential(value) {
+            return;
+        }
         let mut forms = vec![value.clone()];
         if let Val::Bytes(bytes) = value {
             forms.push(Val::from(hex::encode(bytes.as_slice())));
@@ -519,9 +523,10 @@ fn field_words(name: &str) -> Vec<String> {
     words
 }
 
-/// Whether the mask replaces a credential field holding `value`. `null`,
-/// `true` and empty values say a credential isn't there; they don't hold one.
-fn holds_credential(value: &Val) -> bool {
+/// Whether `value` can hold a credential, in a field named like one or marked
+/// as secret. `null`, `true` and empty values say a credential isn't there;
+/// they don't hold one.
+pub(crate) fn holds_credential(value: &Val) -> bool {
     match value {
         Val::Null | Val::Bool(_) => false,
         Val::Str(text) => !text.is_empty(),
@@ -635,7 +640,8 @@ fn redact_text_field(captures: &Captures<'_>) -> String {
         let bare = captures
             .name("bare")
             .map_or("", |bare| bare.as_str().trim());
-        if matches!(bare, "null" | "true" | "false" | "") {
+        // `...` is where a help message says to put one: `{api-key: ...}`.
+        if matches!(bare, "null" | "true" | "false" | "" | "...") {
             return captures[0].to_string();
         }
         MASK.to_string()
@@ -1078,6 +1084,55 @@ mod tests {
         assert_eq!(mask.mask_val(Val::from("")), Val::from(""));
     }
 
+    /// A call without arguments records `[]`, so masking it would hide the args
+    /// of every such call in the run.
+    #[test]
+    fn empty_containers_register_nothing() {
+        let empties = || [val!([]), val!({}), Val::bytes(Vec::new())];
+        let registry = SecretValues::default();
+        for empty in empties() {
+            registry.register(&empty);
+            registry.register_exact(&empty);
+            registry.register_minted(&empty);
+            registry.register_key(&empty);
+        }
+        assert!(is_empty(&registry));
+
+        // Nor from inside a value that does hold a secret.
+        let secret =
+            val!({"cookies": [], "headers": {}, "body": (Val::bytes(Vec::new())), "key": PLAIN});
+        let registry = SecretValues::default();
+        registry.register(&secret);
+        let hashes = AHashSet::new();
+        let mask = RecordMask::new(&registry, &hashes);
+        for empty in empties() {
+            assert_eq!(mask.mask_val(empty.clone()), empty);
+        }
+        assert_eq!(
+            mask.mask_val(val!({"unread": [], "none": {}, "zero": 0})),
+            val!({"unread": [], "none": {}, "zero": 0})
+        );
+        assert_eq!(mask.mask_val(secret), Val::from(MASK));
+        assert_eq!(mask.mask_val(val!([PLAIN])), val!([MASK]));
+    }
+
+    /// The hashes of a webhook's credentials reach the worker without the
+    /// values, and are matched the same way.
+    #[test]
+    fn empty_containers_have_no_secret_hash() {
+        let mut hashes = AHashSet::new();
+        crate::lang::hot::ctx::hash_secret_value_recursive(
+            &val!({"scopes": [], "claims": {}, "short": ["abc"]}),
+            &mut hashes,
+        );
+        let registry = SecretValues::default();
+        let mask = RecordMask::new(&registry, &hashes);
+        assert_eq!(mask.mask_val(val!([])), val!([]));
+        assert_eq!(mask.mask_val(val!({})), val!({}));
+        assert_eq!(mask.mask_val(val!(["abc"])), Val::from(MASK));
+        assert_eq!(mask.mask_val(Val::from("abc")), Val::from(MASK));
+    }
+
     #[test]
     fn exact_registration_matches_only_the_whole_value() {
         let registry = SecretValues::default();
@@ -1301,6 +1356,8 @@ mod tests {
                 "Authorization: <secret>\r\nAccept: */*",
             ),
             ("Cookie: a=1; b=2", "Cookie: <secret>"),
+            // Only `...` alone stands for a value.
+            ("pass {api-key: ...abc}", "pass {api-key: <secret>}"),
             (
                 "postgres://user:pa55@db.example.com/x",
                 "postgres://user:<secret>@db.example.com/x",
@@ -1317,6 +1374,8 @@ mod tests {
             "the password is required",
             "token=kept&page=2",
             "password: null",
+            "Set api.key, or pass {api-key: ...} in the call's opts.",
+            "pass {domain: ..., api-key: ...}",
             "https://example.com/users/bob@example.com",
             "see the cookie policy",
             "input_tokens: 512",
