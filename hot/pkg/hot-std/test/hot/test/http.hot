@@ -30,3 +30,13 @@ fn () {
     assert-eq("", ::hot::http/raw-body({}), "empty string when neither present")
     assert-eq("", ::hot::http/raw-body({body-raw: null}), "null body-raw treated as absent")
 }
+
+// --- follow-redirects ---
+
+test-follow-redirects-is-optional
+meta ["test"]
+fn () {
+    asked {method: "POST", url: "https://example.com/token"}
+    assert-eq(null, ::hot::http/HttpRequest(asked).follow-redirects, "null follows them")
+    assert-eq(false, ::hot::http/HttpRequest({...asked, follow-redirects: false}).follow-redirects)
+}

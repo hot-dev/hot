@@ -24,21 +24,34 @@ enum TimeLimit {
     Idle(Duration),
 }
 
-/// What bounds a streaming response.
+/// What bounds a streaming response, and whether its request may be redirected.
 #[derive(Clone, Copy)]
-struct StreamLimits {
+struct StreamOptions {
     max_response_bytes: usize,
     idle_timeout: Duration,
+    follow_redirects: bool,
 }
 
 fn err_val(msg: String) -> Val {
     Val::err(Val::from(msg))
 }
 
+/// A request's `follow-redirects`: redirects are followed unless it is false.
+fn follow_redirects(request: &ValIndexMap, fn_name: &str) -> Result<bool, Val> {
+    match request.get(&Val::from("follow-redirects")) {
+        None | Some(Val::Null) => Ok(true),
+        Some(Val::Bool(follow)) => Ok(*follow),
+        Some(_) => Err(err_val(format!(
+            "{fn_name}: follow-redirects must be true or false"
+        ))),
+    }
+}
+
 /// Make an HTTP request.
 ///
 /// Accepts either:
-/// - 1 arg: a Map/HttpRequest with `method`, `url`, and optionally `headers`, `body`
+/// - 1 arg: a Map/HttpRequest with `method`, `url`, and optionally `headers`,
+///   `body`, `follow-redirects`
 /// - 4 args: positional (method, url, headers, body)
 pub fn request(args: &[Val]) -> HotResult<Val> {
     request_with_policy(
@@ -67,6 +80,7 @@ fn request_with_policy(
     max_response_bytes: usize,
 ) -> HotResult<Val> {
     let (method, url, headers, body);
+    let mut follow = true;
 
     if args.len() == 1 {
         // Single arg: expect a Map (possibly typed as HttpRequest).
@@ -117,6 +131,11 @@ fn request_with_policy(
             Some(val) if !matches!(val, Val::Null) => val.clone(),
             _ => Val::from(""),
         };
+
+        follow = match follow_redirects(map, "::hot::http/request") {
+            Ok(follow) => follow,
+            Err(error) => return HotResult::Err(error),
+        };
     } else if args.len() == 4 {
         // Positional: (method, url, headers, body)
         method = match &args[0] {
@@ -156,7 +175,16 @@ fn request_with_policy(
     // Bridge sync→async. Since VM execution runs in spawn_blocking context,
     // we use Handle::block_on directly (block_in_place panics from spawn_blocking).
     super::native_io::block_on_hot("::hot::http/request", async {
-        make_http_request(&method, &url, &headers, &body, policy, max_response_bytes).await
+        make_http_request(
+            &method,
+            &url,
+            &headers,
+            &body,
+            policy,
+            max_response_bytes,
+            follow,
+        )
+        .await
     })
 }
 
@@ -227,6 +255,7 @@ async fn send_with_redirect_validation(
     body: &Val,
     policy: DestinationPolicy,
     time_limit: TimeLimit,
+    follow_redirects: bool,
 ) -> Result<reqwest::Response, Val> {
     let mut method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
         .map_err(|_| err_val(format!("::hot::http/request: unsupported method: {method}")))?;
@@ -312,7 +341,8 @@ async fn send_with_redirect_validation(
         // A 3xx without a `Location` is a final response, not a redirect:
         // `304 Not Modified`, or `308 Resume Incomplete` from resumable
         // upload APIs (Google Drive), which carries `Range` instead.
-        if !response.status().is_redirection()
+        if !follow_redirects
+            || !response.status().is_redirection()
             || !response.headers().contains_key(reqwest::header::LOCATION)
         {
             return Ok(response);
@@ -358,13 +388,23 @@ async fn make_http_request(
     body: &Val,
     policy: DestinationPolicy,
     max_response_bytes: usize,
+    follow_redirects: bool,
 ) -> HotResult<Val> {
     let time_limit = TimeLimit::Total(REQUEST_TIMEOUT);
-    let response =
-        match send_with_redirect_validation(method, url, headers, body, policy, time_limit).await {
-            Ok(response) => response,
-            Err(error) => return HotResult::Err(error),
-        };
+    let response = match send_with_redirect_validation(
+        method,
+        url,
+        headers,
+        body,
+        policy,
+        time_limit,
+        follow_redirects,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return HotResult::Err(error),
+    };
 
     // Build response object
     let status = response.status().as_u16() as i64;
@@ -850,6 +890,7 @@ fn request_stream_with_policy(
     max_response_bytes: usize,
 ) -> HotResult<Val> {
     let (method, url, headers, body, format);
+    let mut follow = true;
 
     if args.len() <= 2 {
         // 1-2 args: Map/HttpRequest [, format]
@@ -905,6 +946,11 @@ fn request_stream_with_policy(
         body = match map.get(&Val::from("body")) {
             Some(val) if !matches!(val, Val::Null) => val.clone(),
             _ => Val::from(""),
+        };
+
+        follow = match follow_redirects(map, "::hot::http/request-stream") {
+            Ok(follow) => follow,
+            Err(error) => return HotResult::Err(error),
         };
 
         format = if args.len() > 1 {
@@ -970,9 +1016,10 @@ fn request_stream_with_policy(
             &body,
             &format,
             policy,
-            StreamLimits {
+            StreamOptions {
                 max_response_bytes,
                 idle_timeout: STREAM_IDLE_TIMEOUT,
+                follow_redirects: follow,
             },
         )
         .await
@@ -986,19 +1033,29 @@ async fn make_streaming_request(
     body: &Val,
     format: &str,
     policy: DestinationPolicy,
-    limits: StreamLimits,
+    options: StreamOptions,
 ) -> HotResult<Val> {
-    let StreamLimits {
+    let StreamOptions {
         max_response_bytes,
         idle_timeout,
-    } = limits;
+        follow_redirects,
+    } = options;
     // A stream gets no total: a model's reply can outrun any, with bytes still coming.
     let time_limit = TimeLimit::Idle(idle_timeout);
-    let response =
-        match send_with_redirect_validation(method, url, headers, body, policy, time_limit).await {
-            Ok(response) => response,
-            Err(error) => return HotResult::Err(error),
-        };
+    let response = match send_with_redirect_validation(
+        method,
+        url,
+        headers,
+        body,
+        policy,
+        time_limit,
+        follow_redirects,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return HotResult::Err(error),
+    };
     if response
         .content_length()
         .is_some_and(|length| length > max_response_bytes as u64)
@@ -1191,9 +1248,10 @@ mod tests {
             &Val::from(""),
             format,
             DestinationPolicy::AllowPrivate,
-            StreamLimits {
+            StreamOptions {
                 max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
                 idle_timeout,
+                follow_redirects: true,
             },
         )
         .await
@@ -1319,6 +1377,7 @@ mod tests {
             &Val::Null,
             DestinationPolicy::AllowPrivate,
             4,
+            true,
         )
         .await;
         assert!(matches!(result, HotResult::Err(_)));
@@ -1347,6 +1406,7 @@ mod tests {
                 &Val::from("chunk"),
                 DestinationPolicy::AllowPrivate,
                 DEFAULT_MAX_RESPONSE_BYTES,
+                true,
             )
             .await,
         );
@@ -1375,11 +1435,89 @@ mod tests {
                 &Val::Null,
                 DestinationPolicy::AllowPrivate,
                 DEFAULT_MAX_RESPONSE_BYTES,
+                true,
             )
             .await,
         );
         assert_eq!(response.get("status"), Some(Val::Int(200)));
         assert_eq!(response.get("body"), Some(Val::from("moved here")));
+    }
+
+    /// A request map for `url`, whose server redirects it with its body.
+    fn redirected_request(url: &str, follow: Option<Val>) -> Val {
+        let mut request = ValIndexMap::default();
+        request.insert(Val::from("method"), Val::from("POST"));
+        request.insert(Val::from("url"), Val::from(url));
+        request.insert(Val::from("body"), Val::from("secret"));
+        if let Some(follow) = follow {
+            request.insert(Val::from("follow-redirects"), follow);
+        }
+        Val::map(request)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_can_refuse_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let elsewhere = start_mock_server(Router::new().route(
+            "/",
+            axum::routing::post(move |body: String| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move { body }
+            }),
+        ))
+        .await;
+        let location = format!("{elsewhere}/");
+        let target = location.clone();
+        let url = start_mock_server(Router::new().route(
+            "/",
+            axum::routing::post(move || async move {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, target)],
+                    "moved",
+                )
+            }),
+        ))
+        .await;
+
+        tokio::task::spawn_blocking(move || {
+            let refuse = || redirected_request(&url, Some(Val::Bool(false)));
+            for response in [
+                unwrap_result(request(&[refuse()])),
+                unwrap_result(request_stream(&[refuse()])),
+            ] {
+                assert_eq!(response.get("status"), Some(Val::Int(307)));
+                let headers = response.get("headers").unwrap();
+                assert_eq!(headers.get("location"), Some(Val::from(location.as_str())));
+            }
+            assert_eq!(
+                received.load(Ordering::SeqCst),
+                0,
+                "the body went nowhere else"
+            );
+
+            for follow in [None, Some(Val::Null), Some(Val::Bool(true))] {
+                let response = unwrap_result(request(&[redirected_request(&url, follow)]));
+                assert_eq!(response.get("body"), Some(Val::from("secret")));
+            }
+            assert_eq!(received.load(Ordering::SeqCst), 3);
+
+            // A typo must not send the body on.
+            for result in [
+                request(&[redirected_request(&url, Some(Val::from("false")))]),
+                request_stream(&[redirected_request(&url, Some(Val::from("false")))]),
+            ] {
+                let HotResult::Err(error) = result else {
+                    panic!("follow-redirects must be a Bool: {result:?}");
+                };
+                assert!(error.to_string().contains("follow-redirects"), "{error}");
+            }
+            assert_eq!(received.load(Ordering::SeqCst), 3);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1409,6 +1547,7 @@ mod tests {
                 &Val::Null,
                 DestinationPolicy::AllowPrivate,
                 DEFAULT_MAX_RESPONSE_BYTES,
+                true,
             )
             .await,
         );
@@ -1428,6 +1567,7 @@ mod tests {
             &Val::Null,
             DestinationPolicy::PublicOnly,
             DEFAULT_MAX_RESPONSE_BYTES,
+            true,
         )
         .await;
         let HotResult::Err(error) = result else {
@@ -1447,6 +1587,7 @@ mod tests {
                 &Val::Null,
                 DestinationPolicy::AllowPrivate,
                 DEFAULT_MAX_RESPONSE_BYTES,
+                true,
             ));
         let HotResult::Err(error) = result else {
             panic!("TRACE must be refused: {result:?}");
@@ -1467,6 +1608,7 @@ mod tests {
             &Val::Null,
             DestinationPolicy::AllowPrivate,
             DEFAULT_MAX_RESPONSE_BYTES,
+            true,
         )
         .await;
         let HotResult::Ok(Val::Map(response)) = result else {
@@ -1522,6 +1664,7 @@ mod tests {
             &Val::Null,
             policy.clone(),
             DEFAULT_MAX_RESPONSE_BYTES,
+            true,
         )
         .await;
         let HotResult::Ok(response) = result else {
@@ -1539,6 +1682,7 @@ mod tests {
             &Val::Null,
             policy,
             DEFAULT_MAX_RESPONSE_BYTES,
+            true,
         )
         .await;
         assert!(matches!(result, HotResult::Err(_)));
@@ -1555,6 +1699,7 @@ mod tests {
             &Val::Null,
             DestinationPolicy::PublicOnly,
             DEFAULT_MAX_RESPONSE_BYTES,
+            true,
         )
         .await;
         assert!(matches!(result, HotResult::Err(_)));

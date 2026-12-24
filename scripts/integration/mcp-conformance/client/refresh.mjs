@@ -11,7 +11,8 @@ import { createServer } from 'node:http';
 const access = new Map(), refresh = new Map(), codes = new Map();
 // delay: before a token answer. failure: its status. hidden: only a 401 says
 // where the metadata is. most: the scopes that are given, whatever is asked.
-const state = { delay: 0, failure: null, hidden: false, most: null };
+// moved: the new address of a path, for a 307.
+const state = { delay: 0, failure: null, hidden: false, most: null, moved: null };
 const errors = { 400: 'invalid_grant', 401: 'invalid_client', 503: 'server_error' };
 let log = [], base;
 
@@ -37,7 +38,13 @@ const server = createServer(async (request, reply) => {
     reply.writeHead(status, { 'content-type': 'application/json', ...headers });
     reply.end(JSON.stringify(value));
   };
+  const moved = state.moved?.[url.pathname];
+  if (moved) {
+    log.push(`redirect ${url.pathname}`);
+    return json(307, {}, { location: moved });
+  }
   switch (url.pathname) {
+    case '/elsewhere': log.push('elsewhere'); return json(200, {});
     case '/log': { const seen = log; log = []; return json(200, seen); }
     case '/set': {
       const { revoke, ...changes } = JSON.parse(text);
