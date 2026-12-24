@@ -1,0 +1,26 @@
+# Checks of the MCP 2025-11-25 server suite that Hot does not pass, and why. The run
+# fails when anything else fails, and when one of these starts to pass.
+server:
+  # Hot serves tools. It has no resources, prompts, completion or log levels.
+  - completion-complete
+  - prompts-get-embedded-resource
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-with-image
+  - prompts-list
+  - resources-list
+  - resources-read-binary
+  - resources-read-text
+  - resources-templates-read
+  - resources-subscribe
+  - resources-unsubscribe
+  - logging-set-level
+  - tools-call-with-logging
+  # A server asks the client for input over a session here. Hot has no sessions:
+  # its tools ask with input-required results, from version 2026-07-28.
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  - server-sse-multiple-streams
+  - server-sse-polling
+  - tools-call-elicitation
+  - tools-call-sampling

@@ -1,0 +1,370 @@
+::conformance ns
+
+// The tools that the MCP conformance suite calls by name. What each one must
+// do is defined by the suite's scenarios; see README.md for the version.
+
+::ctx ::hot::ctx
+
+png-1x1 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+wav-silence "UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAAAAAAAAAAA=="
+
+// A fixture secret: it only shows how a tool can protect its requestState.
+state-key "mcp-conformance-fixture"
+
+mcp-request fn (): Map {
+    ::ctx/get("hot.request").mcp
+}
+
+// The accepted form content of one input response, or null.
+form-content fn (key: Str): Any {
+    response get(or(mcp-request().input-responses, {}), key, {})
+    if(eq(get(response, "action", null), "accept"), get(response, "content", null), null)
+}
+
+input-response fn (key: Str): Any {
+    get(or(mcp-request().input-responses, {}), key, null)
+}
+
+ask-form fn (message: Str, field: Str, field-type: Str): Map {
+    {
+        method: "elicitation/create",
+        params: {
+            mode: "form",
+            message: message,
+            requestedSchema: {
+                type: "object",
+                properties: assoc({}, field, {type: field-type}),
+                required: [field],
+            },
+        },
+    }
+}
+
+ask-model fn (prompt: Str, max-tokens: Int): Map {
+    {
+        method: "sampling/createMessage",
+        params: {
+            messages: [{role: "user", content: {type: "text", text: prompt}}],
+            maxTokens: max-tokens,
+        },
+    }
+}
+
+ask-roots {method: "roots/list"}
+
+input-required fn
+(requests: Map): Map {
+    {resultType: "input_required", inputRequests: requests}
+},
+(requests: Map, state: Map): Map {
+    body to-json(state)
+    {
+        resultType: "input_required",
+        inputRequests: requests,
+        requestState: `${hmac-sha256(state-key, body)}.${body}`,
+    }
+}
+
+// The state a client sent back, or null when it sent none. Fails when the
+// state is not one this server issued.
+verified-state fn (): Any {
+    state mcp-request().request-state
+    cond {
+        is-null(state) => { null }
+        => {
+            body slice(state, 65)
+            if(eq(slice(state, 0, 64), hmac-sha256(state-key, body)),
+                from-json(body),
+                fail("requestState failed integrity verification"))
+        }
+    }
+}
+
+simple-text
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_simple_text", description: "Returns text"}
+}
+fn (): Map {
+    {type: "text", text: "This is a simple text response for testing."}
+}
+
+image-content
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_image_content", description: "Returns an image"}
+}
+fn (): Map {
+    {type: "image", data: png-1x1, mimeType: "image/png"}
+}
+
+audio-content
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_audio_content", description: "Returns audio"}
+}
+fn (): Map {
+    {type: "audio", data: wav-silence, mimeType: "audio/wav"}
+}
+
+embedded-resource
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_embedded_resource", description: "Returns an embedded resource"}
+}
+fn (): Map {
+    {
+        type: "resource",
+        resource: {
+            uri: "test://embedded-resource",
+            mimeType: "text/plain",
+            text: "This is an embedded resource content.",
+        },
+    }
+}
+
+multiple-content-types
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_multiple_content_types", description: "Returns text, an image and a resource"}
+}
+fn (): Vec {
+    [
+        {type: "text", text: "Multiple content types test:"},
+        {type: "image", data: png-1x1, mimeType: "image/png"},
+        {
+            type: "resource",
+            resource: {
+                uri: "test://mixed-content-resource",
+                mimeType: "application/json",
+                text: to-json({test: "data", value: 123}),
+            },
+        },
+    ]
+}
+
+tool-with-logging
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_tool_with_logging", description: "Emits stream data while it runs"}
+}
+fn (): Map {
+    data("log", "Tool execution started")
+    data("log", "Tool processing data")
+    data("log", "Tool execution completed")
+    {type: "text", text: "Tool with logging executed successfully"}
+}
+
+logging-tool
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_logging_tool", description: "Emits stream data the client did not ask to log"}
+}
+fn (): Map {
+    data("log", "test_logging_tool ran")
+    {type: "text", text: "logged"}
+}
+
+tool-with-progress
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_tool_with_progress", description: "Reports progress"}
+}
+fn (): Map {
+    data("progress", {progress: 0, total: 100, message: "Completed step 0 of 100"})
+    data("progress", {progress: 50, total: 100, message: "Completed step 50 of 100"})
+    data("progress", {progress: 100, total: 100, message: "Completed step 100 of 100"})
+    {type: "text", text: "done"}
+}
+
+error-handling
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_error_handling", description: "Always fails"}
+}
+fn (): Any {
+    fail("This tool intentionally returns an error for testing")
+}
+
+x-mcp-header
+meta {
+    mcp: {
+        service: "conformance",
+        auth: "none",
+        name: "test_x_mcp_header",
+        description: "Mirrors an argument into a header",
+        input-schema: {
+            type: "object",
+            properties: {
+                region: {type: "string", "x-mcp-header": "Region"},
+                level: {type: "integer"},
+            },
+        },
+    }
+}
+fn (region: Str?, level: Int?): Map {
+    {type: "text", text: `region=${or(region, "<none>")}`}
+}
+
+json-schema-2020-12
+meta {
+    mcp: {
+        service: "conformance",
+        auth: "none",
+        name: "json_schema_2020_12_tool",
+        description: "Advertises JSON Schema 2020-12 keywords",
+        input-schema: {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "address": {
+                    "$anchor": "addressDef",
+                    "type": "object",
+                    "properties": {
+                        "street": {"type": "string"},
+                        "city": {"type": "string"},
+                    },
+                },
+            },
+            "properties": {
+                "name": {"type": "string"},
+                "address": {"$ref": "#/$defs/address"},
+                "contactMethod": {"type": "string", "enum": ["phone", "email"]},
+                "phone": {"type": "string"},
+                "email": {"type": "string"},
+            },
+            "allOf": [{"anyOf": [{"required": ["phone"]}, {"required": ["email"]}]}],
+            "if": {
+                "properties": {"contactMethod": {"const": "phone"}},
+                "required": ["contactMethod"],
+            },
+            "then": {"required": ["phone"]},
+            "else": {"required": ["email"]},
+            "additionalProperties": false,
+        },
+    }
+}
+fn (name: Str?, address: Map?, contact-method: Str?, phone: Str?, email: Str?): Map {
+    {type: "text", text: `Contact: ${or(phone, email)}`}
+}
+
+missing-capability
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_missing_capability", description: "Needs the sampling capability"}
+}
+fn (): Map {
+    if(is-null(input-response("llm_answer")),
+        input-required({llm_answer: ask-model("Reply with the single word: pong", 16)}),
+        {type: "text", text: "sampling round-trip complete"})
+}
+
+streaming-elicitation
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_streaming_elicitation", description: "Streams a plain result"}
+}
+fn (): Map {
+    {type: "text", text: "no requests on this stream"}
+}
+
+elicitation-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_elicitation", description: "Asks for a name"}
+}
+fn (): Map {
+    name get(or(form-content("user_name"), {}), "name", null)
+    if(is-str(name),
+        {type: "text", text: `Hello, ${name}!`},
+        input-required({user_name: ask-form("What is your name?", "name", "string")}))
+}
+
+sampling-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_sampling", description: "Asks for a completion"}
+}
+fn (): Map {
+    answer input-response("capital_question")
+    if(is-null(answer),
+        input-required({capital_question: ask-model("What is the capital of France?", 100)}),
+        {type: "text", text: `Sampling response: ${to-json(answer)}`})
+}
+
+roots-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_list_roots", description: "Asks for the client's roots"}
+}
+fn (): Map {
+    answer input-response("client_roots")
+    if(is-null(answer),
+        input-required({client_roots: ask-roots}),
+        {type: "text", text: `Client roots: ${to-json(answer.roots)}`})
+}
+
+request-state-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_request_state", description: "Round-trips signed state"}
+}
+fn (): Map {
+    state verified-state()
+    if(or(is-null(state), is-null(form-content("confirm"))),
+        input-required({confirm: ask-form("Please confirm", "ok", "boolean")}, {tool: "request_state"}),
+        {type: "text", text: "state-ok: requestState verified and confirmation received"})
+}
+
+multiple-inputs-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_multiple_inputs", description: "Asks for three kinds of input at once"}
+}
+fn (): Map {
+    name form-content("user_name")
+    greeting input-response("greeting")
+    roots input-response("client_roots")
+    if(or(is-null(name), is-null(greeting), is-null(roots)),
+        input-required({
+            user_name: ask-form("What is your name?", "name", "string"),
+            greeting: ask-model("Generate a greeting", 50),
+            client_roots: ask-roots,
+        }, {tool: "multiple_inputs"}),
+        {type: "text", text: `Hello ${name.name}, ${length(roots.roots)} root(s) visible`})
+}
+
+multi-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_multi_round", description: "Asks twice, with state that changes"}
+}
+fn (): Map {
+    state or(verified-state(), {round: 0})
+    cond {
+        eq(state.round, 0) => {
+            input-required({step1: ask-form("Step 1: What is your name?", "name", "string")}, {round: 1})
+        }
+
+        eq(state.round, 1) => {
+            name get(or(form-content("step1"), {}), "name", "unknown")
+            input-required({step2: ask-form("Step 2: What is your favorite color?", "color", "string")},
+                {round: 2, name: name})
+        }
+        => {
+            color get(or(form-content("step2"), {}), "color", "unknown")
+            {type: "text", text: `Multi-round complete: ${state.name} likes ${color}`}
+        }
+    }
+}
+
+tampered-state-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_tampered_state", description: "Rejects state it did not sign"}
+}
+fn (): Map {
+    state verified-state()
+    if(or(is-null(state), is-null(form-content("confirm"))),
+        input-required({confirm: ask-form("Please confirm", "ok", "boolean")}, {tool: "tampered_state"}),
+        {type: "text", text: "integrity-ok: requestState verified"})
+}
+
+capabilities-round
+meta {
+    mcp: {service: "conformance", auth: "none", name: "test_input_required_result_capabilities", description: "Asks only for input the client can give"}
+}
+fn (): Map {
+    request mcp-request()
+    declared or(request.client-capabilities, {})
+    requests merge(
+        merge(
+            if(is-null(get(declared, "elicitation", null)), {}, {user_name: ask-form("What is your name?", "name", "string")}),
+            if(is-null(get(declared, "sampling", null)), {}, {greeting: ask-model("Generate a short greeting", 50)})),
+        if(is-null(get(declared, "roots", null)), {}, {client_roots: ask-roots}))
+    if(or(not(is-null(request.input-responses)), is-empty(requests)),
+        {type: "text", text: "No further input needed"},
+        input-required(requests))
+}

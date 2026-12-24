@@ -669,14 +669,20 @@ pub async fn handler() -> &'static str {
 /// Give `/v1` errors that carry no JSON body the documented error envelope:
 /// bare statuses (authentication, 404 for unknown routes, 405) and the plain
 /// text that axum's extractor rejections send (400, 413, 415, 422). Webhook
-/// and MCP responses are left alone; webhook handlers write their own.
+/// and MCP bodies are left alone; webhook handlers write their own. Every 401
+/// from `/v1` and MCP also gets the challenge HTTP requires.
 async fn error_envelope_middleware(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> axum::response::Response {
     use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
     let api = request.uri().path().starts_with("/v1/");
-    let response = next.run(request).await;
+    let mcp = request.uri().path().starts_with("/mcp/");
+    let sent_credential = crate::auth::bearer_token(request.headers()).is_some();
+    let mut response = next.run(request).await;
+    if api || mcp {
+        response = crate::auth::challenge_unauthorized(response, sent_credential);
+    }
     let status = response.status();
     if !api || !(status.is_client_error() || status.is_server_error()) {
         return response;
