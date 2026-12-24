@@ -42,6 +42,12 @@ FROM rust:1.100.0-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y musl-tools && rm -rf /var/lib/apt/lists/*
 
+WORKDIR /workspace
+
+# Build with the toolchain rust-toolchain.toml pins, also when the base image
+# is an older release.
+COPY rust-toolchain.toml ./
+
 # Detect native architecture and add the corresponding musl target.
 RUN ARCH=$(uname -m) && \
     if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then \
@@ -54,8 +60,6 @@ RUN ARCH=$(uname -m) && \
 
 ENV CARGO_INCREMENTAL=0 \
     CARGO_NET_RETRY=2
-
-WORKDIR /workspace
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/hotbox ./crates/hotbox/
