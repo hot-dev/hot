@@ -1,6 +1,5 @@
 # Multi-stage build for Windows targets using cross-compilation
-# Pin the Debian release (12, bookworm) so the builder's glibc does not change.
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS builder
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 # Install mingw-w64 and build dependencies for Windows cross-compilation
 RUN apt-get update && apt-get install -y --no-install-recommends \

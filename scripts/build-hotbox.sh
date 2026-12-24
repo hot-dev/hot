@@ -38,7 +38,7 @@ DOCKER_BUILDKIT=1 docker build --progress=plain \
     --output "type=local,dest=target/hotbox-build" \
     . <<'DOCKERFILE'
 # syntax=docker/dockerfile:1.4
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS builder
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
