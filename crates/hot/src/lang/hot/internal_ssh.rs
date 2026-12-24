@@ -408,10 +408,9 @@ fn connect_inner(vm: &mut VirtualMachine, options: &Val) -> Result<(Arc<Connecti
             .await
             .map_err(|e| e.to_string())?;
         socket.set_nodelay(true).map_err(|e| e.to_string())?;
-        let mut config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(300)),
-            ..Default::default()
-        };
+        let mut config = client::Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(300));
+        config.preferred.kex = Cow::Owned(key_exchanges());
         if let Some(algorithms) = algorithms {
             config.preferred.key = Cow::Owned(algorithms);
         }
@@ -482,6 +481,29 @@ pub fn connect(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
             connect_inner(vm, &args[0]).map(|(_, v)| v)
         })(),
     )
+}
+
+/// russh's key exchanges, with the larger Diffie-Hellman groups it leaves out
+/// to spare servers their cost. A client can still meet a server that accepts
+/// nothing else. They go ahead of group 14, the weakest of the family.
+fn key_exchanges() -> Vec<russh::kex::Name> {
+    use russh::kex;
+
+    let mut names = russh::Preferred::DEFAULT.kex.into_owned();
+    let group14 = names
+        .iter()
+        .position(|name| *name == kex::DH_G14_SHA256)
+        .unwrap_or(names.len());
+    names.splice(
+        group14..group14,
+        [
+            kex::DH_G18_SHA512,
+            kex::DH_G17_SHA512,
+            kex::DH_G16_SHA512,
+            kex::DH_G15_SHA512,
+        ],
+    );
+    names
 }
 
 async fn subsystem(
@@ -1050,8 +1072,13 @@ mod tests {
             ]
         );
 
-        let kex: Vec<&str> = preferred.kex.iter().map(AsRef::as_ref).collect();
-        for name in [
+        let kex = super::key_exchanges();
+        let kex: Vec<&str> = kex
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|name| !name.starts_with("ext-info-") && !name.starts_with("kex-strict-"))
+            .collect();
+        let expected = [
             "mlkem768x25519-sha256",
             "curve25519-sha256",
             "curve25519-sha256@libssh.org",
@@ -1061,9 +1088,10 @@ mod tests {
             "diffie-hellman-group16-sha512",
             "diffie-hellman-group15-sha512",
             "diffie-hellman-group14-sha256",
-        ] {
-            assert!(kex.contains(&name), "{name} is missing from {kex:?}");
-        }
+        ];
+        // Each name once: a russh that offers the larger groups itself again
+        // makes `key_exchanges` unnecessary.
+        assert_eq!(kex, expected);
 
         let keys: Vec<String> = preferred.key.iter().map(ToString::to_string).collect();
         assert_eq!(
