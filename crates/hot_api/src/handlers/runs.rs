@@ -4,8 +4,9 @@ use crate::ApiStateData;
 use crate::models::*;
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header::CONTENT_LENGTH},
+    body::{Body, Bytes},
+    extract::{FromRequest, Path, Query, Request, State},
+    http::StatusCode,
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use futures::stream::Stream;
@@ -14,8 +15,11 @@ use hot::db::{
     api_key::ApiKey,
     run::{Run, RunError, RunScope, RunStatus, RunType, RunVersion},
 };
+use hot::stream::{
+    EnvEvent, EnvPublisher, StreamEvent as PubSubEvent, StreamPubSub, StreamPublisher,
+};
 use hot::time_range::TimeRange;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -272,27 +276,38 @@ pub struct CancelRunRequest {
     pub reason: Option<String>,
 }
 
-/// The reason to record for a cancel request. Its body is optional, with or
-/// without a content type.
+/// A JSON body that may be left out. Clients differ on what they send then:
+/// some name the content type all the same, and not all name the length.
+pub struct OptionalJson<T>(Option<T>);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for OptionalJson<T> {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let rejected = |status: StatusCode, message: String| {
+            let mut error = ApiErrorResponse::for_status(status);
+            error.error.message = message;
+            (status, Json(error))
+        };
+        let (parts, body) = request.into_parts();
+        let body = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|rejection| rejected(rejection.status(), rejection.body_text()))?;
+        if body.is_empty() {
+            return Ok(Self(None));
+        }
+        let request = Request::from_parts(parts, Body::from(body));
+        Option::<Json<T>>::from_request(request, state)
+            .await
+            .map(|body| Self(body.map(|Json(body)| body)))
+            .map_err(|rejection| rejected(rejection.status(), rejection.body_text()))
+    }
+}
+
+/// The reason to record for a cancel request.
 fn cancel_reason(
-    headers: &HeaderMap,
-    body: Result<Option<Json<CancelRunRequest>>, JsonRejection>,
+    request: Option<CancelRunRequest>,
 ) -> Result<String, (StatusCode, Json<ApiErrorResponse>)> {
-    let request = match body {
-        Ok(request) => request.map(|Json(request)| request),
-        Err(_)
-            if headers
-                .get(CONTENT_LENGTH)
-                .is_some_and(|length| length == "0") =>
-        {
-            None
-        }
-        Err(rejection) => {
-            let mut error = ApiErrorResponse::for_status(rejection.status());
-            error.error.message = rejection.body_text();
-            return Err((rejection.status(), Json(error)));
-        }
-    };
     let reason = request.and_then(|request| request.reason);
     let reason = reason.as_deref().map(str::trim).unwrap_or_default();
     if reason.chars().count() > 500 {
@@ -310,6 +325,41 @@ fn cancel_reason(
     })
 }
 
+/// Tell subscribers of a run that was cancelled in the database. No worker has
+/// it, so none reports its end.
+pub(super) async fn publish_cancelled(pubsub: Option<&StreamPubSub>, run: &Run, reason: &str) {
+    let Some(pubsub) = pubsub else {
+        return;
+    };
+    let (run_id, env_id, stream_id, event_id) =
+        (run.run_id, run.env_id, run.stream_id, run.event_id);
+    let reason = Some(reason.to_string());
+    let stream_event = PubSubEvent::RunCancel {
+        run_id,
+        env_id,
+        stream_id,
+        event_id,
+        reason: reason.clone(),
+    };
+    let env_event = EnvEvent::RunCancel {
+        run_id,
+        env_id,
+        stream_id,
+        event_id,
+        project_id: run.project_id,
+        fn_name: run.event_handler_fn.clone().or(run.event_fn.clone()),
+        run_type: run.run_type.clone(),
+        duration_ms: None,
+        reason,
+    };
+    if let Err(error) = pubsub.publish(stream_event).await {
+        tracing::warn!(%run_id, "Could not publish a cancelled run to its stream: {error}");
+    }
+    if let Err(error) = pubsub.publish_env(env_event).await {
+        tracing::warn!(%run_id, "Could not publish a cancelled run to its environment: {error}");
+    }
+}
+
 /// Ask for a run to stop. A running one stops shortly after, one that waits
 /// for its next retry at once. The response has the run as it is now.
 pub async fn cancel_run(
@@ -318,11 +368,10 @@ pub async fn cancel_run(
     Extension(api_key): Extension<ApiKey>,
     blob_store: Option<Extension<Option<Arc<BlobStore>>>>,
     Path(run_id): Path<Uuid>,
-    headers: HeaderMap,
-    body: Result<Option<Json<CancelRunRequest>>, JsonRejection>,
+    OptionalJson(request): OptionalJson<CancelRunRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<RunResponse>>), (StatusCode, Json<ApiErrorResponse>)> {
     super::require_api_key(&auth, "Only API keys can cancel runs.")?;
-    let reason = cancel_reason(&headers, body)?;
+    let reason = cancel_reason(request)?;
     let blob_store = blob_store_from_ext(blob_store);
     let run = authorize_run(&db, &api_key, &run_id).await?;
     let failed = |error: &dyn std::fmt::Display| {
@@ -336,7 +385,9 @@ pub async fn cancel_run(
         && Run::cancel_pending_retry(&db, &run_id, &reason)
             .await
             .map_err(run_error)?;
-    if !waiting {
+    if waiting {
+        publish_cancelled(stream_pubsub.as_deref(), &run, &reason).await;
+    } else {
         // Its retry may have started since.
         let run = authorize_run(&db, &api_key, &run_id).await?;
         if run.status != RunStatus::Running.as_str() {

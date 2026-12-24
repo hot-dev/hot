@@ -579,6 +579,23 @@ async fn a_resent_subscription_joins_its_stream_on_another_instance() -> TestRes
 }
 
 async fn resent_subscription_body(fx: &Fixture) -> TestResult {
+    // A new stream has nothing that the client could have missed.
+    let body = json!({"event_type": "order:created", "event_data": {"n": 0}});
+    let mut subscribe = request(
+        "POST",
+        "/v1/streams/subscribe-with-event",
+        Some(&fx.api_key),
+        Body::from(body.to_string()),
+    );
+    let headers = subscribe.headers_mut();
+    headers.insert("content-type", "application/json".parse()?);
+    headers.insert("last-event-id", "1-0".parse()?);
+    let mut events = SseReader::new(send(&fx.instance().await, subscribe).await);
+    let first = |event: &str, _: &str| event == "event:published" || event == "stream:gap";
+    let published = events.next_where("the published event", first).await;
+    assert!(published.contains("event_id"), "{published}");
+    drop(events);
+
     let body =
         json!({"event_id": Uuid::now_v7(), "event_type": "order:created", "event_data": {"n": 1}});
     let mut published = Vec::new();
@@ -603,7 +620,7 @@ async fn resent_subscription_body(fx: &Fixture) -> TestResult {
         .bind(fx.data.env_id)
         .fetch_one(&fx.postgres.admin)
         .await?;
-    assert_eq!(stored, 1);
+    assert_eq!(stored, 2);
     Ok(())
 }
 

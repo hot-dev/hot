@@ -445,10 +445,12 @@ impl TaskRequest<'_> {
             let run = Run::newest_of_event(db, &task.env_id, &task.event_id)
                 .await
                 .map_err(|error| self.failed(error))?;
-            if let Some(run) = run {
-                Run::cancel_pending_retry(db, &run.run_id, reason)
+            if let Some(run) = run
+                && Run::cancel_pending_retry(db, &run.run_id, reason)
                     .await
-                    .map_err(|error| self.failed(error))?;
+                    .map_err(|error| self.failed(error))?
+            {
+                super::runs::publish_cancelled(Some(self.call.stream_pubsub), &run, reason).await;
             }
             return Ok(());
         }
@@ -482,7 +484,9 @@ impl TaskRequest<'_> {
         if !self.save(task).await? {
             return Ok(());
         }
-        match start_tool_call(self.call, &self.id, access, &params, task.event_id).await {
+        // `tasks/get` reads how it ends, so nothing listens for it here.
+        let listen = false;
+        match start_tool_call(self.call, &self.id, access, &params, task.event_id, listen).await {
             Ok(_) => Ok(()),
             Err(response) => {
                 // The next `tasks/get` tries it again.

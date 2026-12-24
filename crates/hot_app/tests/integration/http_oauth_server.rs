@@ -18,6 +18,8 @@ use uuid::Uuid;
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const CALLBACK: &str = "https://client.example.com/callback?from=hot";
+/// Where another program on the user's machine could listen.
+const LOCAL_CALLBACK: &str = "http://127.0.0.1/callback";
 const ISSUER: &str = "http://localhost:4680";
 
 struct Setup {
@@ -85,7 +87,7 @@ async fn prepare(mut client: TestClient, admin: DatabasePool) -> Setup {
         "/oauth/register",
         json!({
             "client_name": "Notes <b>App</b>",
-            "redirect_uris": [CALLBACK, "notes://callback"],
+            "redirect_uris": [CALLBACK, LOCAL_CALLBACK, "notes://callback"],
             "grant_types": ["authorization_code", "refresh_token"],
             "token_endpoint_auth_method": "client_secret_post",
         })
@@ -94,7 +96,10 @@ async fn prepare(mut client: TestClient, admin: DatabasePool) -> Setup {
     .await;
     registered.assert_status(StatusCode::CREATED);
     let registered = parse(&registered);
-    assert_eq!(registered["redirect_uris"], json!([CALLBACK]));
+    assert_eq!(
+        registered["redirect_uris"],
+        json!([CALLBACK, LOCAL_CALLBACK])
+    );
     assert_eq!(registered["token_endpoint_auth_method"], "none");
     assert!(registered.get("client_secret").is_none());
     client.login_as(&data.user_id);
@@ -374,6 +379,18 @@ async fn allow_and_disconnect(setup: &mut Setup) {
     assert_eq!(error["error"], "invalid_grant");
 }
 
+/// Also for a client that has other addresses, on the web.
+#[tokio::test]
+async fn an_answer_that_stays_on_the_machine_comes_with_a_warning() {
+    let mut setup = setup().await;
+    let warning = "says it runs on this computer";
+    for (redirect_uri, warned) in [(CALLBACK, false), ("http://127.0.0.1:5000/callback", true)] {
+        let page = setup.open(&[("redirect_uri", redirect_uri)]).await;
+        page.assert_status(StatusCode::OK);
+        assert_eq!(page.body.contains(warning), warned, "{redirect_uri}");
+    }
+}
+
 #[tokio::test]
 async fn a_user_can_say_no() {
     let mut setup = setup().await;
@@ -405,15 +422,17 @@ async fn a_request_from_an_unknown_client_goes_nowhere() {
             assert_eq!(response.location(), None, "{replace:?}");
         }
     }
-    let path = format!(
-        "/oauth/authorize?client_id={0}&client_id={0}",
-        setup.client_id
-    );
-    setup
-        .client
-        .get(&path)
-        .await
-        .assert_status(StatusCode::BAD_REQUEST);
+    // Sent twice.
+    let id = setup.client_id.clone();
+    let path = format!("/oauth/authorize?client_id={id}&client_id={id}");
+    let form = [("client_id", id.as_str()), ("client_id", id.as_str())];
+    for page in [
+        setup.client.get(&path).await,
+        setup.client.post_form("/oauth/authorize", &form).await,
+    ] {
+        page.assert_status(StatusCode::BAD_REQUEST);
+        assert!(page.body.contains("can&#39;t be read"), "{}", page.body);
+    }
 }
 
 #[tokio::test]

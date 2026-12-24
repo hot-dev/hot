@@ -94,7 +94,8 @@ impl<E: Clone> Channel<E> {
         let feed = Feed {
             replay: after.map(missed).unwrap_or_default(),
             receiver: state.sender.subscribe(),
-            position: after.unwrap_or(newest),
+            // Past what is gone, so the next subscription doesn't miss it again.
+            position: after.map_or(newest, |after| after.max(state.kept_after)),
         };
         (feed, after.is_some_and(|after| after >= state.kept_after))
     }
@@ -683,6 +684,15 @@ mod tests {
             .await
             .unwrap();
         assert!(!resumed.complete);
+        // Told once: a client that reconnects before the next event has the
+        // position after what is gone.
+        let position = resumed.subscriber.position().unwrap();
+        assert_ne!(position, start);
+        let again = pubsub
+            .subscribe_in_env_after(env, stream, &position)
+            .await
+            .unwrap();
+        assert!(again.complete);
         assert_eq!(next_number(resumed.subscriber.as_mut()).await, 1);
 
         // Positions of another process, or of nobody, start at the newest.

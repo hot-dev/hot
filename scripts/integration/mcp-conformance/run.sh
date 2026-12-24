@@ -37,8 +37,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ ! -x "$here/node_modules/.bin/conformance" ]; then
+# Also after an update of the lock file.
+installed="$here/node_modules/.installed-package-lock.json"
+if ! cmp -s "$here/package-lock.json" "$installed"; then
     npm ci --prefix "$here" --ignore-scripts --no-audit --no-fund
+    cp "$here/package-lock.json" "$installed"
 fi
 
 export MCP_CONFORMANCE_STATE="$state" MCP_CONFORMANCE_API_PORT="$api_port"

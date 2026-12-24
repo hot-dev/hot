@@ -531,7 +531,7 @@ before they read the body:
 |--------|------|
 | `400` | A malformed request. In 2026-07-28, also missing request metadata (`-32602`), a header that differs from the body (`-32020`), or something the client can't do, such as input a tool asks for or tasks (`-32021`, with the missing capabilities in `error.data.requiredCapabilities`). |
 | `401` | The tool needs a credential and the request had none, or it was invalid. The response has a `WWW-Authenticate: Bearer` header, with `resource_metadata` and `scope` for [OAuth tools](#oauth). |
-| `403` | The credential doesn't have permission for this tool. The `WWW-Authenticate` header has `error="insufficient_scope"`. |
+| `403` | The credential doesn't have permission for this service or tool. The `WWW-Authenticate` header has `error="insufficient_scope"`. |
 | `503` | Hot can't reach the [identity provider](#oauth) of the token and has no recent copy of its keys. |
 | `404` | Unknown endpoint. In 2026-07-28, also an unknown method (`-32601`). |
 | `405` | A Streamable HTTP client sent `GET` to open an event stream of its own. Hot sends every message in the response to a request. |

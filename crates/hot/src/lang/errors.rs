@@ -2180,15 +2180,17 @@ impl CompilerErrors {
             } => {
                 report = report
                     .with_code("invalid-mcp-meta")
-                    .with_message(format!("Invalid MCP `auth` on '{}'", func_name))
+                    .with_message(format!("Invalid `mcp` meta on '{}'", func_name))
                     .with_label(
                         Label::new((source_name.as_str(), span_start..span_end))
                             .with_message(message)
                             .with_color(label_color),
                     )
                     .with_help(
-                        "Name the identity provider whose access tokens may call this tool, like \
-                         `auth: {issuer: \"https://acme.us.auth0.com/\", scopes: [\"invoices:read\"]}`.",
+                        "`auth` is \"required\", \"none\", \"hot\" or the identity provider whose access \
+                         tokens may call this tool, like `{issuer: \"https://acme.us.auth0.com/\", \
+                         scopes: [\"invoices:read\"]}`. `task` is true, false, \"required\" or a \
+                         number of seconds.",
                     );
             }
             CompilerError::InvalidEventHandler {
