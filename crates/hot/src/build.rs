@@ -479,6 +479,9 @@ fn scan_collected_build_inputs(
 
 /// Validate runtime metadata already collected by a compilation/extraction pass.
 ///
+/// Of the context variables, this requires what every run needs. What the
+/// run's own file or expression reaches isn't known here; Execute checks it.
+///
 /// This narrow helper is pure so callers can fail before any project, build,
 /// handler, schedule, or run records are mutated.
 pub fn validate_extracted_runtime_metadata(
@@ -487,7 +490,7 @@ pub fn validate_extracted_runtime_metadata(
     conf: &crate::val::Val,
 ) -> Result<(), String> {
     let ctx_result = crate::lang::compiler::ctx_checker::check_ctx_requirements(
-        &extracted.ctx_requirements,
+        &extracted.startup_ctx_requirements,
         available_context_keys,
     );
     if !ctx_result.is_ok() {
@@ -3267,13 +3270,15 @@ mod tests {
             workflows: Default::default(),
             send_targets: Default::default(),
             ctx_requirements: Default::default(),
+            startup_ctx_requirements: Default::default(),
+            package_keys: Default::default(),
             box_requirements: Default::default(),
         }
     }
 
     fn extracted_handlers_with_required_ctx() -> crate::lang::engine::ExtractedHandlers {
         let mut extracted = empty_extracted_handlers();
-        extracted.ctx_requirements.namespaces.push(
+        extracted.startup_ctx_requirements.namespaces.push(
             crate::lang::compiler::ctx_checker::NamespaceCtxRequirements {
                 namespace: "::demo/needs-key".to_string(),
                 keys: vec![crate::lang::compiler::ctx_checker::CtxKeyConfig {

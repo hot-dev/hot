@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hot::lang::compiler::ctx_checker::PackageKeys;
 use hot::lang::errors::{
     CompilerError, CompilerErrors, Diagnostic, DiagnosticPosition, DiagnosticRange,
 };
@@ -14,7 +15,9 @@ use hot::secret_scan::SecretMatch;
 use hot::val::Val;
 
 use crate::cli::GlobalOptions;
-use crate::command::context::drop_warnings_for_keys_in_database;
+use crate::command::context::{
+    SEVERAL_KEYS, drop_warnings_for_keys_in_database, package_keys_details,
+};
 use crate::command::deploy::scan_cli_inputs;
 use crate::conf::{get_merged_src_paths, get_merged_test_paths};
 
@@ -264,6 +267,38 @@ fn shape_match_diagnostic(hit: &SecretMatch, files: &[(String, PathBuf)]) -> Dia
     }
 }
 
+/// The code of a note about a package credential that isn't set.
+const UNSET_PACKAGE_KEY: &str = "unset-package-key";
+
+fn package_key_message(package: &PackageKeys) -> String {
+    let (which, advice) = match package.keys.len() {
+        1 => ("Not set", "A call that needs it fails without it"),
+        _ => ("None set", SEVERAL_KEYS),
+    };
+    format!(
+        "{which}: {} (used by {}). {advice}",
+        package.keys.join(", "),
+        package.used_by
+    )
+}
+
+/// The note in the JSON formats. It concerns no place in the project's own
+/// files, and its severity (3, information) never fails a check.
+fn package_key_diagnostic(package: &PackageKeys) -> Diagnostic {
+    let start = DiagnosticPosition {
+        line: 0,
+        character: 0,
+    };
+    Diagnostic {
+        file: None,
+        range: DiagnosticRange { start, end: start },
+        severity: 3,
+        code: UNSET_PACKAGE_KEY.to_string(),
+        source: "hot".to_string(),
+        message: package_key_message(package),
+    }
+}
+
 /// Run one check and print its report. Returns the exit code (0 or 1); an
 /// `Err` means the check could not run (exit 2).
 pub(crate) async fn run_check_once(
@@ -320,6 +355,12 @@ pub(crate) async fn run_check_once(
         if !failed && !had_warnings && !options.raw {
             println!("No issues found");
         }
+        if !failed
+            && !options.raw
+            && let Some(details) = package_keys_details(&warnings.package_keys)
+        {
+            print!("\nNote: your code calls packages whose keys are not set:\n{details}");
+        }
         return Ok(if failed || (had_warnings && options.deny_warnings) {
             1
         } else {
@@ -359,6 +400,12 @@ pub(crate) async fn run_check_once(
                 shape_match_message(hit)
             );
         }
+        for package in &errors.package_keys {
+            println!(
+                "note [{UNSET_PACKAGE_KEY}] {}",
+                package_key_message(package)
+            );
+        }
         if !fail && !errors.has_warnings() && !options.raw {
             println!("No issues found");
         }
@@ -367,6 +414,7 @@ pub(crate) async fn run_check_once(
 
     let mut diagnostics = errors.to_diagnostics();
     diagnostics.extend(hits.iter().map(|hit| shape_match_diagnostic(hit, &files)));
+    diagnostics.extend(errors.package_keys.iter().map(package_key_diagnostic));
     let serialized = if options.format == CheckFormat::JsonMin {
         serde_json::to_string(&diagnostics)
     } else {

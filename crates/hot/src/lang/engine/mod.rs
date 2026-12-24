@@ -36,6 +36,11 @@ pub struct ExtractedHandlers {
     pub workflows: crate::lang::compiler::WorkflowDefs,
     pub send_targets: crate::lang::compiler::SendTargets,
     pub ctx_requirements: crate::lang::compiler::ctx_checker::ProgramCtxRequirements,
+    /// The part of `ctx_requirements` every run of the project needs: what
+    /// its top-level values reach.
+    pub startup_ctx_requirements: crate::lang::compiler::ctx_checker::ProgramCtxRequirements,
+    /// Credentials packages read and don't require.
+    pub package_keys: Vec<crate::lang::compiler::ctx_checker::PackageKeys>,
     pub box_requirements: crate::lang::compiler::box_checker::ProgramBoxRequirements,
 }
 
@@ -64,7 +69,14 @@ pub enum PipelineMode {
 #[derive(Debug, Clone)]
 pub(super) enum ContextValidationPolicy {
     CollectOnly,
+    /// Every key the project's code requires, handlers included.
     RequireSatisfied(AHashSet<String>),
+    /// Only the keys this run can reach (see
+    /// `CallGraph::resolve_run_ctx_requirements`).
+    RequireForRun {
+        available: AHashSet<String>,
+        run_namespaces: Vec<String>,
+    },
 }
 
 /// Outcome of a test run, distinguishing "tests failed" from "nothing ran".

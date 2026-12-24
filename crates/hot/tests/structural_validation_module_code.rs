@@ -87,6 +87,7 @@ fn (): Str { "unused" }
         r#"::validation_target ns
 
 must-not-run fail("structural validation executed module code")
+key ::required_ctx/needs-key()
 "#,
     )
     .unwrap();

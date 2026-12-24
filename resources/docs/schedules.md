@@ -302,7 +302,7 @@ pending ::store/Map({name: "reminders:pending"})
 
 // Schedule a reminder for later. Returns the reminder's ID.
 schedule-reminder fn (user-id: Str, message: Str, delay: Str): Str {
-  reminder-id Uuid()
+  reminder-id Str(Uuid())
   ::store/put(pending, reminder-id, {user-id: user-id, message: message})
 
   // Create a one-time schedule. send returns an EventInfo, not a schedule ID.

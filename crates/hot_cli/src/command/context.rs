@@ -1,5 +1,6 @@
 //! `hot context` — manage encrypted per-project context variables (local-only).
 
+use hot::lang::compiler::ctx_checker::PackageKeys;
 use hot::lang::errors::CompilerErrors;
 use hot::val::Val;
 
@@ -261,7 +262,9 @@ async fn run_context_required(
     )
     .map_err(|e| format!("Compilation failed: {}", e))?;
 
+    let project_in_hint = name_project_in_hint.then_some(project_name);
     let requirements = extracted.ctx_requirements;
+    let package_keys = extracted.package_keys;
 
     // Flatten to a single ordered list of (key, declared_by, source_file).
     let mut entries: Vec<(String, String, Option<String>)> = Vec::new();
@@ -299,6 +302,7 @@ async fn run_context_required(
             "No required context variables reachable from project '{}'.",
             project_name
         );
+        print_package_keys(&package_keys, &available_keys, project_in_hint);
         return Ok(());
     }
 
@@ -326,8 +330,10 @@ async fn run_context_required(
             width = key_col_width
         );
         if !is_set {
-            let project = name_project_in_hint.then_some(project_name);
-            println!("         {}", hot::build::ctx_set_command(key, project));
+            println!(
+                "         {}",
+                hot::build::ctx_set_command(key, project_in_hint)
+            );
         }
     }
 
@@ -346,21 +352,97 @@ async fn run_context_required(
             unset_count
         );
     }
+    print_package_keys(&package_keys, &available_keys, project_in_hint);
 
     Ok(())
 }
 
+/// The second part of `hot context required`: credentials that packages read
+/// and don't require. They never hold up a deploy.
+fn print_package_keys(
+    package_keys: &[PackageKeys],
+    available_keys: &ahash::AHashSet<String>,
+    project_in_hint: Option<&str>,
+) {
+    if package_keys.is_empty() {
+        return;
+    }
+    println!("\nKeys your packages use, unless a call brings its own:\n");
+    let width = package_keys
+        .iter()
+        .flat_map(|package| &package.keys)
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(20);
+    for package in package_keys {
+        let any_set = package.keys.iter().any(|key| available_keys.contains(key));
+        for key in &package.keys {
+            let set = available_keys.contains(key);
+            // With one kind of credential set, the others aren't missing.
+            if any_set && !set {
+                continue;
+            }
+            println!(
+                "  {}  {key:<width$}  (used by {})",
+                if set { "SET  " } else { "UNSET" },
+                package.used_by,
+            );
+            if !set && package.keys.len() == 1 {
+                println!(
+                    "         {}",
+                    hot::build::ctx_set_command(key, project_in_hint)
+                );
+            }
+        }
+        if !any_set && package.keys.len() > 1 {
+            println!("         {SEVERAL_KEYS}.");
+        }
+    }
+}
+
+/// What to do about a package that takes several kinds of credential, such as
+/// a token, or a client ID with its secret.
+pub(crate) const SEVERAL_KEYS: &str =
+    "Which ones you need depends on how you sign in: see the package's docs";
+
+/// Lists package credentials that aren't set, each with the command that sets
+/// it. `None` when there are none.
+pub(crate) fn package_keys_details(package_keys: &[PackageKeys]) -> Option<String> {
+    if package_keys.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for package in package_keys {
+        out.push_str(&format!(
+            "  - {}   (used by {})\n",
+            package.keys.join(", "),
+            package.used_by
+        ));
+        let next = match package.keys.as_slice() {
+            [key] => hot::build::ctx_set_command(key, None),
+            _ => format!("{SEVERAL_KEYS}."),
+        };
+        out.push_str(&format!("    {next}\n"));
+    }
+    out.push_str(
+        "A call that needs a key fails without it. Set the key, or pass it in the call.\n\
+         If your code works without it, declare it as {required: false} on your own function.\n",
+    );
+    Some(out)
+}
+
 /// Drops the `missing-context` warnings for keys that are set in the
-/// configured database, where `hot context set --local` and Hot App put them.
-/// The database is opened only when there is such a warning. When it can't be
-/// read (there is none, it has no schema yet, its server doesn't answer) the
-/// warnings stay.
+/// configured database, where `hot context set --local` and Hot App put them,
+/// and the package keys one of which is. The database is opened only when
+/// there is such a warning or key. When it can't be read (there is none, it
+/// has no schema yet, its server doesn't answer) they stay.
 pub(crate) async fn drop_warnings_for_keys_in_database(
     warnings: &mut CompilerErrors,
     conf: &Val,
     project_name: &str,
 ) {
-    if !warnings.has_missing_context() {
+    if !warnings.has_missing_context() && warnings.package_keys.is_empty() {
         return;
     }
     match hot::build::ctx_keys_in_database(conf, project_name).await {

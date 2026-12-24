@@ -1,7 +1,46 @@
 //! `hot webhooks`: list webhook URLs (local-only).
 
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
 use hot::db::WebhookWithProject;
 use hot::val::Val;
+
+/// Where a running `hot dev` leaves its API's address for this directory.
+const DEV_API_URL_PATH: &str = ".hot/run/dev-api-url";
+
+/// Leave the address of the API that `hot dev` is starting.
+pub(crate) fn record_dev_api_url(url: &str) {
+    let path = Path::new(DEV_API_URL_PATH);
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, url));
+    if let Err(e) = written {
+        tracing::debug!("Could not record the API's address: {e}");
+    }
+}
+
+pub(crate) fn forget_dev_api_url() {
+    std::fs::remove_file(DEV_API_URL_PATH).ok();
+}
+
+/// The address a `hot dev` in this directory left, if its API answers there.
+/// One that was killed leaves its address behind.
+fn running_dev_api_url() -> Option<String> {
+    let url = std::fs::read_to_string(DEV_API_URL_PATH).ok()?;
+    answers(&url).then_some(url)
+}
+
+fn answers(url: &str) -> bool {
+    let Some(address) = url.strip_prefix("http://") else {
+        return false;
+    };
+    address.to_socket_addrs().is_ok_and(|mut addresses| {
+        addresses.any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok())
+    })
+}
 
 pub(crate) async fn run_webhooks(
     project: Option<&str>,
@@ -35,12 +74,13 @@ pub(crate) async fn run_webhooks(
         return Ok(());
     }
 
+    let api_url = running_dev_api_url().unwrap_or_else(|| hot::env::api_url(conf));
     // The URLs hold secret tokens: print them, never log them.
     println!("Webhooks in environment '{}':", env.name);
     println!();
     print!(
         "{}",
-        webhooks_table(&webhooks, &hot::env::api_url(conf), &org.slug, &env.name)
+        webhooks_table(&webhooks, &api_url, &org.slug, &env.name)
     );
     Ok(())
 }
@@ -97,6 +137,16 @@ mod tests {
             project_id: uuid::Uuid::now_v7(),
             project_name: "my-app".to_string(),
         }
+    }
+
+    #[test]
+    fn an_address_counts_only_while_something_answers_there() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        assert!(answers(&url));
+        drop(listener);
+        assert!(!answers(&url));
+        assert!(!answers("not an address"));
     }
 
     #[test]
