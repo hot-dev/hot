@@ -808,9 +808,13 @@ fn build_agent_graph(
 
     // Also render project-level workflow artifacts that are not attached to a
     // known agent. This makes "All Workflows" include unnamed and workflow-only
-    // topology instead of using agents as the root set.
+    // topology instead of using agents as the root set. Hot's own handlers are
+    // in every build and are no part of a project's workflows.
     if filter_agent.is_none() {
         for h in handlers {
+            if super::agents::is_standard_library(&h.ns) {
+                continue;
+            }
             if meta_agent_name(&h.meta)
                 .as_ref()
                 .is_some_and(|name| known_agent_types.contains(name))
@@ -862,6 +866,9 @@ fn build_agent_graph(
         }
 
         for s in schedules {
+            if super::agents::is_standard_library(&s.ns) {
+                continue;
+            }
             if meta_agent_name(&s.meta)
                 .as_ref()
                 .is_some_and(|name| known_agent_types.contains(name))
@@ -933,6 +940,9 @@ fn build_agent_graph(
         }
 
         for w in webhooks {
+            if super::agents::is_standard_library(&w.ns) {
+                continue;
+            }
             if meta_agent_name(&w.meta)
                 .as_ref()
                 .is_some_and(|name| known_agent_types.contains(name))
@@ -1004,6 +1014,9 @@ fn build_agent_graph(
         }
 
         for t in mcp_tools {
+            if super::agents::is_standard_library(&t.ns) {
+                continue;
+            }
             if meta_agent_name(&t.meta)
                 .as_ref()
                 .is_some_and(|name| known_agent_types.contains(name))
@@ -1349,4 +1362,31 @@ pub async fn unnamed_workflow_graph_detail_data_handler(
     );
 
     Json(serde_json::to_value(graph).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::agents::tests::{handler, hot_handlers};
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_graph_leaves_out_hots_own_handlers() {
+        let build_id = Uuid::now_v7();
+        let mut handlers = hot_handlers(build_id);
+        let graph = build_agent_graph(&[], &[], &handlers, &[], &[], &[], None, None);
+        assert!(graph.nodes.is_empty(), "{:?}", graph.nodes);
+        assert!(graph.edges.is_empty(), "{:?}", graph.edges);
+
+        handlers.push(handler(
+            build_id,
+            "::shop::orders",
+            "on-order",
+            json!({"on-event": "order:placed", "sends": ["order:packed"]}),
+        ));
+        let graph = build_agent_graph(&[], &[], &handlers, &[], &[], &[], None, None);
+        let mut names: Vec<&str> = graph.nodes.iter().map(|n| n.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["on-order", "order:packed", "order:placed"]);
+    }
 }

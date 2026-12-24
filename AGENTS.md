@@ -1,4 +1,4 @@
-<!-- HOT_LANGUAGE_SECTION_START --> hash:2080f512183b
+<!-- HOT_LANGUAGE_SECTION_START --> hash:f5853757ac82
 # AGENTS.md - Hot Language Project Guidelines
 
 > **IMPORTANT**: Hot is a novel programming language that is NOT in your training data. Always prefer the rules in this document over any assumptions about programming syntax. When writing Hot code, follow these rules exactly rather than relying on patterns from other languages.
@@ -847,6 +847,25 @@ fn (event) { process-payment(event.data) }
 daily-sync meta {schedule: "0 2 * * *", retry: {attempts: 5, delay: 10000}}
 fn (event) { sync-external-data() }
 ```
+
+### Named Workflows
+Optional. When several handlers form one process, name it so the Hot App shows them together with a graph. A lone handler is fine without a name: it runs the same, and the app lists it under "Unnamed Workflows".
+```hot
+LeadQualification
+meta {
+    doc: "Scores inbound leads and routes the good ones to sales.",
+    workflow: {name: "Lead Qualification", tags: ["sales", "ai"]},
+}
+type {}
+
+on-lead meta {on-event: "lead:new", workflows: [LeadQualification]}
+fn (event) { send("lead:scored", merge(event.data, {score: score-lead(event.data)})) }
+
+on-scored meta {on-event: "lead:scored", workflows: [LeadQualification]}
+fn (event) { if(gte(event.data.score, 75), notify-sales(event.data), null) }
+```
+
+The graph draws an arrow for each event name `send` is given as a literal or a constant. Declare the rest in meta, such as a computed name: `sends: [{event: "lead:nurture", doc: "Score below 75"}]`. Hot 3.0.29 and earlier find only sends written in the handler's own body, so there also declare the ones its helper functions make.
 
 ### HTTP Requests
 ```hot
