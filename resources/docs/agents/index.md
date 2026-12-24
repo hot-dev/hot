@@ -245,7 +245,7 @@ Two kinds of send are not found, and need a [manual declaration](#manual-sends-d
 - A dynamic event name, such as `send(event.type, data)`.
 - An event that a package function sends inside the package.
 
-### Manual `sends` Declarations
+### Manual `sends` Declarations {#manual-sends-declarations}
 
 You can declare sends explicitly in `meta` to document events with dynamic names, events a package sends for you, or to add descriptions:
 
