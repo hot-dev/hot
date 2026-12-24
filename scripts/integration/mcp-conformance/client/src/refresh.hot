@@ -2,8 +2,9 @@
 meta {
     doc: """
 How the MCP client keeps a sign-in going: refresh, several runs at once, a
-revoked token, an authorization server that is down, a wrong secret, more
-scopes, refused ones, and the end of a sign-in. ../refresh.mjs has the server.
+revoked token, an authorization server that is down, redirects, a wrong secret,
+more scopes, refused ones, and the end of a sign-in. ../refresh.mjs has the
+server.
 """
 }
 
@@ -15,6 +16,9 @@ scopes, refused ones, and the end of a sign-in. ../refresh.mjs has the server.
 
 BASE ::hot::env/get("MCP_REFRESH_SERVER", "")
 SERVER `${BASE}/mcp`
+
+// The same server at another address. It logs what comes.
+ELSEWHERE `${replace(BASE, "localhost", "127.0.0.1")}/elsewhere`
 USER {redirect-uri: `${BASE}/callback`, token-store: "refresh"}
 
 set fn (changes: Map): Any { ::http/request("POST", `${BASE}/set`, {}, changes) }
@@ -90,6 +94,21 @@ main fn () {
   expect("an authorization server that is down", "server_error", outcome(::tools/list(session)))
   set({failure: null})
   expect("doesn't end the sign-in", "ok", outcome(::tools/list(session)))
+  log()
+
+  expire(USER)
+  set({moved: {"/token": ELSEWHERE}})
+  expect("a token endpoint that redirects", "token_request_failed", outcome(::tools/list(session)))
+  expect("sends the refresh token nowhere else", ["redirect /token"], log())
+  set({moved: {"/register": ELSEWHERE}})
+  expect("a registration endpoint that redirects", "registration_failed", outcome(connect({...USER, token-store: "moved"})))
+  expect("is not followed either", ["redirect /register"], log())
+  set({moved: {"/.well-known/oauth-protected-resource/mcp": "/hidden-metadata"}})
+  expect("metadata that has moved", SERVER, ::auth/discover(SERVER, null).resource)
+  set({moved: {"/.well-known/oauth-authorization-server": "http://mcp.invalid/metadata"}})
+  expect("but not to an insecure address", "metadata_not_found", outcome(::auth/discover(SERVER, null)))
+  set({moved: null})
+  expect("leaves the sign-in as it is too", "ok", outcome(::tools/list(session)))
   log()
 
   more ::tools/call(session, "save", {})

@@ -139,6 +139,29 @@ fn () {
   assert-eq("insecure_endpoint", error-code(::auth/discover(SERVER, named)))
 }
 
+test-redirect-target
+meta ["test"]
+fn () {
+  url "https://auth.example.com/.well-known/oauth-authorization-server"
+  target (status, location) { ::auth/redirect-target(url, answer(status, {location: location})) }
+  assert-eq("https://www.example.com/metadata", target(301, "https://www.example.com/metadata"))
+  assert-eq("https://www.example.com/metadata", target(302, "//www.example.com/metadata"))
+  assert-eq("https://auth.example.com/metadata?v=1", target(307, "/metadata?v=1"))
+  assert-eq("https://auth.example.com/.well-known/metadata", target(308, "metadata"))
+  assert-eq("http://localhost:8080/", target(308, "http://localhost:8080/"), "for may-follow to refuse")
+  assert(not(::auth/may-follow(target(308, "http://localhost:8080/"), url)))
+  assert-eq(null, target(200, "https://www.example.com/metadata"), "not a redirect")
+  assert-eq(null, ::auth/redirect-target(url, answer(304, {})))
+  assert-eq(null, ::auth/redirect-target(url, answer(301, {})), "no address")
+}
+
+test-status-text
+meta ["test"]
+fn () {
+  assert-eq("HTTP 503", ::auth/status-text(503))
+  assert-eq("HTTP 307, a redirect that is not followed", ::auth/status-text(307))
+}
+
 test-check-issuer-metadata
 meta ["test"]
 fn () {

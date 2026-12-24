@@ -112,6 +112,7 @@ meta {
 ::types ::mcp::types
 ::uri ::hot::uri
 
+HttpRequest ::hot::http/HttpRequest
 HttpResponse ::hot::http/HttpResponse
 StreamingHttpResponse ::hot::http/StreamingHttpResponse
 
@@ -130,6 +131,9 @@ SIGN_IN_REUSE_MS 300000
 
 // ... and works until this age.
 SIGN_IN_LIFETIME_MS 600000
+
+// How often a metadata document may have moved.
+MAX_REDIRECTS 5
 
 now-ms
 meta {no-doc: true}
@@ -372,13 +376,74 @@ fn (issuer: Str): Vec<Str> {
   ])
 }
 
+is-redirect
+meta {no-doc: true}
+fn (status: Any): Bool {
+  in(status, [301, 302, 303, 307, 308])
+}
+
+// Where a response redirects to, or null when it doesn't. The address can be
+// relative to the URL that was asked for.
+redirect-target
+meta {no-doc: true}
+fn (url: Str, response: HttpResponse): Str? {
+  location if(is-redirect(response.status), get(or(response.headers, {}), "location", null), null)
+  cond {
+    is-null(location) => { null }
+    ::regex/is-match(location, "^[A-Za-z][A-Za-z0-9+.-]*:") => { location }
+    starts-with(location, "//") => { `${::uri/parse(url).scheme}:${location}` }
+    starts-with(location, "/") => { `${origin(url)}${location}` }
+    => { ::uri/join(url, `./${location}`) }
+  }
+}
+
+// Metadata has no secrets, so a redirect is followed, but only to where the
+// client may go. A redirect it can't follow is the response.
+get-metadata
+meta {no-doc: true}
+fn (url: Str, redirects: Int): HttpResponse {
+  response ::http/request(HttpRequest({
+    method: "GET",
+    url: url,
+    headers: {Accept: "application/json"},
+    follow-redirects: false
+  }))
+  target if(is-err(response), null, redirect-target(url, response))
+  if(
+    and(gt(redirects, 0), may-follow(target, url)),
+    get-metadata(target, sub(redirects, 1)),
+    response
+  )
+}
+
+// A POST for this address alone: it has a refresh token or a client secret, or
+// the reply will. A redirect is the response.
+post-without-redirects
+meta {no-doc: true}
+fn (url: Str, headers: Map, body: Any): HttpResponse {
+  ::http/request(HttpRequest({
+    method: "POST",
+    url: url,
+    headers: headers,
+    body: body,
+    follow-redirects: false
+  }))
+}
+
+// "HTTP 307", with the reason when the client stopped at a redirect.
+status-text
+meta {no-doc: true}
+fn (status: Any): Str {
+  `HTTP ${status}${if(is-redirect(status), ", a redirect that is not followed", "")}`
+}
+
 fetch-metadata
 meta {no-doc: true}
 fn cond (urls: Vec<Str>, what: Str): Map {
   is-empty(urls) => { err(auth-error("metadata_not_found", `${what} was not found`)) }
   => {
     url first(urls)
-    response ::http/request("GET", url, {Accept: "application/json"}, null)
+    response get-metadata(url, MAX_REDIRECTS)
     cond {
       is-err(response) => {
         err(auth-error("metadata_unavailable", `${what} could not be read from ${url}: ${err-message(response)}`))
@@ -758,7 +823,7 @@ request-tokens
 meta {no-doc: true}
 fn (endpoint: Str, client: Map, grant: Map): Map {
   request token-request(endpoint, client, grant)
-  reply ::oauth2/token-result(::http/request("POST", request.url, request.headers, request.body))
+  reply ::oauth2/token-result(post-without-redirects(request.url, request.headers, request.body))
   cond {
     not(is-err(reply)) => {
       if(
@@ -778,7 +843,7 @@ fn (endpoint: Str, client: Map, grant: Map): Map {
         }
 
         is-map(failure) => {
-          err(auth-error("token_request_failed", `${endpoint} answered HTTP ${get(failure, "status", null)}`))
+          err(auth-error("token_request_failed", `${endpoint} answered ${status-text(get(failure, "status", null))}`))
         }
         => { err(auth-error("token_request_failed", `${endpoint} could not be reached: ${err-message(reply)}`)) }
       }
@@ -798,7 +863,7 @@ fn (auth: Map, found: Map, scope: Str?): Map {
   local not(eq(::uri/parse(auth.redirect-uri).scheme, "https"))
   response if(
     may-follow(endpoint, found.issuer),
-    ::http/request("POST", endpoint, {Accept: "application/json"}, filter-vals({
+    post-without-redirects(endpoint, {Accept: "application/json"}, filter-vals({
       client_name: get(auth, "client-name", "Hot app"),
       redirect_uris: [auth.redirect-uri],
       grant_types: ["authorization_code", "refresh_token"],
@@ -828,7 +893,7 @@ fn (auth: Map, found: Map, scope: Str?): Map {
       detail if(is-map(body), or(get(body, "error_description", null), get(body, "error", null)), null)
       err(auth-error(
         "registration_failed",
-        `${found.issuer} refused to register this app: HTTP ${response.status}${if(is-some(detail), ` (${detail})`, "")}`
+        `${found.issuer} refused to register this app: ${status-text(response.status)}${if(is-some(detail), ` (${detail})`, "")}`
       ))
     }
   }

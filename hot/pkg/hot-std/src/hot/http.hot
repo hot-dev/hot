@@ -39,6 +39,8 @@ meta {
       signature verification should prefer `body-bytes` when present.
     - `ip` - Client IP address from proxy headers (inbound only)
     - `auth` - Caller identity when a webhook or MCP endpoint uses required authentication
+    - `follow-redirects` - Whether to follow the redirects a server answers with
+      (outbound only, default `true`). See `request`
 
     **Examples**
 
@@ -67,7 +69,8 @@ type {
     body-raw: Str?,
     body-bytes: Bytes?,
     ip: Str?,
-    auth: Map?
+    auth: Map?,
+    follow-redirects: Bool?
 }
 
 raw-body
@@ -136,6 +139,14 @@ meta {
     message. Non-2xx responses are normal `HttpResponse` values — check
     `response.status`.
 
+    **Redirects**
+
+    A request follows up to 10 redirects. On another origin it goes without
+    its `Authorization` and `Cookie` headers, but with all others, and after
+    a `307` or `308` with its body too. For a request with a secret in its
+    body, set `follow-redirects: false`: you get the redirect as the response,
+    with the new address in its `location` header.
+
     **Examples**
 
     ```hot
@@ -148,6 +159,15 @@ meta {
     // Handling transport failure
     response ::hot::http/request(::hot::http/HttpRequest({method: "GET", url: url}))
     if-err(response, (failure) { println(`network error: ${failure}`) })
+
+    // Keeping a secret from any other address
+    login ::hot::http/request(::hot::http/HttpRequest({
+        method: "POST",
+        url: "https://auth.example.com/token",
+        body: {client_secret: ::hot::ctx/get("auth.client.secret")},
+        follow-redirects: false
+    }))
+    if(eq(login.status, 307), println(`now at ${login.headers.location}`))
     ```
     """
 }
@@ -316,7 +336,8 @@ meta {
 
     A response with a status of 400 or more isn't parsed, whatever the format.
     Its body comes as raw chunks, since the reason is there and it's no stream
-    of that format. Check `status` before reading the body.
+    of that format. Check `status` before reading the body. Redirects are
+    followed unless the request has `follow-redirects: false`, as in `request`.
 
     **Time limits**
 

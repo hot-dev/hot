@@ -1013,6 +1013,7 @@ A few things to know:
 - **Tokens are masked in call records**, but the store holds them as they are. `forget-tokens` removes them.
 - **Two runs that need a new token at once** don't both ask for one. If the old token no longer works, the second gets an Err with the code `refresh_in_progress`; try again shortly.
 - **An agent's model reads the errors of its tools**, and with them the sign-in URL. When it talks to anybody but that user, call `start-sign-in` or list the tools first, so that the user is signed in before the agent starts.
+- **A token endpoint that redirects gives an Err.** The client sends a refresh token or a client secret only to the address in the authorization server's metadata.
 - **Scopes that were refused** are not asked for again by a call: it gets the server's `403`. `start-sign-in` asks for them once more.
 
 ### Signing In as a Program
