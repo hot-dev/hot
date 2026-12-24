@@ -4,9 +4,9 @@ mirror_repo = "https://github.com/hot-dev/hot-skills"
 [skills."hot-ai-agents"]
 source_path = "resources/ai/skills/hot-ai-agents"
 mirror_path = "skills/hot-ai-agents"
-tree_hash = "da29bb753d798dbcf53a5f2959ab5ad9729d463abf730263ca0d79f4710c9999"
+tree_hash = "b71ebb4dda73c8f3267e474f94c6c250f85c589452e6f3890c0adbc39c6cc207"
 
 [skills."hot-language"]
 source_path = "resources/ai/skills/hot-language"
 mirror_path = "skills/hot-language"
-tree_hash = "6b5aa1515a21ac381de8d9bfb90b6348843ce408bb1986c5fda49cf6a6796bbf"
+tree_hash = "a284248fbba59b6c4a4def4de6c0ee9225637c93a91d531780d48afd030b58dc"

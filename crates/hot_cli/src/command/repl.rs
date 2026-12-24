@@ -57,6 +57,9 @@ pub(crate) async fn run_repl(
     // A fresh checkout's local SQLite database is created on first use.
     crate::command::init::prepare_local_database(conf, providers).await?;
     setup_live_build_for_dev(conf, global_options, &src_paths, &test_paths).await?;
+    let context_storage =
+        crate::command::context::context_for_local_run(conf, &project_name, context_storage)
+            .await?;
 
     // Pre-warm the package cache before starting the REPL loop
     // This parses all dependencies once so the first REPL input is fast.

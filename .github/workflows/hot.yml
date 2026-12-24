@@ -373,6 +373,14 @@ jobs:
           HOT_TEST_VAR: "set so that :hot.env/vars() is not empty"
         run: ./target/debug/hot test -c hot.test.hot --ctx hot/ci.ctx.hot --jit.threshold 1
 
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
+      # The official MCP conformance suite against a server started for it.
+      - name: Run MCP conformance suite
+        run: scripts/integration/mcp-conformance/run.sh
+
       - name: Provision restricted PostgreSQL runtime
         env:
           HOT_TEST_POSTGRES_URI: postgres://hot_runtime:hot_runtime@localhost:5432/hot

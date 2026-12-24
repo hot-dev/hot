@@ -98,7 +98,7 @@ fn () {
 // 3. Check Anthropic models and submit
 // 4. Wait for "Access granted" status
 
-// anthropic-model "us.anthropic.claude-3-haiku-20240307-v1:0"
+// anthropic-model "us.anthropic.claude-haiku-5-5"
 //
 // test-anthropic-converse
 // meta ["test"]
@@ -108,8 +108,7 @@ fn () {
 //     assert(not(is-err(result)), `Anthropic converse failed: ${result}`)
 //     assert(not(is-null(result.output)), "Response should have output")
 //
-//     message-content result.output.message.content
-//     first-content if(is-vec(message-content), first(message-content), message-content)
-//     response-text if(is-null(first-content), "", if(is-null(first-content.text), "", first-content.text))
+//     // A reasoning block can come first, so join the text blocks
+//     response-text map(result.output.message.content, (b) { or(get(b, "text"), "") }) |> join("")
 //     assert(contains(response-text, "4"), `Response should contain '4', got: ${response-text}`)
 // }

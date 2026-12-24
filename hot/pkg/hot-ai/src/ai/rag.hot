@@ -400,7 +400,7 @@ meta {
     )
     // Any provider's chat function fits here
     chat-fn (model, prompt, system) { `Answer to: ${prompt}` }
-    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-4-5"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-5-6"})
     result ::ai::rag/ask(mem, "How long do refunds take?", opts, {limit: 5})
     result.answer
     length(result.sources)
@@ -434,7 +434,7 @@ meta {
     )
     // Any provider's chat function fits here
     chat-fn (model, prompt, system) { `Answer to: ${prompt}` }
-    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-4-5"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-5-6"})
     context ::ai::rag/build-context-safe(mem, "refund policy", null)
     result ::ai::rag/ask-with-context(mem, "How long do refunds take?", opts, {limit: 5}, context)
     result.answer
@@ -466,7 +466,7 @@ meta {
     )
     // Any provider's chat function fits here
     chat-fn (model, prompt, system) { `Answer to: ${prompt}` }
-    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-4-5"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-5-6"})
     t ::mem/thread(
         "support-bot",
         ::ai::session/Session({id: "slack:C123"}),
@@ -510,7 +510,7 @@ meta {
     )
     // Any provider's chat function fits here
     chat-fn (model, prompt, system) { `Answer to: ${prompt}` }
-    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-4-5"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-5-6"})
     ::ai::rag/summarize(mem, opts, {hours: 24, instruction: "List the open issues."})
     ```
     """
@@ -557,7 +557,7 @@ meta {
     )
     // Any provider's chat function fits here
     chat-fn (model, prompt, system) { `Answer to: ${prompt}` }
-    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-4-5"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-5-6"})
     capsule ::ai::rag/compact-window(mem, opts, {hours: 24, id: "2026-11-09"})
     capsule.summary
     capsule.source-ids
@@ -633,7 +633,7 @@ meta {
     )
     // Any provider's chat function fits here
     chat-fn (model, prompt, system) { `Answer to: ${prompt}` }
-    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-4-5"})
+    opts ::ai::chat/ChatOptions({chat-fn: chat-fn, model: "claude-sonnet-5-6"})
     result ::ai::rag/compact-window-safe(mem, opts, {hours: 24, emit-stream: true})
     if(result.ok, result.capsule.id, result.error)
     ```

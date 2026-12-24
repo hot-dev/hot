@@ -297,7 +297,7 @@ meta {
     **Example**
 
     ```hot
-    ::ai::chat/detect-provider("claude-sonnet-4-5")  // Provider.Anthropic
+    ::ai::chat/detect-provider("claude-sonnet-5-6")  // Provider.Anthropic
     ::ai::chat/detect-provider("gpt-4o")             // Provider.OpenAi
     ```
     """
@@ -512,8 +512,8 @@ meta {
     reply-fn (model, messages, system, tools) {
         ::chat/ChatReply({text: `${model} says hi`, stop-reason: "end_turn"})
     }
-    opts ::chat/ChatOptions({chat-fn: reply-fn, model: "claude-sonnet-4-5"})
-    ::chat/dispatch-chat(opts, [::chat/user-message("Hello")], null).text  // "claude-sonnet-4-5 says hi"
+    opts ::chat/ChatOptions({chat-fn: reply-fn, model: "claude-sonnet-5-6"})
+    ::chat/dispatch-chat(opts, [::chat/user-message("Hello")], null).text  // "claude-sonnet-5-6 says hi"
     ```
     """
 }
@@ -567,7 +567,7 @@ meta {
         on-delta(::chat/ReplyDelta.TextDelta({text: "hi"}))
         ::chat/ChatReply({text: "hi", stop-reason: "end_turn"})
     }
-    opts ::chat/ChatOptions({chat-stream-fn: stream-fn, model: "claude-sonnet-4-5"})
+    opts ::chat/ChatOptions({chat-stream-fn: stream-fn, model: "claude-sonnet-5-6"})
     ::chat/dispatch-chat-stream(opts, [::chat/user-message("Hello")], null, ::chat/noop-on-delta).text  // "hi"
     ```
     """
@@ -919,7 +919,7 @@ meta {
     - `latency-ms` — wall-clock time the call took, when measured by
       the adapter.
     - `provider` — `display-name` of the provider that handled the call.
-    - `model` — concrete model name (e.g. `"claude-sonnet-4-5"`).
+    - `model` — concrete model name (e.g. `"claude-sonnet-5-6"`).
     """
 }
 type {
@@ -1344,7 +1344,7 @@ meta {
 
     opts ChatOptions({
         chat-fn: ::anth/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         system: "You are a concise assistant.",
         tools: [weather-tool],
         max-iterations: 5
@@ -1488,7 +1488,7 @@ meta {
 
     opts ::ai::chat/ChatOptions({
         chat-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         tools: [::ai::tool/from-fn(sum)],
         max-iterations: 5
     })
@@ -1513,7 +1513,7 @@ meta {
     ```hot
     opts ::ai::chat/ChatOptions({
         chat-fn: ::anthropic::chat-tools/chat-with-tools,
-        model: "claude-sonnet-4-5"
+        model: "claude-sonnet-5-6"
     })
 
     history [
@@ -1724,14 +1724,14 @@ fn (opts: ChatOptions, user-on-delta: Fn?): Fn {
 step-payload
 meta {
     no-doc: true,
-    doc: """Internal: the per-turn step record `emit-step` publishes. Lists its fields, so `provider-opts` can't reach the stream."""
+    doc: """Internal: the per-turn step record `emit-step` publishes. Lists its fields, so `provider-opts` and a call's `meta`, where adapters keep the model's reasoning, can't reach the stream."""
 }
 fn (opts: ChatOptions, iteration: Int, reply: ChatReply, tool-results: Vec<Any>?): Map {
     {
         iteration: iteration,
         model: opts.model,
         text: reply.text,
-        tool-calls: reply.tool-calls,
+        tool-calls: if(is-null(reply.tool-calls), null, map(reply.tool-calls, (c) { {id: c.id, name: c.name, input: c.input} })),
         tool-results: tool-results,
         stop-reason: reply.stop-reason,
         usage: reply.usage,
@@ -2010,7 +2010,7 @@ meta {
 
     opts ::ai::chat/ChatOptions({
         chat-stream-fn: ::anthropic::chat-tools/chat-with-tools-stream,
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-6",
         tools: [::ai::tool/from-fn(sum)]
     })
 
@@ -2041,7 +2041,7 @@ meta {
         on-delta(::chat/ReplyDelta.TextDelta({text: "Why did the tool cross the road?"}))
         ::chat/ChatReply({text: "Why did the tool cross the road?", stop-reason: "end_turn"})
     }
-    opts ::chat/ChatOptions({chat-stream-fn: stream-fn, model: "claude-sonnet-4-5"})
+    opts ::chat/ChatOptions({chat-stream-fn: stream-fn, model: "claude-sonnet-5-6"})
     history [::chat/user-message("Hi"), ::chat/assistant-message("Hello!", null), ::chat/user-message("Tell me a joke.")]
     ::chat/run-loop-stream-messages(opts, history, null)  // "Why did the tool cross the road?"
     ```

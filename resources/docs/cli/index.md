@@ -313,6 +313,11 @@ isn't set is a `missing-context` warning. `hot check` looks for it in
 `hot/ctx.hot` and any `--ctx` file, then in the database in `hot.db.uri`. It
 only reads that database, and works without one.
 
+A package key that isn't set, such as `anthropic.api.key`, is a note instead: a
+call can bring its own key, so nothing says it is missing until the call runs.
+The JSON formats report it as `unset-package-key` with severity 3. It never
+fails the check, not even with `--check.deny-warnings`.
+
 In a package directory (a `pkg.hot` and no `hot.hot`), pass the package's
 source directory: `hot check src`.
 
@@ -450,7 +455,8 @@ hot context required --local
 
 It prints each required key with `SET` or `UNSET`, the namespace that requires
 it, and whether a deploy would succeed, warn or block. Under each unset key is
-the `hot ctx set --local` command that sets it.
+the `hot ctx set --local` command that sets it. Keys that your packages use but
+don't require follow in a list of their own. They never hold up a deploy.
 
 ### hot cache
 
@@ -541,8 +547,8 @@ hot webhooks --local -p my-project   # List one project's
 
 A webhook is listed once `hot dev` or `hot deploy --local` has deployed it. The
 URL starts with the address in `hot.api.host` and `hot.api.port`, or with
-`HOT_API_URL` when it is set. A port given only on another command's line, as in
-`hot dev --api.port 8080`, doesn't show here. Set it in `hot.hot` instead.
+`HOT_API_URL` when it is set. While `hot dev` runs in the same directory, it
+starts with that server's address, including a port given on its command line.
 
 Anyone who has the whole URL can call the webhook, so keep it out of logs and
 shared output.
@@ -590,6 +596,10 @@ before its first `hot dev` or deploy. `-d, --description` stores a description
 that `hot context list` shows beside the key. `hot ctx` is an alias for
 `hot context`. For `hot context required`, see
 [Required context variables](#required-context-variables).
+
+`hot dev`, `hot run`, `hot eval` and `hot repl` use these variables. A variable
+set here overrides the same key in `hot/ctx.hot` or a `--ctx` file. `hot test`
+reads only the files.
 
 ### hot conf
 
@@ -742,7 +752,7 @@ that directory, which must exist, under the name the shell expects.
 
 ### hot ai
 
-Add AI coding support to help AI assistants understand Hot. This uses the open AGENTS.md and SKILL.md standards, which are supported by Cursor, Claude Code, GitHub Copilot, Windsurf, and many other AI coding tools.
+Add AI coding support to help AI assistants understand Hot. This uses the open AGENTS.md and SKILL.md standards, which are supported by Claude Code, Codex, Grok Build, Antigravity, GitHub Copilot, and many other AI coding tools.
 
 ```bash
 hot ai add              # Add AGENTS.md + bundled skills to project
@@ -764,7 +774,7 @@ Files created:
 - `.agents/skills/hot-ai-agents/` — Hot AI agent and SDK integration guidance
 - `.claude/skills/` — The same skills for Claude Code, which reads only this folder
 
-Most coding agents (Codex, Cursor, Gemini CLI, GitHub Copilot, OpenCode) read
+Most coding agents (Antigravity, Codex, Gemini CLI, GitHub Copilot, Grok Build, OpenCode) read
 `.agents/skills/`. A skill folder another tool manages, or a skills folder that
 is a symlink, is left alone.
 

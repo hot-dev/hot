@@ -454,7 +454,8 @@ def run_check(hot_bin, hot_home, project, ctx=True):
     )
     for line in reversed(result.stdout.strip().splitlines()):
         if line.startswith("["):
-            return json.loads(line)
+            # Severity 3 is a note, such as a package key that isn't set here.
+            return [d for d in json.loads(line) if d.get("severity") != 3]
     raise RuntimeError(f"hot check printed no diagnostics in {project}:\n{result.stdout}{result.stderr}")
 
 

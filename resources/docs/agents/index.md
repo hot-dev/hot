@@ -388,8 +388,8 @@ both to your project's deps, at the versions on their package pages:
 
 ```hot
 hot.project.support.deps {
-  "hot.dev/hot-ai": "1.11.0",
-  "hot.dev/hot-ai-agent": "1.5.6",
+  "hot.dev/hot-ai": "1.11.1",
+  "hot.dev/hot-ai-agent": "1.5.7",
 }
 ```
 

@@ -265,6 +265,8 @@ impl Engine {
         // This only includes requirements reachable from user code,
         // avoiding unnecessary requirements from unused package functions.
         let ctx_requirements = call_graph.resolve_user_ctx_requirements(&program);
+        let startup_ctx_requirements = call_graph.resolve_run_ctx_requirements(&program, &[]);
+        let package_keys = call_graph.resolve_user_package_keys(&program);
         let box_requirements = call_graph.resolve_user_box_requirements(&program);
 
         tracing::debug!(
@@ -289,6 +291,8 @@ impl Engine {
             workflows,
             send_targets,
             ctx_requirements,
+            startup_ctx_requirements,
+            package_keys,
             box_requirements,
         })
     }
@@ -765,8 +769,7 @@ impl Engine {
         };
 
         // Optional ctx-requirements check. Each missing key becomes a
-        // `missing-context` warning with a file-level location (meta
-        // declarations don't carry per-key spans yet).
+        // `missing-context` warning at the function that declares it.
         if let Some(available) = available_ctx_keys {
             let call_graph = crate::lang::compiler::call_graph::CallGraph::build(&combined_program);
             let ctx_requirements = call_graph.resolve_user_ctx_requirements(&combined_program);
@@ -776,9 +779,12 @@ impl Engine {
                     available,
                 );
                 for missing in &result.missing {
-                    errors.add_warning(missing.to_compiler_error());
+                    let location = Self::function_location(&combined_program, &missing.namespace);
+                    errors.add_warning(missing.to_compiler_error(location));
                 }
             }
+            errors.package_keys = call_graph.resolve_user_package_keys(&combined_program);
+            errors.drop_missing_context(|key| available.contains(key));
         }
 
         // Merge in the deprecation warnings. They ride alongside errors so
@@ -1075,12 +1081,14 @@ impl Engine {
 
     pub(super) fn runtime_context_validation_policy(
         context_storage: Option<&AHashMap<String, crate::val::Val>>,
+        run_namespaces: Vec<String>,
     ) -> ContextValidationPolicy {
-        ContextValidationPolicy::RequireSatisfied(
-            context_storage
+        ContextValidationPolicy::RequireForRun {
+            available: context_storage
                 .map(|storage| storage.keys().cloned().collect())
                 .unwrap_or_default(),
-        )
+            run_namespaces,
+        }
     }
 
     /// Where a function is defined, for diagnostics about its meta (meta
@@ -1207,7 +1215,13 @@ impl Engine {
         conf: Option<&crate::val::Val>,
         context_policy: ContextValidationPolicy,
         color: bool,
-    ) -> Result<crate::lang::compiler::ctx_checker::ProgramCtxRequirements, String> {
+    ) -> Result<
+        (
+            crate::lang::compiler::ctx_checker::ProgramCtxRequirements,
+            crate::lang::compiler::call_graph::CallGraph,
+        ),
+        String,
+    > {
         // Validate event handlers (event parameter requirement) and every
         // function's `timeout` meta
         if let Err(e) = compiler.extract_event_handlers(combined_program) {
@@ -1229,14 +1243,27 @@ impl Engine {
         let call_graph = crate::lang::compiler::call_graph::CallGraph::build(combined_program);
 
         // Check context requirements using call graph resolution
-        // This only includes ctx requirements reachable from user code.
+        // This only includes ctx requirements reachable from user code, and
+        // for a run only those the run itself can reach.
         let ctx_requirements = call_graph.resolve_user_ctx_requirements(combined_program);
 
-        if ctx_requirements.has_requirements()
-            && let ContextValidationPolicy::RequireSatisfied(available_keys) = context_policy
-        {
+        let to_satisfy = match context_policy {
+            _ if !ctx_requirements.has_requirements() => None,
+            ContextValidationPolicy::CollectOnly => None,
+            ContextValidationPolicy::RequireSatisfied(available) => {
+                Some((ctx_requirements.clone(), available))
+            }
+            ContextValidationPolicy::RequireForRun {
+                available,
+                run_namespaces,
+            } => Some((
+                call_graph.resolve_run_ctx_requirements(combined_program, &run_namespaces),
+                available,
+            )),
+        };
+        if let Some((required, available_keys)) = to_satisfy {
             let ctx_result = crate::lang::compiler::ctx_checker::check_ctx_requirements(
-                &ctx_requirements,
+                &required,
                 &available_keys,
             );
 
@@ -1271,8 +1298,9 @@ impl Engine {
         }
 
         // Hand the resolved ctx requirements back so Execute mode can apply
-        // defaults and secret keys without rebuilding the call graph.
-        Ok(ctx_requirements)
+        // defaults and secret keys without rebuilding the call graph, and
+        // the graph for what else a check reports from it.
+        Ok((ctx_requirements, call_graph))
     }
 
     /// Unified pipeline for all operations (run, eval, test, repl)
@@ -1514,7 +1542,7 @@ impl Engine {
             }
         }
 
-        compiler.set_run_namespaces(run_namespaces);
+        compiler.set_run_namespaces(run_namespaces.clone());
 
         // Try comprehensive compilation with validation first
         let compile_result = {
@@ -1607,15 +1635,20 @@ impl Engine {
                 // A caller that collects warnings (`hot check`, `hot watch`)
                 // gets unset required context values as warnings instead of a
                 // failed check: values are supplied per environment, and
-                // `run`/`eval` still refuse to start without them. Callers
+                // `run`/`eval` refuse to start without those they reach. Callers
                 // without a warnings sink (the `hot dev` pre-check) keep the
                 // strict policy.
                 let context_policy = if warnings_out.is_some() {
                     ContextValidationPolicy::CollectOnly
                 } else {
-                    Self::runtime_context_validation_policy(context_storage.as_ref())
+                    ContextValidationPolicy::RequireSatisfied(
+                        context_storage
+                            .as_ref()
+                            .map(|storage| storage.keys().cloned().collect())
+                            .unwrap_or_default(),
+                    )
                 };
-                let ctx_requirements = Self::validate_compiled_program(
+                let (ctx_requirements, call_graph) = Self::validate_compiled_program(
                     &mut compiler,
                     &combined_program,
                     conf,
@@ -1623,9 +1656,7 @@ impl Engine {
                     color,
                 )?;
 
-                if let Some(out) = warnings_out
-                    && ctx_requirements.has_requirements()
-                {
+                if let Some(out) = warnings_out {
                     let available: AHashSet<String> = context_storage
                         .as_ref()
                         .map(|storage| storage.keys().cloned().collect())
@@ -1635,8 +1666,12 @@ impl Engine {
                         &available,
                     );
                     for missing in &ctx_result.missing {
-                        out.add_warning(missing.to_compiler_error());
+                        let location =
+                            Self::function_location(&combined_program, &missing.namespace);
+                        out.add_warning(missing.to_compiler_error(location));
                     }
+                    out.package_keys = call_graph.resolve_user_package_keys(&combined_program);
+                    out.drop_missing_context(|key| available.contains(key));
                 }
 
                 tracing::debug!(" Unified Pipeline: Check completed successfully");
@@ -1648,13 +1683,16 @@ impl Engine {
                 // (e.g. missing required ctx keys) for run/eval without a
                 // separate check pipeline pass. The returned ctx
                 // requirements are reused below for defaults/secret keys.
-                let ctx_requirements = {
+                let (ctx_requirements, _) = {
                     let _phase = crate::lang::phase_timing::phase("validate-compiled");
                     Self::validate_compiled_program(
                         &mut compiler,
                         &combined_program,
                         conf,
-                        Self::runtime_context_validation_policy(context_storage.as_ref()),
+                        Self::runtime_context_validation_policy(
+                            context_storage.as_ref(),
+                            run_namespaces,
+                        ),
                         color,
                     )?
                 };
@@ -3278,7 +3316,7 @@ fn (): Str { "unused" }
             &target_file,
             r#"::validation_target ns
 
-value 1
+value ::required_ctx/needs-key()
 "#,
         )
         .unwrap();
@@ -3305,6 +3343,46 @@ value 1
 
         let error = execute_target(&src_paths, &target_file).unwrap_err();
         assert!(error.contains("Missing required context variable 'api.key'"));
+    }
+
+    /// A run needs the keys it can reach: from its own file, and from the
+    /// project's values, which are computed first. A function that only an
+    /// event or a webhook would start doesn't hold it up.
+    #[test]
+    fn a_run_needs_only_the_keys_it_reaches() {
+        let run = |project_file: &str, target: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            let src_paths = write_required_ctx_src(temp.path());
+            std::fs::write(temp.path().join("src/other.hot"), project_file).unwrap();
+            let target_file = temp.path().join("target.hot");
+            std::fs::write(&target_file, format!("::target ns\n\n{target}\n")).unwrap();
+            execute_target(&src_paths, &target_file.to_string_lossy())
+        };
+        let handler = "::other ns\n\n\
+             on-order meta {on-event: \"order\", ctx: {\"order.key\": {required: true}}}\n\
+             fn (event: Map): Str { ::required_ctx/needs-key() }\n\n\
+             tools {pay: ::required_ctx/needs-key}\n";
+        run(handler, "value 1").unwrap();
+
+        let missing = |result: Result<crate::val::Val, String>| {
+            let error = result.unwrap_err();
+            let keys = ["api.key", "order.key"];
+            keys.map(|key| error.contains(&format!("context variable '{key}'")))
+        };
+        // Through a call, a function value and a Map of them.
+        assert_eq!(missing(run(handler, "x ::other/on-order({})")), [true; 2]);
+        assert_eq!(
+            missing(run(handler, "fns [::required_ctx/needs-key]")),
+            [true, false]
+        );
+        assert_eq!(missing(run(handler, "t [::other/tools]")), [true, false]);
+        // A value the project computes before the run starts, on its own or
+        // inside another.
+        let call = "::required_ctx/needs-key()";
+        for value in [call.to_string(), format!("{{key: [{call}]}}")] {
+            let file = format!("::other ns\n\ntoken {value}\n");
+            assert_eq!(missing(run(&file, "value 1")), [true, false], "{value}");
+        }
     }
 
     fn execute_target(src_paths: &[String], target_file: &str) -> Result<crate::val::Val, String> {

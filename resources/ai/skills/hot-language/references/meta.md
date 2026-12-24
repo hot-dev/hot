@@ -254,6 +254,11 @@ fn (path: Str): Map {
 Context values are secret by default. Set `secret: false` only for values safe
 to log.
 
+Packages such as `hot.dev/anthropic` don't require their API keys, since a call
+can pass its own. Run `hot context required --local` to list the keys your code
+and its packages use, with `SET` or `UNSET` and the command that sets each one.
+`hot check` prints a note for each package key that isn't set (since 3.0.30).
+
 ## Function Aliases with Metadata
 
 Aliases can carry metadata and then point at another function. This is useful

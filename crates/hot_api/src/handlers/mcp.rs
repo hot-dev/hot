@@ -25,6 +25,7 @@ use axum::{
     },
 };
 use base64::Engine;
+use futures::StreamExt;
 use hot::db::{build::Build, mcp_tool::McpTool, org::Org, project::Project};
 use hot::permission::actions;
 use hot::stream::{
@@ -397,21 +398,21 @@ fn is_legacy_protocol_version(version: &str) -> bool {
     LEGACY_PROTOCOL_VERSIONS.contains(&version)
 }
 
+/// Whether a request belongs to the stateless protocol. The body decides when it
+/// names a version. Otherwise the version header does: a client of an older
+/// version may still send the routing headers, and is served as that version.
 fn request_claims_modern(request: &JsonRpcRequest, headers: &HeaderMap) -> bool {
     if request_meta(request)
         .and_then(|meta| meta.get(META_PROTOCOL_VERSION))
         .is_some()
-        || headers.contains_key("mcp-method")
-        || headers.contains_key("mcp-name")
         || request.method == "server/discover"
     {
         return true;
     }
-
-    headers
-        .get("mcp-protocol-version")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|version| !is_legacy_protocol_version(version))
+    match headers.get("mcp-protocol-version") {
+        Some(version) => !version.to_str().is_ok_and(is_legacy_protocol_version),
+        None => headers.contains_key("mcp-method") || headers.contains_key("mcp-name"),
+    }
 }
 
 fn decode_routing_header(value: &HeaderValue) -> Result<String, String> {
@@ -485,7 +486,7 @@ fn validate_modern_request(
         json_rpc_http_response(
             StatusCode::BAD_REQUEST,
             id.clone(),
-            HEADER_MISMATCH,
+            INVALID_PARAMS,
             "Missing modern MCP request metadata",
             None,
         )
@@ -497,7 +498,7 @@ fn validate_modern_request(
             json_rpc_http_response(
                 StatusCode::BAD_REQUEST,
                 id.clone(),
-                HEADER_MISMATCH,
+                INVALID_PARAMS,
                 format!("Missing request metadata field '{}'", META_PROTOCOL_VERSION),
                 None,
             )
@@ -1028,170 +1029,158 @@ fn validate_json_schema_instance(
         .map_err(|error| format!("{} validation failed: {}", field, error))
 }
 
+/// Why a tool's `InputRequiredResult` cannot be sent to the client.
+#[derive(Debug)]
+enum InputRequiredError {
+    /// The tool returned a malformed result.
+    Invalid(String),
+    /// The result asks for input the client did not say it can give.
+    /// `required` is a `ClientCapabilities` object naming what is missing.
+    MissingCapabilities {
+        message: String,
+        required: JsonValue,
+    },
+}
+
+/// Capabilities an `InputRequiredResult` needs and the client did not declare.
+#[derive(Default)]
+struct MissingCapabilities {
+    names: Vec<String>,
+    required: serde_json::Map<String, JsonValue>,
+}
+
+impl MissingCapabilities {
+    fn require(&mut self, declared: &JsonValue, capability: &str, feature: Option<&str>) {
+        let declared = declared.get(capability).filter(|value| value.is_object());
+        let supported = match (capability, feature) {
+            // `elicitation: {}` is form mode; naming a mode limits it to those named.
+            ("elicitation", Some("form")) => declared.is_some_and(|elicitation| {
+                elicitation.get("form").is_some_and(JsonValue::is_object)
+                    || elicitation.get("url").is_none()
+            }),
+            (_, Some(feature)) => declared
+                .and_then(|capability| capability.get(feature))
+                .is_some_and(JsonValue::is_object),
+            (_, None) => declared.is_some(),
+        };
+        if supported {
+            return;
+        }
+        let entry = self
+            .required
+            .entry(capability)
+            .or_insert_with(|| serde_json::json!({}));
+        if let (Some(feature), Some(entry)) = (feature, entry.as_object_mut()) {
+            entry.insert(feature.to_string(), serde_json::json!({}));
+        }
+        let name = match feature {
+            Some(feature) => format!("{capability}.{feature}"),
+            None => capability.to_string(),
+        };
+        if !self.names.contains(&name) {
+            self.names.push(name);
+        }
+    }
+
+    fn into_result(self) -> Result<(), InputRequiredError> {
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        Err(InputRequiredError::MissingCapabilities {
+            message: format!(
+                "Client did not advertise capabilities this tool's input requests need: {}",
+                self.names.join(", ")
+            ),
+            required: JsonValue::Object(self.required),
+        })
+    }
+}
+
 fn input_required_result(
     result: &JsonValue,
     protocol: &ProtocolContext,
-) -> Result<Option<JsonValue>, String> {
+) -> Result<Option<JsonValue>, InputRequiredError> {
     if !protocol.is_modern()
         || result.get("resultType").and_then(JsonValue::as_str) != Some("input_required")
     {
         return Ok(None);
     }
 
+    let invalid =
+        |message: String| InputRequiredError::Invalid(format!("InputRequiredResult{message}"));
     let object = result
         .as_object()
-        .ok_or_else(|| "InputRequiredResult must be an object".to_string())?;
+        .ok_or_else(|| invalid(" must be an object".to_string()))?;
     let input_requests = object.get("inputRequests");
     let request_state = object.get("requestState");
     if input_requests.is_none() && request_state.is_none() {
-        return Err("InputRequiredResult must include inputRequests or requestState".to_string());
+        return Err(invalid(
+            " must include inputRequests or requestState".to_string(),
+        ));
     }
     if request_state.is_some_and(|value| !value.is_string()) {
-        return Err("InputRequiredResult.requestState must be a string".to_string());
+        return Err(invalid(".requestState must be a string".to_string()));
     }
 
     if let Some(input_requests) = input_requests {
         let requests = input_requests
             .as_object()
-            .ok_or_else(|| "InputRequiredResult.inputRequests must be an object".to_string())?;
+            .ok_or_else(|| invalid(".inputRequests must be an object".to_string()))?;
+        let declared = &protocol.client_capabilities;
+        let mut missing = MissingCapabilities::default();
         for (key, request) in requests {
-            let request = request.as_object().ok_or_else(|| {
-                format!(
-                    "InputRequiredResult.inputRequests.{} must be an object",
-                    key
-                )
-            })?;
+            let invalid = |message: &str| invalid(format!(".inputRequests.{key}{message}"));
+            let request = request
+                .as_object()
+                .ok_or_else(|| invalid(" must be an object"))?;
             let method = request
                 .get("method")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| {
-                    format!(
-                        "InputRequiredResult.inputRequests.{}.method must be a string",
-                        key
-                    )
-                })?;
-            if let Some(params) = request.get("params")
-                && !params.is_object()
-            {
-                return Err(format!(
-                    "InputRequiredResult.inputRequests.{}.params must be an object",
-                    key
-                ));
-            }
-            let capability = match method {
+                .ok_or_else(|| invalid(".method must be a string"))?;
+            let params = match request.get("params") {
+                None => None,
+                Some(JsonValue::Object(params)) => Some(params),
+                Some(_) => return Err(invalid(".params must be an object")),
+            };
+            match method {
                 "elicitation/create" => {
-                    let params = request.get("params").and_then(JsonValue::as_object).ok_or_else(
-                        || {
-                            format!(
-                                "InputRequiredResult.inputRequests.{}.params is required for elicitation/create",
-                                key
-                            )
-                        },
-                    )?;
+                    let params = params
+                        .ok_or_else(|| invalid(".params is required for elicitation/create"))?;
                     if !params.get("message").is_some_and(JsonValue::is_string) {
-                        return Err(format!(
-                            "InputRequiredResult.inputRequests.{}.params.message must be a string",
-                            key
-                        ));
+                        return Err(invalid(".params.message must be a string"));
                     }
-                    if params
-                        .get("mode")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(|mode| !matches!(mode, "form" | "url"))
-                    {
-                        return Err(format!(
-                            "InputRequiredResult.inputRequests.{}.params.mode must be 'form' or 'url'",
-                            key
-                        ));
-                    }
-                    let elicitation = protocol
-                        .client_capabilities
-                        .get("elicitation")
-                        .and_then(JsonValue::as_object)
-                        .ok_or_else(|| {
-                            format!(
-                                "Client did not advertise the 'elicitation' capability required by input request '{}'",
-                                key
-                            )
-                        })?;
-                    if params.get("mode").and_then(JsonValue::as_str) == Some("url")
-                        && !elicitation.get("url").is_some_and(JsonValue::is_object)
-                    {
-                        return Err(format!(
-                            "Client did not advertise the 'elicitation.url' capability required by input request '{}'",
-                            key
-                        ));
-                    }
-                    "elicitation"
+                    let mode = match params.get("mode").and_then(JsonValue::as_str) {
+                        None | Some("form") => "form",
+                        Some("url") => "url",
+                        Some(_) => return Err(invalid(".params.mode must be 'form' or 'url'")),
+                    };
+                    missing.require(declared, "elicitation", Some(mode));
                 }
                 "sampling/createMessage" => {
-                    let params = request.get("params").and_then(JsonValue::as_object).ok_or_else(
-                        || {
-                            format!(
-                                "InputRequiredResult.inputRequests.{}.params is required for sampling/createMessage",
-                                key
-                            )
-                        },
-                    )?;
+                    let params = params
+                        .ok_or_else(|| invalid(".params is required for sampling/createMessage"))?;
                     if !params.get("messages").is_some_and(JsonValue::is_array)
                         || !params.get("maxTokens").is_some_and(JsonValue::is_number)
                     {
-                        return Err(format!(
-                            "InputRequiredResult.inputRequests.{}.params requires messages and maxTokens",
-                            key
-                        ));
+                        return Err(invalid(".params requires messages and maxTokens"));
                     }
-                    let sampling = protocol
-                        .client_capabilities
-                        .get("sampling")
-                        .and_then(JsonValue::as_object)
-                        .ok_or_else(|| {
-                            format!(
-                                "Client did not advertise the 'sampling' capability required by input request '{}'",
-                                key
-                            )
-                        })?;
+                    missing.require(declared, "sampling", None);
                     if params
                         .get("includeContext")
                         .and_then(JsonValue::as_str)
                         .is_some_and(|value| value != "none")
-                        && !sampling.get("context").is_some_and(JsonValue::is_object)
                     {
-                        return Err(format!(
-                            "Client did not advertise the 'sampling.context' capability required by input request '{}'",
-                            key
-                        ));
+                        missing.require(declared, "sampling", Some("context"));
                     }
-                    if (params.contains_key("tools") || params.contains_key("toolChoice"))
-                        && !sampling.get("tools").is_some_and(JsonValue::is_object)
-                    {
-                        return Err(format!(
-                            "Client did not advertise the 'sampling.tools' capability required by input request '{}'",
-                            key
-                        ));
+                    if params.contains_key("tools") || params.contains_key("toolChoice") {
+                        missing.require(declared, "sampling", Some("tools"));
                     }
-                    "sampling"
                 }
-                "roots/list" => "roots",
-                _ => {
-                    return Err(format!(
-                        "InputRequiredResult.inputRequests.{} has unsupported method '{}'",
-                        key, method
-                    ));
-                }
-            };
-            if !matches!(method, "elicitation/create" | "sampling/createMessage")
-                && !protocol
-                    .client_capabilities
-                    .get(capability)
-                    .is_some_and(JsonValue::is_object)
-            {
-                return Err(format!(
-                    "Client did not advertise the '{}' capability required by input request '{}'",
-                    capability, key
-                ));
+                "roots/list" => missing.require(declared, "roots", None),
+                _ => return Err(invalid(&format!(" has unsupported method '{method}'"))),
             }
         }
+        missing.into_result()?;
     }
 
     let mut output = object.clone();
@@ -1388,14 +1377,8 @@ async fn try_authenticate(
     db: &Arc<hot::db::DatabasePool>,
     headers: &HeaderMap,
 ) -> Result<Option<(AuthContext, hot::db::api_key::ApiKey)>, (StatusCode, Json<ApiErrorResponse>)> {
-    let auth_header = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        Some(h) => h,
-        None => return Ok(None),
-    };
-
-    let token = match auth_header.strip_prefix("Bearer ") {
-        Some(t) if !t.is_empty() => t,
-        _ => return Ok(None),
+    let Some(token) = crate::auth::bearer_token(headers) else {
+        return Ok(None);
     };
 
     let authenticated = authenticate_or_reject(db, token).await?;
@@ -2172,6 +2155,65 @@ async fn handle_tools_list(
     )))
 }
 
+/// How long a modern `tools/call` waits for its first frame before the response
+/// commits to an SSE stream and its HTTP status can no longer change.
+const REJECTION_GRACE: Duration = Duration::from_secs(10);
+
+/// One message of a `tools/call` response.
+enum CallFrame {
+    Message(String),
+    /// An error the spec answers with HTTP 400. It keeps that status when no
+    /// other frame went out first; after that it is an ordinary SSE message.
+    Rejected(Box<JsonRpcResponse>),
+}
+
+impl CallFrame {
+    fn message(message: &impl Serialize) -> Self {
+        Self::Message(serde_json::to_string(message).unwrap_or_default())
+    }
+
+    fn into_event(self) -> SseEvent {
+        let data = match self {
+            Self::Message(data) => data,
+            Self::Rejected(response) => serde_json::to_string(&response).unwrap_or_default(),
+        };
+        SseEvent::default().event("message").data(data)
+    }
+}
+
+/// The token a client sends to ask for `notifications/progress`.
+fn progress_token(params: Option<&JsonValue>) -> Option<JsonValue> {
+    params?
+        .get("_meta")?
+        .get("progressToken")
+        .filter(|token| token.is_string() || token.is_number())
+        .cloned()
+}
+
+/// Turns the payload of a tool's `progress` stream event into the parameters of
+/// a progress notification. Returns `None` for a payload without a numeric
+/// `progress`, or one that does not increase, which the spec forbids sending.
+fn progress_params(
+    token: &JsonValue,
+    payload: &JsonValue,
+    last: &mut Option<f64>,
+) -> Option<JsonValue> {
+    let progress = payload.get("progress")?;
+    let value = progress.as_f64()?;
+    if last.is_some_and(|last| value <= last) {
+        return None;
+    }
+    *last = Some(value);
+    let mut params = serde_json::json!({"progressToken": token, "progress": progress});
+    if let Some(total) = payload.get("total").filter(|total| total.is_number()) {
+        params["total"] = total.clone();
+    }
+    if let Some(message) = payload.get("message").filter(|text| text.is_string()) {
+        params["message"] = message.clone();
+    }
+    Some(params)
+}
+
 /// Handle tools/call with an SSE streaming response for both protocol eras.
 ///
 /// Per the MCP Streamable HTTP spec, the server MAY respond to JSON-RPC
@@ -2198,6 +2240,7 @@ async fn handle_tools_call_streaming(
     headers: &HeaderMap,
     protocol: ProtocolContext,
 ) -> Result<axum::response::Response, (StatusCode, Json<ApiErrorResponse>)> {
+    let progress_token = progress_token(params.as_ref());
     // Parse params directly from the already-parsed JSON object.
     let call_params: ToolsCallParams = match params {
         Some(p) => match ToolsCallParams::from_json_value(p) {
@@ -2224,16 +2267,17 @@ async fn handle_tools_call_streaming(
         }
     };
     if protocol.is_modern()
-        && call_params
-            .input_responses
-            .as_ref()
-            .is_some_and(|value| !value.is_object())
+        && call_params.input_responses.as_ref().is_some_and(|value| {
+            !value
+                .as_object()
+                .is_some_and(|responses| responses.values().all(JsonValue::is_object))
+        })
     {
         return Ok(json_rpc_http_response(
             StatusCode::BAD_REQUEST,
             id,
             INVALID_PARAMS,
-            "tools/call inputResponses must be an object".to_string(),
+            "tools/call inputResponses must be an object of response objects".to_string(),
             None,
         ));
     }
@@ -2278,16 +2322,25 @@ async fn handle_tools_call_streaming(
             Some((auth_ctx, _)) => {
                 let tool_resource = format!("mcp:{}/{}", ctx.service, call_params.name);
                 if !auth_ctx.has_permission(&tool_resource, actions::EXECUTE) {
-                    return Ok(Json(JsonRpcResponse::error(
+                    let message = format!(
+                        "Credential does not have execute permission for tool '{}'",
+                        call_params.name
+                    );
+                    let challenge = crate::auth::bearer_challenge(&[
+                        ("error", "insufficient_scope"),
+                        ("error_description", &message),
+                    ]);
+                    let mut response = json_rpc_http_response(
+                        StatusCode::FORBIDDEN,
                         id,
                         INVALID_PARAMS,
-                        format!(
-                            "Credential does not have execute permission for tool '{}'",
-                            call_params.name
-                        ),
+                        message,
                         None,
-                    ))
-                    .into_response());
+                    );
+                    response
+                        .headers_mut()
+                        .insert(axum::http::header::WWW_AUTHENTICATE, challenge);
+                    return Ok(response);
                 }
                 guard_permissions.push((tool_resource, actions::EXECUTE.to_string()));
             }
@@ -2607,6 +2660,7 @@ async fn handle_tools_call_streaming(
     // =====================================================================
     let request_id = id;
     let emit_info_logs = !protocol.is_modern() || protocol.should_emit_info_logs();
+    let hold_for_rejection = protocol.is_modern();
     let output_schema = tool.output_schema.clone().map(|schema| {
         if protocol.is_modern() {
             schema
@@ -2624,7 +2678,7 @@ async fn handle_tools_call_streaming(
     let result_db = stream_db.clone();
     let result_blob_store = blob_store;
     let result_env = ctx.env.env_id;
-    let sse_stream = async_stream::stream! {
+    let frames = async_stream::stream! {
         use hot::stream::{StreamEvent, StreamNext};
 
         let _inflight_guard = inflight_guard;
@@ -2632,6 +2686,7 @@ async fn handle_tools_call_streaming(
             + tokio::time::Duration::from_secs(timeout_seconds);
         let mut subscriber = subscriber;
         let mut timed_out = false;
+        let mut last_progress = None;
 
         // The terminal event carries the result/error directly — no DB
         // round-trip needed. This avoids a race where the pub/sub event
@@ -2666,14 +2721,21 @@ async fn handle_tools_call_streaming(
                                         }
                                     }
                                 });
-                                if let Ok(data) = serde_json::to_string(&notification) {
-                                    yield Ok::<SseEvent, Infallible>(
-                                        SseEvent::default().event("message").data(data)
-                                    );
-                                }
+                                yield CallFrame::message(&notification);
                             }
                         }
                         StreamNext::Event(StreamEvent::StreamData { data_type, payload, .. }) => {
+                            if let Some(ref token) = progress_token
+                                && data_type == "progress"
+                                && let Some(params) =
+                                    progress_params(token, &payload, &mut last_progress)
+                            {
+                                yield CallFrame::message(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/progress",
+                                    "params": params
+                                }));
+                            }
                             if emit_info_logs {
                                 let notification = serde_json::json!({
                                     "jsonrpc": "2.0",
@@ -2687,11 +2749,7 @@ async fn handle_tools_call_streaming(
                                         }
                                     }
                                 });
-                                if let Ok(data) = serde_json::to_string(&notification) {
-                                    yield Ok::<SseEvent, Infallible>(
-                                        SseEvent::default().event("message").data(data)
-                                    );
-                                }
+                                yield CallFrame::message(&notification);
                             }
                         }
                         StreamNext::Event(StreamEvent::RunStop {
@@ -2748,31 +2806,26 @@ async fn handle_tools_call_streaming(
                     match input_required_result(result, &protocol) {
                         Ok(Some(input_required)) => {
                             let response = JsonRpcResponse::success(request_id, input_required);
-                            if let Ok(data) = serde_json::to_string(&response) {
-                                yield Ok::<SseEvent, Infallible>(
-                                    SseEvent::default().event("message").data(data)
-                                );
-                            }
+                            yield CallFrame::message(&response);
                             return;
                         }
                         Ok(None) => {}
-                        Err(message) => {
-                            let code = if message.starts_with("Client did not advertise") {
-                                UNSUPPORTED_CLIENT_CAPABILITY
-                            } else {
-                                INTERNAL_ERROR
-                            };
-                            let response = JsonRpcResponse::error(
+                        Err(InputRequiredError::MissingCapabilities { message, required }) => {
+                            yield CallFrame::Rejected(Box::new(JsonRpcResponse::error(
                                 request_id,
-                                code,
+                                UNSUPPORTED_CLIENT_CAPABILITY,
+                                message,
+                                Some(serde_json::json!({"requiredCapabilities": required})),
+                            )));
+                            return;
+                        }
+                        Err(InputRequiredError::Invalid(message)) => {
+                            yield CallFrame::message(&JsonRpcResponse::error(
+                                request_id,
+                                INTERNAL_ERROR,
                                 message,
                                 None,
-                            );
-                            if let Ok(data) = serde_json::to_string(&response) {
-                                yield Ok::<SseEvent, Infallible>(
-                                    SseEvent::default().event("message").data(data)
-                                );
-                            }
+                            ));
                             return;
                         }
                     }
@@ -2794,11 +2847,7 @@ async fn handle_tools_call_streaming(
                         message,
                         None,
                     );
-                    if let Ok(data) = serde_json::to_string(&response) {
-                        yield Ok::<SseEvent, Infallible>(
-                            SseEvent::default().event("message").data(data)
-                        );
-                    }
+                    yield CallFrame::message(&response);
                     return;
                 }
                 let content = match result {
@@ -2882,23 +2931,37 @@ async fn handle_tools_call_streaming(
             }
         };
 
-        if let Ok(data) = serde_json::to_string(&response) {
-            yield Ok::<SseEvent, Infallible>(
-                SseEvent::default().event("message").data(data)
-            );
-        }
+        yield CallFrame::message(&response);
     };
 
-    // KeepAlive sends SSE comments to prevent ALB/proxy idle timeout
-    let mut response = Sse::new(crate::auth::guard_stream(
-        sse_stream,
+    let mut frames = Box::pin(crate::auth::guard_stream(
+        frames,
         stream_db,
         stream_auth,
         stream_scope,
         guard_permissions,
-    ))
-    .keep_alive(KeepAlive::default())
-    .into_response();
+    ));
+    // Only a modern call can be rejected once its tool has run, so only modern
+    // calls hold the response headers for the first frame.
+    let first = if hold_for_rejection {
+        match tokio::time::timeout(REJECTION_GRACE, frames.next()).await {
+            Ok(Some(CallFrame::Rejected(response))) => {
+                return Ok((StatusCode::BAD_REQUEST, Json(*response)).into_response());
+            }
+            Ok(first) => first,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let events = futures::stream::iter(first)
+        .chain(frames)
+        .map(|frame| Ok::<SseEvent, Infallible>(frame.into_event()));
+
+    // KeepAlive sends SSE comments to prevent ALB/proxy idle timeout
+    let mut response = Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response();
     response
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -4049,20 +4112,27 @@ mod tests {
 
     #[test]
     fn test_protocol_era_detection_keeps_legacy_version_headers_legacy() {
-        let request = JsonRpcRequest {
+        let mut request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(json!(1)),
             method: "tools/list".to_string(),
             params: None,
         };
         let mut headers = HeaderMap::new();
+        assert!(!request_claims_modern(&request, &headers));
+        // Only the stateless protocol has the routing headers, but a client that
+        // also names an older version is served as that version.
+        headers.insert("mcp-method", HeaderValue::from_static("tools/list"));
+        assert!(request_claims_modern(&request, &headers));
         headers.insert(
             "mcp-protocol-version",
             HeaderValue::from_static("2025-11-25"),
         );
         assert!(!request_claims_modern(&request, &headers));
-
-        headers.insert("mcp-method", HeaderValue::from_static("tools/list"));
+        // The body wins, so the header that disagrees with it is reported.
+        request.params = Some(json!({"_meta": {
+            (META_PROTOCOL_VERSION): MODERN_PROTOCOL_VERSION,
+        }}));
         assert!(request_claims_modern(&request, &headers));
     }
 
@@ -4260,7 +4330,11 @@ mod tests {
             &protocol,
         )
         .unwrap_err();
-        assert!(error.contains("sampling"));
+        let InputRequiredError::MissingCapabilities { message, required } = error else {
+            panic!("expected missing capabilities, got {error:?}");
+        };
+        assert!(message.contains("sampling"));
+        assert_eq!(required, json!({"sampling": {}}));
     }
 
     #[test]
@@ -4286,7 +4360,10 @@ mod tests {
             &form_only,
         )
         .unwrap_err();
-        assert!(url_error.contains("elicitation.url"));
+        let InputRequiredError::MissingCapabilities { required, .. } = url_error else {
+            panic!("expected missing capabilities, got {url_error:?}");
+        };
+        assert_eq!(required, json!({"elicitation": {"url": {}}}));
 
         let sampling_without_tools = ProtocolContext {
             era: ProtocolEra::Modern,
@@ -4310,7 +4387,94 @@ mod tests {
             &sampling_without_tools,
         )
         .unwrap_err();
-        assert!(tools_error.contains("sampling.tools"));
+        let InputRequiredError::MissingCapabilities { message, required } = tools_error else {
+            panic!("expected missing capabilities, got {tools_error:?}");
+        };
+        assert!(message.contains("sampling.tools"));
+        assert_eq!(required, json!({"sampling": {"tools": {}}}));
+    }
+
+    #[test]
+    fn test_input_required_result_names_every_missing_capability() {
+        let url_only = ProtocolContext {
+            era: ProtocolEra::Modern,
+            log_level: None,
+            client_capabilities: json!({"elicitation": {"url": {}}}),
+        };
+        let error = input_required_result(
+            &json!({
+                "resultType": "input_required",
+                "inputRequests": {
+                    "name": {
+                        "method": "elicitation/create",
+                        "params": {"message": "Your name?"}
+                    },
+                    "files": {"method": "roots/list"}
+                }
+            }),
+            &url_only,
+        )
+        .unwrap_err();
+        let InputRequiredError::MissingCapabilities { required, .. } = error else {
+            panic!("expected missing capabilities, got {error:?}");
+        };
+        assert_eq!(required, json!({"elicitation": {"form": {}}, "roots": {}}));
+    }
+
+    #[test]
+    fn test_progress_params_follow_the_client_token_and_only_increase() {
+        let params = json!({"name": "t", "_meta": {"progressToken": 7}});
+        let token = progress_token(Some(&params)).unwrap();
+        let mut last = None;
+        assert_eq!(
+            progress_params(
+                &token,
+                &json!({"progress": 0, "total": 100, "message": "Starting", "extra": 1}),
+                &mut last,
+            ),
+            Some(json!({"progressToken": 7, "progress": 0, "total": 100, "message": "Starting"}))
+        );
+        assert_eq!(
+            progress_params(&token, &json!({"progress": 0}), &mut last),
+            None
+        );
+        assert_eq!(
+            progress_params(&token, &json!({"progress": 0.5, "total": "?"}), &mut last),
+            Some(json!({"progressToken": 7, "progress": 0.5}))
+        );
+        assert_eq!(
+            progress_params(&token, &json!({"percent": 90}), &mut last),
+            None
+        );
+        assert_eq!(
+            progress_token(Some(&json!({"_meta": {"progressToken": {}}}))),
+            None
+        );
+        assert_eq!(progress_token(None), None);
+    }
+
+    #[test]
+    fn test_modern_request_without_required_metadata_is_invalid_params() {
+        let headers = modern_headers("tools/list", None);
+        let mut bare = modern_request("tools/list", json!({}));
+        bare.params = Some(json!({}));
+        let mut unversioned = modern_request("tools/list", json!({}));
+        if let Some(meta) = unversioned
+            .params
+            .as_mut()
+            .and_then(|params| params["_meta"].as_object_mut())
+        {
+            meta.remove(META_PROTOCOL_VERSION);
+        }
+        for request in [bare, unversioned] {
+            let response = validate_modern_request(&request, &headers).unwrap_err();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body =
+                futures::executor::block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                    .unwrap();
+            let body: JsonValue = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], INVALID_PARAMS);
+        }
     }
 
     #[test]

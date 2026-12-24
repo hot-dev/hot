@@ -71,7 +71,7 @@ meta ["test"] fn () {
     assert-request(::invoke/invoke-llama(MODEL, "hi", echo()), u)
     assert-request(::invoke/invoke-mistral(MODEL, "hi", echo()), u)
 
-    assert(contains(sent(::invoke/invoke-claude("hi", echo())).url, "/model/anthropic.claude-3-haiku-20240307-v1%3A0/invoke"), "the prompt arity")
+    assert(contains(sent(::invoke/invoke-claude("hi", echo())).url, "/model/global.anthropic.claude-haiku-5-5/invoke"), "the prompt arity")
 }
 
 test-converse-opts-reach-the-request
@@ -194,4 +194,30 @@ meta ["test"] fn () {
     result ::converse/converse-stream(MODEL, msgs, echo())
     assert(is-err(result), "converse-stream returns an Err on a non-2xx")
     assert-eq(418, err-value(result).status)
+}
+
+// Models that think answer with a reasoning block before the text.
+test-chat-skips-the-reasoning-block
+meta ["test"] fn () {
+    body {
+        output: {message: {role: "assistant", content: [
+            {reasoningContent: {reasoningText: {text: "", signature: "sig"}}},
+            {text: "Paris is "},
+            {text: "the capital."}
+        ]}},
+        stopReason: "end_turn",
+        usage: {inputTokens: 1, outputTokens: 2}
+    }
+
+    opts answer({"content-type": "application/json"}, body)
+
+    assert-eq("Paris is the capital.", ::chat/chat(MODEL, "hi", opts))
+    assert-eq("Paris is the capital.", ::chat/chat-with-image(MODEL, "hi", "png", "aGk=", opts))
+
+    turn ::chat/converse-multi(MODEL, [], "hi", null, opts)
+    assert-eq("Paris is the capital.", turn.response)
+    assert-eq("Paris is the capital.", first(last(turn.history).content).text)
+
+    empty-body answer({"content-type": "application/json"}, {stopReason: "end_turn"})
+    assert-eq("", ::chat/chat(MODEL, "hi", empty-body), "a reply with no output is empty text")
 }

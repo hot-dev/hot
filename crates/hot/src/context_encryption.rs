@@ -15,6 +15,15 @@ pub struct ContextEncryption {
     master_key: [u8; 32],
 }
 
+/// Whether the `.gitignore` of the current directory covers `path`, as the
+/// one `hot init` writes covers the dev key.
+fn is_ignored_by_git(path: &std::path::Path) -> bool {
+    let (gitignore, _) = ignore::gitignore::Gitignore::new(".gitignore");
+    gitignore
+        .matched_path_or_any_parents(path, false)
+        .is_ignore()
+}
+
 impl ContextEncryption {
     /// Load master key from environment variable HOT_ENCRYPTION_KEY
     pub fn from_env() -> Result<Self, EncryptionError> {
@@ -122,7 +131,9 @@ impl ContextEncryption {
             // Generate new dev key
             eprintln!("⚠️  Generating local development encryption key");
             eprintln!("⚠️  Stored in hot/dev.key (DO NOT use in production)");
-            eprintln!("⚠️  Add hot/dev.key to .gitignore if sharing code");
+            if !is_ignored_by_git(key_path) {
+                eprintln!("⚠️  Add hot/dev.key to .gitignore if sharing code");
+            }
 
             let key = Self::generate_key();
 

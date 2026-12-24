@@ -2164,6 +2164,8 @@ Removes a custom domain. The domain must belong to the authenticated environment
 
 ## Error Codes
 
+A `401` response has a `WWW-Authenticate: Bearer` header. It includes `error="invalid_token"` when the request sent a credential that isn't valid.
+
 | Code | HTTP Status | Description |
 |------|-------------|-------------|
 | `bad_request` | 400 | Invalid request body or parameters |

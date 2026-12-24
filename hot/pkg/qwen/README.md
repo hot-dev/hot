@@ -7,7 +7,7 @@ Qwen bindings for Hot. Qwen models are served by [Alibaba Cloud Model Studio](ht
 Add this to the `deps` in your `hot.hot` file:
 
 ```hot
-"hot.dev/qwen": "1.0.10"
+"hot.dev/qwen": "1.0.11"
 ```
 
 It pulls in `hot.dev/openai` 1.3.6 and `hot.dev/hot-ai` 1.11.0.
