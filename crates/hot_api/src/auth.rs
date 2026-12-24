@@ -953,13 +953,62 @@ const NOT_AUTHORIZED: &str = "Credential does not authorize this API action";
 /// API keys replaced both in 3.0.1; the token no longer authenticates anywhere.
 const RETIRED_MANAGEMENT_PREFIX: &str = "hm_";
 
-/// The bearer token of a request, if it sent one.
+/// The bearer token of a request, if it sent one. Scheme names are
+/// case-insensitive (RFC 9110 section 11.1).
 pub(crate) fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty())
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let (scheme, token) = header.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// A `WWW-Authenticate: Bearer` challenge (RFC 6750 section 3). Values are
+/// quoted strings: quotes and backslashes are escaped, and anything a header
+/// cannot carry becomes a space.
+pub(crate) fn bearer_challenge(params: &[(&str, &str)]) -> axum::http::HeaderValue {
+    let mut challenge = String::from("Bearer realm=\"hot\"");
+    for (name, value) in params {
+        challenge.push_str(", ");
+        challenge.push_str(name);
+        challenge.push_str("=\"");
+        for character in value.chars() {
+            match character {
+                '"' | '\\' => challenge.extend(['\\', character]),
+                ' '..='~' => challenge.push(character),
+                _ => challenge.push(' '),
+            }
+        }
+        challenge.push('"');
+    }
+    axum::http::HeaderValue::from_str(&challenge)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("Bearer realm=\"hot\""))
+}
+
+/// Adds the challenge every 401 must carry (RFC 9110 section 15.5.2), unless
+/// the handler already set one. A request that sent no credential is not told
+/// it sent a bad one.
+pub(crate) fn challenge_unauthorized(mut response: Response, sent_credential: bool) -> Response {
+    use axum::http::header::WWW_AUTHENTICATE;
+    if response.status() == StatusCode::UNAUTHORIZED
+        && !response.headers().contains_key(WWW_AUTHENTICATE)
+    {
+        let challenge = if sent_credential {
+            bearer_challenge(&[
+                ("error", "invalid_token"),
+                (
+                    "error_description",
+                    "The credential is invalid, expired or revoked",
+                ),
+            ])
+        } else {
+            bearer_challenge(&[])
+        };
+        response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
+    }
+    response
 }
 
 pub(crate) fn missing_credential() -> AuthRejection {
@@ -1035,6 +1084,58 @@ pub(crate) async fn authenticate_or_reject(
 /// Whether a token is a retired `hm_` management credential.
 pub(crate) fn is_retired_management_token(token: &str) -> bool {
     token.starts_with(RETIRED_MANAGEMENT_PREFIX)
+}
+
+#[cfg(test)]
+mod bearer_tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    fn token(value: &'static str) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
+        bearer_token(&headers).map(str::to_owned)
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for value in ["Bearer hot_a", "bearer hot_a", "BEARER  hot_a "] {
+            assert_eq!(token(value).as_deref(), Some("hot_a"), "{value}");
+        }
+        for value in ["Bearer", "Bearer ", "Basic hot_a", "Bearerhot_a", "hot_a"] {
+            assert_eq!(token(value), None, "{value}");
+        }
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn challenge_values_are_quoted_strings() {
+        assert_eq!(bearer_challenge(&[]), "Bearer realm=\"hot\"");
+        assert_eq!(
+            bearer_challenge(&[("error_description", "a \"b\" \\ \u{e9}\r\nX: y")]),
+            "Bearer realm=\"hot\", error_description=\"a \\\"b\\\" \\\\    X: y\""
+        );
+    }
+
+    #[test]
+    fn only_a_sent_credential_is_called_invalid() {
+        let challenge = |status: StatusCode, sent| {
+            challenge_unauthorized(status.into_response(), sent)
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .map(|value| value.to_str().unwrap().to_owned())
+        };
+        assert_eq!(
+            challenge(StatusCode::UNAUTHORIZED, false).as_deref(),
+            Some("Bearer realm=\"hot\"")
+        );
+        assert!(
+            challenge(StatusCode::UNAUTHORIZED, true)
+                .unwrap()
+                .contains("error=\"invalid_token\"")
+        );
+        assert_eq!(challenge(StatusCode::FORBIDDEN, true), None);
+    }
 }
 
 #[cfg(test)]

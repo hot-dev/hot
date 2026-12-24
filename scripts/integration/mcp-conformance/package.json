@@ -1,0 +1,8 @@
+{
+  "name": "hot-mcp-conformance",
+  "private": true,
+  "description": "Pins the MCP conformance suite that run.sh runs against Hot",
+  "dependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0"
+  }
+}

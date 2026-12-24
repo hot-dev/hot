@@ -242,7 +242,8 @@ pub async fn webhook_catch_all_handler(
         )
     };
 
-    webhook_handler_inner(
+    let sent_credential = crate::auth::bearer_token(&headers).is_some();
+    let result = webhook_handler_inner(
         &db,
         &conf,
         &stream_pubsub,
@@ -256,7 +257,14 @@ pub async fn webhook_catch_all_handler(
         body,
         source,
     )
-    .await
+    .await;
+    match result {
+        // A 401 the webhook's own function returned is an `Ok` and stays as is.
+        Err(rejection) if rejection.0 == StatusCode::UNAUTHORIZED => Ok(
+            crate::auth::challenge_unauthorized(rejection.into_response(), sent_credential),
+        ),
+        result => result,
+    }
 }
 
 fn validate_authority_host(raw: &str) -> Option<String> {
@@ -516,13 +524,7 @@ async fn webhook_handler_inner(
     let auth_result: Option<(AuthContext, hot::db::api_key::ApiKey)> = if endpoint.auth_mode()
         == "required"
     {
-        let auth_header = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-
-        let token = auth_header.strip_prefix("Bearer ").unwrap_or("");
-        if token.is_empty() {
+        let Some(token) = crate::auth::bearer_token(&headers) else {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(ApiErrorResponse::new(
@@ -530,7 +532,7 @@ async fn webhook_handler_inner(
                     "Webhook endpoint requires authentication. Provide Authorization: Bearer <token>",
                 )),
             ));
-        }
+        };
 
         // Authenticate via the shared path (handles API keys, sessions, service keys)
         let authenticated = authenticate_or_reject(db, token).await?;
