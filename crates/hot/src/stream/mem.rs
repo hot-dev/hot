@@ -5,10 +5,9 @@
 
 use super::wakeup::{TaskWakeupGuard, TaskWakeupHub};
 use super::{
-    EnvEvent, EnvPublisher, EnvSubscriber, EnvSubscriberFactory, McpSseTransportSessionBinding,
-    McpSseTransportSessionStore, Resumed, StreamEvent, StreamNext, StreamPubSubError,
-    StreamPublisher, StreamSubscriber, StreamSubscriberFactory, channel_name, legacy_channel_name,
-    parse_position,
+    EnvEvent, EnvPublisher, EnvSubscriber, EnvSubscriberFactory, Resumed, StreamEvent, StreamNext,
+    StreamPubSubError, StreamPublisher, StreamSubscriber, StreamSubscriberFactory, channel_name,
+    legacy_channel_name, parse_position,
 };
 use ahash::AHashMap;
 use async_trait::async_trait;
@@ -28,6 +27,9 @@ const CHANNEL_CAPACITY: usize = 256;
 const RECENT_EVENTS: usize = 1000;
 /// How long a channel nobody uses is kept.
 const CHANNEL_IDLE: Duration = Duration::from_secs(10 * 60);
+/// How long a task's messages are kept after the newest one, as long as the
+/// Redis back end keeps them.
+const TASK_HISTORY_IDLE: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 
 /// One channel: live delivery, and the newest events for subscriptions that
 /// continue. Sequence numbers count the events of all channels, so one can't
@@ -154,8 +156,6 @@ pub struct MemStreamPubSub {
     /// When this pub/sub was made, in milliseconds. Its positions name it, so
     /// one from before a restart is not taken for one of now.
     epoch: u64,
-    /// Ephemeral MCP HTTP+SSE transport session bindings.
-    mcp_sse_transport_sessions: Arc<RwLock<AHashMap<Uuid, McpSseTransportSessionBinding>>>,
     /// In-process wakeup hub for `::hot::task/await`.
     task_wakeups: Arc<TaskWakeupHub>,
 }
@@ -169,7 +169,6 @@ impl MemStreamPubSub {
             env_channels: Arc::new(RwLock::new(AHashMap::new())),
             sequence: Arc::new(AtomicU64::new(0)),
             epoch: chrono::Utc::now().timestamp_millis().unsigned_abs(),
-            mcp_sse_transport_sessions: Arc::new(RwLock::new(AHashMap::new())),
             task_wakeups: Arc::new(TaskWakeupHub::new()),
         }
     }
@@ -242,26 +241,6 @@ impl MemStreamPubSub {
         };
         (subscriber, complete)
     }
-
-    /// Clean up channels with no active receivers
-    /// This prevents memory leaks from accumulated channels
-    pub async fn cleanup_empty_channels(&self) {
-        self.task_history
-            .write()
-            .await
-            .retain(|_, (_, updated)| updated.elapsed() < Duration::from_secs(8 * 24 * 60 * 60));
-        self.channels
-            .write()
-            .await
-            .retain(|_, channel| !channel.is_idle());
-        self.env_channels
-            .write()
-            .await
-            .retain(|_, channel| !channel.is_idle());
-
-        let mut transport_sessions = self.mcp_sse_transport_sessions.write().await;
-        transport_sessions.retain(|_, binding| !binding.is_expired());
-    }
 }
 
 impl Default for MemStreamPubSub {
@@ -282,6 +261,9 @@ impl StreamPublisher for MemStreamPubSub {
             None
         };
         if let Some(history) = history.as_mut() {
+            if !history.contains_key(&channel_key) {
+                history.retain(|_, (_, updated)| updated.elapsed() < TASK_HISTORY_IDLE);
+            }
             let (entries, updated) = history
                 .entry(channel_key.clone())
                 .or_insert_with(|| (VecDeque::new(), std::time::Instant::now()));
@@ -374,53 +356,6 @@ impl StreamSubscriber for MemStreamSubscriber {
 
     fn position(&self) -> Option<String> {
         Some(format!("{}-{}", self.epoch, self.feed.position))
-    }
-}
-
-#[async_trait]
-impl McpSseTransportSessionStore for MemStreamPubSub {
-    async fn put_mcp_sse_transport_session(
-        &self,
-        binding: McpSseTransportSessionBinding,
-        _ttl: Duration,
-    ) -> Result<(), StreamPubSubError> {
-        self.cleanup_empty_channels().await;
-        self.mcp_sse_transport_sessions
-            .write()
-            .await
-            .insert(binding.transport_session_id, binding);
-        Ok(())
-    }
-
-    async fn get_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<Option<McpSseTransportSessionBinding>, StreamPubSubError> {
-        let binding = self
-            .mcp_sse_transport_sessions
-            .read()
-            .await
-            .get(&transport_session_id)
-            .cloned();
-
-        if matches!(binding, Some(ref b) if b.is_expired()) {
-            self.delete_mcp_sse_transport_session(transport_session_id)
-                .await?;
-            return Ok(None);
-        }
-
-        Ok(binding)
-    }
-
-    async fn delete_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<(), StreamPubSubError> {
-        self.mcp_sse_transport_sessions
-            .write()
-            .await
-            .remove(&transport_session_id);
-        Ok(())
     }
 }
 
@@ -743,7 +678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cleanup_empty_channels() {
+    async fn an_idle_channel_is_dropped_when_another_is_made() {
         let pubsub = MemStreamPubSub::new();
         let stream_id = Uuid::new_v4();
 
@@ -754,20 +689,23 @@ mod tests {
         };
         let subscriber = pubsub.subscribe(stream_id).await.unwrap();
         let key = legacy_channel_name(&stream_id);
-        let channel = Arc::clone(&pubsub.channels.read().await[&key]);
-        age(&channel);
-        pubsub.cleanup_empty_channels().await;
-        assert_eq!(pubsub.channels.read().await.len(), 1);
+        // Weak, because a channel somebody holds is never dropped.
+        let channel = Arc::downgrade(&pubsub.channels.read().await[&key]);
+        let make_another = || async { drop(pubsub.subscribe(Uuid::new_v4()).await.unwrap()) };
+
+        age(&channel.upgrade().unwrap());
+        make_another().await;
+        assert!(channel.upgrade().is_some(), "it has a subscriber");
 
         // A client that lost its connection may still come back.
         drop(subscriber);
-        channel.state().used = Instant::now();
-        pubsub.cleanup_empty_channels().await;
-        assert_eq!(pubsub.channels.read().await.len(), 1);
+        channel.upgrade().unwrap().state().used = Instant::now();
+        make_another().await;
+        assert!(channel.upgrade().is_some(), "it was used just now");
 
-        age(&channel);
-        pubsub.cleanup_empty_channels().await;
-        assert_eq!(pubsub.channels.read().await.len(), 0);
+        age(&channel.upgrade().unwrap());
+        make_another().await;
+        assert!(channel.upgrade().is_none());
     }
 
     #[tokio::test]

@@ -736,43 +736,6 @@ mod tests {
         }
     }
 
-    /// A client opens this stream when it has connected. A 401 would make it
-    /// sign in again, every time.
-    #[tokio::test]
-    async fn a_signed_in_client_is_told_there_is_no_event_stream() {
-        let ctx = billing(&[]).await;
-        let get = |headers: HeaderMap| {
-            super::super::mcp::mcp_sse_handler_route(
-                State(ctx.state.clone()),
-                None,
-                None,
-                Path((
-                    ctx.org_slug.clone(),
-                    ctx.env_name.clone(),
-                    ctx.service.clone(),
-                )),
-                headers,
-            )
-        };
-        let mut versioned = HeaderMap::new();
-        versioned.insert(
-            "mcp-protocol-version",
-            HeaderValue::from_static("2025-11-25"),
-        );
-        for headers in [bearer_header("a.b.c"), versioned] {
-            let response = get(headers).await;
-            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-            assert_eq!(response.headers()["allow"], "POST");
-        }
-        // An HTTP+SSE client that connects.
-        assert_eq!(
-            get(HeaderMap::new()).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let response = get(bearer_header(&ctx.api_key_token)).await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
     #[tokio::test]
     async fn a_configured_audience_replaces_the_url() {
         let key = TestKey::new("k1");

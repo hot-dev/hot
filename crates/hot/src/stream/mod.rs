@@ -16,7 +16,6 @@
 use crate::val;
 use crate::val::Val;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt;
@@ -495,47 +494,6 @@ fn parse_position(position: &str) -> Option<(u64, u64)> {
     Some((number(time)?, number(sequence)?))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum McpSseTransportPrincipal {
-    ApiKey(Uuid),
-    Session(Uuid),
-    ServiceKey(Uuid),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct McpSseTransportSessionBinding {
-    pub transport_session_id: Uuid,
-    pub env_id: Uuid,
-    pub route_key: String,
-    pub principal: McpSseTransportPrincipal,
-    pub expires_at: DateTime<Utc>,
-}
-
-impl McpSseTransportSessionBinding {
-    pub fn is_expired(&self) -> bool {
-        self.expires_at <= Utc::now()
-    }
-}
-
-#[async_trait]
-pub trait McpSseTransportSessionStore: Send + Sync {
-    async fn put_mcp_sse_transport_session(
-        &self,
-        binding: McpSseTransportSessionBinding,
-        ttl: Duration,
-    ) -> Result<(), StreamPubSubError>;
-
-    async fn get_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<Option<McpSseTransportSessionBinding>, StreamPubSubError>;
-
-    async fn delete_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<(), StreamPubSubError>;
-}
-
 /// Unified stream pub/sub implementation that can use either Memory or Redis Streams backend
 pub enum StreamPubSub {
     Memory(mem::MemStreamPubSub),
@@ -736,46 +694,6 @@ impl StreamSubscriberFactory for StreamPubSub {
         match self {
             StreamPubSub::Memory(m) => m.subscribe_in_env_after(env_id, stream_id, position).await,
             StreamPubSub::Redis(r) => r.subscribe_in_env_after(env_id, stream_id, position).await,
-        }
-    }
-}
-
-#[async_trait]
-impl McpSseTransportSessionStore for StreamPubSub {
-    async fn put_mcp_sse_transport_session(
-        &self,
-        binding: McpSseTransportSessionBinding,
-        ttl: Duration,
-    ) -> Result<(), StreamPubSubError> {
-        match self {
-            StreamPubSub::Memory(m) => m.put_mcp_sse_transport_session(binding, ttl).await,
-            StreamPubSub::Redis(r) => r.put_mcp_sse_transport_session(binding, ttl).await,
-        }
-    }
-
-    async fn get_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<Option<McpSseTransportSessionBinding>, StreamPubSubError> {
-        match self {
-            StreamPubSub::Memory(m) => m.get_mcp_sse_transport_session(transport_session_id).await,
-            StreamPubSub::Redis(r) => r.get_mcp_sse_transport_session(transport_session_id).await,
-        }
-    }
-
-    async fn delete_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<(), StreamPubSubError> {
-        match self {
-            StreamPubSub::Memory(m) => {
-                m.delete_mcp_sse_transport_session(transport_session_id)
-                    .await
-            }
-            StreamPubSub::Redis(r) => {
-                r.delete_mcp_sse_transport_session(transport_session_id)
-                    .await
-            }
         }
     }
 }

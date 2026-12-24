@@ -2235,9 +2235,7 @@ A `401` response has a `WWW-Authenticate: Bearer` header. It includes `error="in
 | `domain_limit_reached` | 403 | Domain count limit reached for current plan |
 | `permission_escalation` | 403 | Requested permissions exceed parent credential permissions |
 | `plan_required` | 403 | Feature requires a higher subscription plan: [service keys](#service-keys) and [custom domains](#custom-domains) need Pro or Scale |
-| `mcp_transport_session_mismatch` | 403 | The MCP HTTP+SSE session was opened by another credential or route |
 | `not_found` | 404 | Resource not found |
-| `mcp_transport_session_not_found` | 404 | The MCP HTTP+SSE session doesn't exist or has expired; open a new one |
 | `method_not_allowed` | 405 | The route does not accept this HTTP method |
 | `conflict` | 409 | The `build_id` is in use by a different build |
 | `completion_result_unavailable` | 409 | The multipart upload completed under an older Hot that kept no copy of the response, so it can't be repeated. The file is there: find it with [List Files](#list-files) |
@@ -2264,16 +2262,13 @@ A `401` response has a `WWW-Authenticate: Bearer` header. It includes `error="in
 | `unprocessable_entity` | 422 | The JSON body is well formed but has missing or mistyped fields, or an unknown field in a request that creates or changes a session, service key or API key |
 | `session_limit_exceeded` | 429 | Maximum active sessions reached for this API key |
 | `rate_limit_exceeded` | 429 | Too many requests (see `Retry-After` header) |
-| `too_many_requests` | 429 | The API server is handling too many MCP HTTP+SSE messages at once; try again shortly |
 | `internal_server_error` | 500 | Server error |
 | `service_unavailable` | 503 | A dependency, such as the database, cannot be reached; retry the request |
 | `event_publish_in_progress` | 503 | An earlier publish of this `event_id` has not finished; retry after `retry_after` seconds |
 | `custom_domains_disabled` | 503 | Custom domain provisioning is not enabled on this installation |
 | `encryption_not_configured` | 503 | The API server has no usable encryption key for context variables or service key metadata |
-| `pubsub_unavailable` | 503 | MCP over HTTP+SSE needs pub/sub, which the server does not have configured |
 | `pubsub_not_configured` | 503 | The environment subscription needs pub/sub, which the server does not have configured |
 | `redeploy_required` | 503 | The webhook's project was deployed with another major version of Hot. It works again once the project is redeployed |
-| `mcp_disabled` | 503 | MCP is turned off on this installation (`mcp.enabled`). Returned by the HTTP+SSE transport; Streamable HTTP returns a JSON-RPC error instead |
 
 ---
 
