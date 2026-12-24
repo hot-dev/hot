@@ -52,29 +52,18 @@ struct Fixture {
     redis_uri: String,
     storage: tempfile::TempDir,
     data: TestData,
-    org_slug: String,
-    env_name: String,
     api_key_id: Uuid,
     api_key: String,
-    /// Redis keys named by something other than the environment ID.
-    redis_keys: std::sync::Mutex<Vec<String>>,
 }
 
-/// Seed through the administrator, as onboarding would. Returns the test data,
-/// its organization and environment names, and an API key's ID and secret.
-async fn seed(postgres: &PrivilegedDb) -> TestResult<(TestData, String, String, Uuid, String)> {
+/// Seed through the administrator, as onboarding would. Returns the test data
+/// and an API key's ID and secret.
+async fn seed(postgres: &PrivilegedDb) -> TestResult<(TestData, Uuid, String)> {
     let admin_db = db::create_db_pool(
         &hot::val!({"uri": postgres.fixture_uri.clone(), "schema": "hot", "rls": {"enforce": false}}),
     )
     .await?;
     let data = db::insert_test_data(&admin_db).await?;
-    let (org_slug, env_name): (String, String) = sqlx::query_as(
-        "SELECT o.slug, e.name FROM hot.env e JOIN hot.org o ON o.org_id = e.org_id \
-         WHERE e.env_id = $1",
-    )
-    .bind(data.env_id)
-    .fetch_one(&postgres.admin)
-    .await?;
     let api_key_id = Uuid::now_v7();
     let (api_key, key_data) = db::api_key::ApiKey::generate_api_key(&api_key_id)?;
     db::api_key::ApiKey::insert_api_key(
@@ -93,7 +82,7 @@ async fn seed(postgres: &PrivilegedDb) -> TestResult<(TestData, String, String, 
     if let DatabasePool::Postgres(pool) = admin_db {
         pool.close().await;
     }
-    Ok((data, org_slug, env_name, api_key_id, api_key))
+    Ok((data, api_key_id, api_key))
 }
 
 impl Fixture {
@@ -106,16 +95,13 @@ impl Fixture {
         let storage = tempfile::tempdir()?;
         let postgres = PrivilegedDb::create(&admin_uri, "hot_xinst").await?;
         match seed(&postgres).await {
-            Ok((data, org_slug, env_name, api_key_id, api_key)) => Ok(Some(Self {
+            Ok((data, api_key_id, api_key)) => Ok(Some(Self {
                 postgres,
                 redis_uri,
                 storage,
                 data,
-                org_slug,
-                env_name,
                 api_key_id,
                 api_key,
-                redis_keys: Default::default(),
             })),
             Err(error) => postgres.abandon(error).await,
         }
@@ -157,17 +143,13 @@ impl Fixture {
         )
     }
 
-    fn mcp_path(&self) -> String {
-        format!("/mcp/{}/{}/tools", self.org_slug, self.env_name)
-    }
-
     async fn delete_redis_keys(&self) -> TestResult {
         if let Ok(client) = redis::Client::open(self.redis_uri.as_str())
             && let Ok(mut conn) = client.get_multiplexed_async_connection().await
         {
-            // Stream channels (MCP replies included) and the env channel.
+            // Stream channels and the env channel.
             let env = self.data.env_id;
-            let mut keys = std::mem::take(&mut *self.redis_keys.lock().unwrap());
+            let mut keys: Vec<String> = Vec::new();
             for pattern in [
                 format!("hot:stream:{{{env}:*"),
                 format!("hot:env:{{{env}}}"),
@@ -255,102 +237,6 @@ async fn bytes_call(app: &Router, path: &str, token: &str) -> (StatusCode, Vec<u
 
 fn json_rpc(id: i64, method: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {}})
-}
-
-/// Legacy MCP HTTP+SSE: the stream opens on A, the paired message POSTs land
-/// on B and on a replacement for B, and every reply reaches A's stream through
-/// Redis. The transport-session binding lives in Redis, so B also enforces it.
-#[tokio::test]
-async fn mcp_http_sse_replies_reach_the_stream_on_another_instance() -> TestResult {
-    with_fixture!(mcp_http_sse_body)
-}
-
-async fn mcp_http_sse_body(fx: &Fixture) -> TestResult {
-    let a = fx.instance().await;
-    let b = fx.instance().await;
-
-    let mut open = request("GET", &fx.mcp_path(), Some(&fx.api_key), Body::empty());
-    open.headers_mut()
-        .insert("accept", "text/event-stream".parse()?);
-    let mut stream = SseReader::new(send(&a, open).await);
-    let endpoint = stream.next("endpoint").await;
-    let session_id = endpoint
-        .strip_prefix(&format!("{}/messages?sessionId=", fx.mcp_path()))
-        .unwrap_or_else(|| panic!("unexpected endpoint {endpoint}"));
-    // The binding expires on its own; delete it with the fixture.
-    fx.redis_keys
-        .lock()
-        .unwrap()
-        .push(format!("hot:mcp:http-sse-session:{{{session_id}}}"));
-
-    let post = |app: Router, id: i64, method: &'static str, token: String, path: String| async move {
-        json_call(&app, "POST", &path, &token, Some(json_rpc(id, method))).await
-    };
-    let reply = |data: String| -> Value { serde_json::from_str(&data).expect("JSON-RPC reply") };
-
-    let (status, _) = post(
-        b.clone(),
-        1,
-        "initialize",
-        fx.api_key.clone(),
-        endpoint.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let initialized = reply(stream.next("message").await);
-    assert_eq!(initialized["id"], 1);
-    assert!(
-        initialized["result"]["protocolVersion"].is_string(),
-        "{initialized}"
-    );
-
-    let (status, _) = post(
-        b.clone(),
-        2,
-        "tools/list",
-        fx.api_key.clone(),
-        endpoint.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let tools = reply(stream.next("message").await);
-    assert_eq!(tools["id"], 2);
-    assert!(tools["result"]["tools"].is_array(), "{tools}");
-
-    // B's binding check reads Redis: an unknown session and another
-    // credential are refused there too.
-    let unknown = format!("{}/messages?sessionId={}", fx.mcp_path(), Uuid::now_v7());
-    let (status, body) = post(b.clone(), 3, "ping", fx.api_key.clone(), unknown).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let other_key_id = Uuid::now_v7();
-    let (other_key, other_key_data) = db::api_key::ApiKey::generate_api_key(&other_key_id)?;
-    sqlx::query(
-        "INSERT INTO hot.api_key(api_key_id, env_id, description, key_data, created_by_user_id, permissions) \
-         VALUES ($1, $2, 'other', $3, $4, $5)",
-    )
-    .bind(other_key_id)
-    .bind(fx.data.env_id)
-    .bind(serde_json::from_str::<Value>(&other_key_data)?)
-    .bind(fx.data.user_id)
-    .bind(json!({"*:*": ["*"]}))
-    .execute(&fx.postgres.admin)
-    .await?;
-    let (status, body) = post(b.clone(), 4, "ping", other_key, endpoint.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-
-    // Rolling replacement of B: the replacement routes to A's stream.
-    drop(b);
-    let replacement = fx.instance().await;
-    let (status, _) = post(replacement, 5, "ping", fx.api_key.clone(), endpoint.clone()).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let pong = reply(stream.next("message").await);
-    assert_eq!(pong["id"], 5);
-
-    // The instance holding the stream still accepts messages for it.
-    let (status, _) = post(a.clone(), 6, "ping", fx.api_key.clone(), endpoint.clone()).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(reply(stream.next("message").await)["id"], 6);
-    Ok(())
 }
 
 /// `/v1/env/subscribe` on A receives events another process (a worker)

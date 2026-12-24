@@ -7,9 +7,9 @@
 //!     per-request metadata and routing headers.
 //!   - **Legacy Streamable HTTP** (2025-03-26 through 2025-11-25): POST
 //!     requests using the initialize handshake.
-//!   - **HTTP+SSE** (2024-11-05): `GET /mcp/{org}/{service}` + `POST /mcp/{org}/{service}/messages`
-//!     Deprecated transport kept for compatibility. GET opens persistent SSE
-//!     stream, POST sends messages, responses flow back over the SSE stream.
+//!
+//! Hot sends every message in the response to a request, so it has no event
+//! stream to `GET`: the router answers 405, as the protocol asks for.
 //!
 //! The org slug in the URL provides multi-tenant namespace isolation.
 //! The environment is determined by the API key.
@@ -17,7 +17,7 @@
 use ahash::{AHashMap, AHashSet};
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{
         IntoResponse,
@@ -33,9 +33,6 @@ use hot::db::{
     project::Project,
 };
 use hot::permission::actions;
-use hot::stream::{
-    McpSseTransportPrincipal, McpSseTransportSessionBinding, McpSseTransportSessionStore,
-};
 use hot::val::Val;
 
 use crate::access_log::OptionalAccessId;
@@ -1377,14 +1374,6 @@ fn get_event_queue(
 // MCP-specific error codes
 const MCP_DISABLED: i32 = -32001;
 const MCP_PUBSUB_UNAVAILABLE: i32 = -32003;
-const MAX_MCP_HTTP_SSE_MESSAGE_TASKS: usize = 1024;
-static MCP_HTTP_SSE_MESSAGE_SEMAPHORE: OnceCell<Arc<tokio::sync::Semaphore>> = OnceCell::new();
-
-fn mcp_http_sse_message_semaphore() -> Arc<tokio::sync::Semaphore> {
-    MCP_HTTP_SSE_MESSAGE_SEMAPHORE
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_MCP_HTTP_SSE_MESSAGE_TASKS)))
-        .clone()
-}
 
 /// Why a request can't use an MCP route.
 pub(super) enum RouteError {
@@ -1399,39 +1388,27 @@ impl From<(StatusCode, Json<ApiErrorResponse>)> for RouteError {
     }
 }
 
-impl From<RouteError> for (StatusCode, Json<ApiErrorResponse>) {
-    fn from(error: RouteError) -> Self {
-        match error {
-            RouteError::NoAccess => (
+impl IntoResponse for RouteError {
+    fn into_response(self) -> axum::response::Response {
+        let (status, body) = match self {
+            Self::NoAccess => (
                 StatusCode::FORBIDDEN,
                 Json(ApiErrorResponse::new("forbidden", NO_SERVICE_ACCESS)),
             ),
-            RouteError::Other(status, body) => (status, body),
-        }
-    }
-}
-
-impl IntoResponse for RouteError {
-    fn into_response(self) -> axum::response::Response {
-        let no_access = matches!(self, Self::NoAccess);
-        let mut response = <(StatusCode, Json<ApiErrorResponse>)>::from(self).into_response();
-        if no_access {
-            let challenge = crate::auth::bearer_challenge(&[
-                ("error", "insufficient_scope"),
-                ("error_description", NO_SERVICE_ACCESS),
-            ]);
-            response
-                .headers_mut()
-                .insert(axum::http::header::WWW_AUTHENTICATE, challenge);
-        }
-        response
+            Self::Other(status, body) => return (status, body).into_response(),
+        };
+        let challenge = crate::auth::bearer_challenge(&[
+            ("error", "insufficient_scope"),
+            ("error_description", NO_SERVICE_ACCESS),
+        ]);
+        let challenge = [(axum::http::header::WWW_AUTHENTICATE, challenge)];
+        (status, challenge, body).into_response()
     }
 }
 
 const NO_SERVICE_ACCESS: &str = "Credentials do not have MCP access to this service";
 
 /// Resolved context for an MCP request, including optional authentication.
-#[derive(Clone)]
 pub(super) struct McpContext {
     pub(super) org: Org,
     pub(super) env: hot::db::env::Env,
@@ -1753,7 +1730,6 @@ pub(crate) async fn mcp_handler_domain_route(
     .await
 }
 
-#[derive(Clone)]
 pub(super) enum McpRouteSource {
     Path {
         resolved: Option<ResolvedDomain>,
@@ -1768,20 +1744,6 @@ pub(super) enum McpRouteSource {
 }
 
 impl McpRouteSource {
-    fn sse_transport_route_key(&self) -> String {
-        match self {
-            McpRouteSource::Path {
-                org_slug,
-                env_name,
-                service,
-                ..
-            } => format!("path:{}/{}/{}", org_slug, env_name, service),
-            McpRouteSource::Domain { resolved, service } => {
-                format!("domain:{}:{}:{}", resolved.domain, resolved.env_id, service)
-            }
-        }
-    }
-
     pub(super) async fn resolve(
         self,
         db: &hot::db::DatabasePool,
@@ -1831,88 +1793,6 @@ impl McpRouteSource {
             .map_err(super::environment_unavailable)?;
         Ok(ctx)
     }
-}
-
-fn mcp_sse_transport_principal(auth: &AuthContext) -> McpSseTransportPrincipal {
-    match auth {
-        AuthContext::ApiKey(api_key) => McpSseTransportPrincipal::ApiKey(api_key.api_key_id),
-        AuthContext::Session { session, .. } => {
-            McpSseTransportPrincipal::Session(session.session_id)
-        }
-        AuthContext::ServiceKey { service_key, .. } => {
-            McpSseTransportPrincipal::ServiceKey(service_key.service_key_id)
-        }
-    }
-}
-
-fn mcp_sse_transport_principal_from_context(
-    ctx: &McpContext,
-) -> Result<McpSseTransportPrincipal, (StatusCode, Json<ApiErrorResponse>)> {
-    let (auth, _) = ctx.auth.as_ref().ok_or_else(|| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ApiErrorResponse::new(
-                "unauthorized",
-                "MCP HTTP+SSE transport requires authentication",
-            )),
-        )
-    })?;
-
-    Ok(mcp_sse_transport_principal(auth))
-}
-
-fn mcp_sse_transport_session_expires_at(ttl: Duration) -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now()
-        + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::seconds(300))
-}
-
-fn mcp_sse_transport_session_not_found() -> (StatusCode, Json<ApiErrorResponse>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ApiErrorResponse::new(
-            "mcp_transport_session_not_found",
-            "MCP HTTP+SSE transport session was not found or has expired",
-        )),
-    )
-}
-
-fn mcp_sse_transport_session_store_error(
-    action: &str,
-    error: impl std::fmt::Display,
-) -> (StatusCode, Json<ApiErrorResponse>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(ApiErrorResponse::internal_error(&format!(
-            "Failed to {} MCP HTTP+SSE transport session: {}",
-            action, error
-        ))),
-    )
-}
-
-fn verify_mcp_sse_transport_session_binding(
-    binding: &McpSseTransportSessionBinding,
-    ctx: &McpContext,
-    route_key: &str,
-    principal: &McpSseTransportPrincipal,
-) -> Result<(), (StatusCode, Json<ApiErrorResponse>)> {
-    if binding.is_expired() {
-        return Err(mcp_sse_transport_session_not_found());
-    }
-
-    if binding.env_id != ctx.env.env_id
-        || binding.route_key != route_key
-        || &binding.principal != principal
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiErrorResponse::new(
-                "mcp_transport_session_mismatch",
-                "MCP HTTP+SSE transport session does not match this route or credential",
-            )),
-        ));
-    }
-
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3407,894 +3287,16 @@ fn try_extract_content(value: &JsonValue) -> Option<ToolResultContent> {
 }
 
 // ============================================================================
-// Deprecated HTTP+SSE Transport (2024-11-05 spec)
-// ============================================================================
-//
-// For older MCP clients (e.g. Claude Desktop) that only speak the original
-// HTTP+SSE transport:
-//
-//   1. Client GETs the MCP endpoint → server returns SSE stream with an
-//      `endpoint` event containing the POST URL for messages.
-//   2. Client POSTs JSON-RPC messages to that URL → server returns 202.
-//   3. JSON-RPC responses flow back over the SSE stream from step 1.
-//
-// ## Horizontal scalability
-//
-// Transport session routing uses the same `StreamPubSub` abstraction as everything else:
-//   - **Local dev**: in-memory broadcast channels (single process)
-//   - **Production**: Redis pub/sub (any instance can handle GET or POST)
-//
-// The transport session UUID is used as a `stream_id` for the pub/sub channel.
-// `StreamData` events carry the JSON-RPC response payload between the
-// POST handler and the SSE stream, regardless of which server instance
-// handles each side.
-
-/// The data_type used for MCP HTTP+SSE transport session messages in StreamData events.
-const MCP_HTTP_SSE_SESSION_DATA_TYPE: &str = "mcp:session:response";
-
-fn mcp_http_sse_session_timeout(conf: &Val) -> tokio::time::Duration {
-    let seconds = conf.get_int_or_default("mcp.http-sse.session-timeout", 300);
-    tokio::time::Duration::from_secs(seconds.max(1) as u64)
-}
-
-/// GET /mcp/{org_slug}/{env_name}/{service}
-///
-/// Opens a persistent SSE stream for the deprecated MCP HTTP+SSE transport.
-/// The first event is `endpoint` with the URL the client should POST to.
-/// Subsequent events are JSON-RPC responses/notifications routed from
-/// `mcp_http_sse_messages_handler` via the shared pub/sub layer.
-/// Drop guard ensuring MCP HTTP+SSE transport sessions are deleted even when
-/// the client disconnects abruptly and drops the SSE stream future.
-struct McpSseSessionCleanupGuard {
-    pubsub: Arc<hot::stream::StreamPubSub>,
-    transport_session_id: Uuid,
-}
-
-impl Drop for McpSseSessionCleanupGuard {
-    fn drop(&mut self) {
-        let pubsub = Arc::clone(&self.pubsub);
-        let session_id = self.transport_session_id;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(e) = pubsub.delete_mcp_sse_transport_session(session_id).await {
-                    tracing::warn!(
-                        "MCP HTTP+SSE: failed to delete transport session {}: {}",
-                        session_id,
-                        e
-                    );
-                }
-                tracing::info!("MCP HTTP+SSE: transport session {} closed", session_id);
-            });
-        }
-    }
-}
-
-pub async fn mcp_sse_handler(
-    State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path((org_slug, env_name, service)): Path<(String, String, String)>,
-    headers: HeaderMap,
-) -> Result<
-    Sse<impl futures::stream::Stream<Item = Result<SseEvent, Infallible>>>,
-    (StatusCode, Json<ApiErrorResponse>),
-> {
-    let messages_path_prefix = format!("/mcp/{}/{}/{}", org_slug, env_name, service);
-    let source = McpRouteSource::Path {
-        resolved: resolved.map(|extension| extension.0),
-        org_slug,
-        env_name,
-        service,
-    };
-    mcp_sse_handler_core(
-        db,
-        conf,
-        stream_pubsub,
-        headers,
-        true,
-        messages_path_prefix,
-        source,
-    )
-    .await
-}
-
-/// Whether a `GET` on an MCP URL comes from a Streamable HTTP client that offers
-/// to receive messages, and not from an HTTP+SSE client that connects. Only the
-/// newer transport has the version header, and only it takes access tokens.
-fn wants_streamable_http(headers: &HeaderMap) -> bool {
-    headers.contains_key("mcp-protocol-version")
-        || crate::auth::bearer_token(headers).is_some_and(crate::oauth::is_access_token)
-}
-
-/// Hot sends nothing outside of a request's own response, and 405 is how a
-/// server says so. A 401 would make the client sign in again.
-fn no_event_stream() -> axum::response::Response {
-    (
-        StatusCode::METHOD_NOT_ALLOWED,
-        [(axum::http::header::ALLOW, "POST")],
-    )
-        .into_response()
-}
-
-pub(crate) async fn mcp_sse_handler_route(
-    State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
-    trusted_proxy: Option<Extension<TrustedProxyPeer>>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path((org_slug, env_name, service)): Path<(String, String, String)>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    if wants_streamable_http(&headers) {
-        return no_event_stream();
-    }
-    let messages_path_prefix = format!("/mcp/{}/{}/{}", org_slug, env_name, service);
-    let source = McpRouteSource::Path {
-        resolved: resolved.map(|extension| extension.0),
-        org_slug,
-        env_name,
-        service,
-    };
-    let trust_forwarded = trusted_proxy.map(|Extension(t)| t.0).unwrap_or(true);
-    mcp_sse_handler_core(
-        db,
-        conf,
-        stream_pubsub,
-        headers,
-        trust_forwarded,
-        messages_path_prefix,
-        source,
-    )
-    .await
-    .into_response()
-}
-
-/// SSE handler for custom domain routes (`GET /mcp/{service}`).
-pub async fn mcp_sse_handler_domain(
-    State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path(service): Path<String>,
-    headers: HeaderMap,
-) -> Result<
-    Sse<impl futures::stream::Stream<Item = Result<SseEvent, Infallible>>>,
-    (StatusCode, Json<ApiErrorResponse>),
-> {
-    let resolved = resolved.ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ApiErrorResponse::not_found(
-                "This endpoint requires a custom domain",
-            )),
-        )
-    })?;
-    let messages_path_prefix = format!("/mcp/{}", service);
-    let source = McpRouteSource::Domain {
-        resolved: resolved.0,
-        service,
-    };
-    mcp_sse_handler_core(
-        db,
-        conf,
-        stream_pubsub,
-        headers,
-        true,
-        messages_path_prefix,
-        source,
-    )
-    .await
-}
-
-pub(crate) async fn mcp_sse_handler_domain_route(
-    State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
-    trusted_proxy: Option<Extension<TrustedProxyPeer>>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path(service): Path<String>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    if wants_streamable_http(&headers) {
-        return no_event_stream();
-    }
-    let Some(resolved) = resolved else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(ApiErrorResponse::not_found(
-                "This endpoint requires a custom domain",
-            )),
-        )
-            .into_response();
-    };
-    let messages_path_prefix = format!("/mcp/{}", service);
-    let source = McpRouteSource::Domain {
-        resolved: resolved.0,
-        service,
-    };
-    let trust_forwarded = trusted_proxy.map(|Extension(t)| t.0).unwrap_or(true);
-    mcp_sse_handler_core(
-        db,
-        conf,
-        stream_pubsub,
-        headers,
-        trust_forwarded,
-        messages_path_prefix,
-        source,
-    )
-    .await
-    .into_response()
-}
-
-async fn mcp_sse_handler_core(
-    db: Arc<hot::db::DatabasePool>,
-    conf: Arc<Val>,
-    stream_pubsub: Option<Arc<hot::stream::StreamPubSub>>,
-    headers: HeaderMap,
-    trust_forwarded: bool,
-    messages_path_prefix: String,
-    source: McpRouteSource,
-) -> Result<
-    Sse<impl futures::stream::Stream<Item = Result<SseEvent, Infallible>>>,
-    (StatusCode, Json<ApiErrorResponse>),
-> {
-    if let Err(message) = validate_mcp_origin_with_trust(&headers, &conf, trust_forwarded) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiErrorResponse::new("forbidden", message)),
-        ));
-    }
-
-    let mcp_enabled = conf.get_bool_or_default("mcp.enabled", true);
-    if !mcp_enabled {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiErrorResponse::new("mcp_disabled", "MCP is disabled")),
-        ));
-    }
-
-    let route_key = source.sse_transport_route_key();
-    let auth = try_authenticate(&db, &headers).await?;
-    let auth = auth.ok_or_else(|| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ApiErrorResponse::new(
-                "unauthorized",
-                "MCP HTTP+SSE transport requires authentication. Provide Authorization: Bearer <token>",
-            )),
-        )
-    })?;
-    let ctx = source.resolve(&db, Some(auth)).await?;
-    let env_id = ctx.env.env_id;
-    let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
-        org_id: ctx.org.org_id,
-        env_id,
-    }));
-    if let Err(exceeded) = rate_limit::check_org_rate_limit(
-        &scoped_db,
-        &conf,
-        &ctx.org.org_id,
-        PublicRateLimitMode::from_conf(&conf),
-        "mcp-http-sse",
-    )
-    .await
-    {
-        return Err((
-            exceeded.status_code(),
-            Json(rate_limit::rate_limit_error_body(exceeded)),
-        ));
-    }
-    let auth_ctx_for_limit = ctx
-        .auth
-        .as_ref()
-        .map(|(a, _)| a)
-        .expect("mcp_sse_handler_core requires authenticated context");
-    let connection_guard =
-        rate_limit::acquire_sse_connection(&scoped_db, &conf, auth_ctx_for_limit, "mcp-http-sse")
-            .await
-            .map_err(|exceeded| {
-                (
-                    exceeded.status_code(),
-                    Json(rate_limit::rate_limit_error_body(exceeded)),
-                )
-            })?;
-    let principal = mcp_sse_transport_principal_from_context(&ctx)?;
-
-    let pubsub = stream_pubsub.as_ref().cloned().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiErrorResponse::new(
-                "pubsub_unavailable",
-                "Stream pub/sub is required for MCP HTTP+SSE transport",
-            )),
-        )
-    })?;
-
-    let transport_session_id = Uuid::now_v7();
-    let session_timeout = mcp_http_sse_session_timeout(&conf);
-
-    let messages_path = format!(
-        "{}/messages?sessionId={}",
-        messages_path_prefix, transport_session_id
-    );
-
-    use hot::stream::StreamSubscriberFactory;
-    let subscriber = pubsub
-        .subscribe_in_env(env_id, transport_session_id)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&format!(
-                    "Failed to subscribe to session pub/sub: {}",
-                    e
-                ))),
-            )
-        })?;
-
-    let binding = McpSseTransportSessionBinding {
-        transport_session_id,
-        env_id,
-        route_key,
-        principal,
-        expires_at: mcp_sse_transport_session_expires_at(session_timeout),
-    };
-    pubsub
-        .put_mcp_sse_transport_session(binding, session_timeout)
-        .await
-        .map_err(|e| mcp_sse_transport_session_store_error("create", e))?;
-
-    tracing::info!(
-        "MCP HTTP+SSE: transport session {} opened for {}",
-        transport_session_id,
-        messages_path_prefix
-    );
-
-    let session_cleanup = McpSseSessionCleanupGuard {
-        pubsub: Arc::clone(&pubsub),
-        transport_session_id,
-    };
-    let stream_scope = hot::db::DatabaseScope::Environment {
-        org_id: ctx.org.org_id,
-        env_id: ctx.env.env_id,
-    };
-    let stream_auth = ctx.auth.as_ref().map(|(auth, _)| auth.clone());
-    let guard_permissions = vec![(ctx.service.clone(), "mcp_service_access".to_string())];
-    let stream_db = db.clone();
-    let stream = async_stream::stream! {
-        use hot::stream::{StreamEvent, StreamNext};
-
-        let _connection_guard = connection_guard;
-        let _session_cleanup = session_cleanup;
-
-        // First event: tell the client where to POST messages
-        yield Ok::<SseEvent, Infallible>(
-            SseEvent::default()
-                .event("endpoint")
-                .data(messages_path)
-        );
-
-        let mut subscriber = subscriber;
-        let deadline = tokio::time::Instant::now() + session_timeout;
-
-        // Receive responses from the pub/sub channel and forward as SSE events
-        loop {
-            tokio::select! {
-                event = async { subscriber.next().await } => {
-                    match event {
-                        StreamNext::Event(StreamEvent::StreamData { payload, data_type, .. })
-                            if data_type == MCP_HTTP_SSE_SESSION_DATA_TYPE =>
-                        {
-                            // The payload is a JSON-RPC response string
-                            if let Some(data) = payload.as_str() {
-                                yield Ok::<SseEvent, Infallible>(
-                                    SseEvent::default().event("message").data(data)
-                                );
-                            }
-                        }
-                        StreamNext::Event(_) => {
-                            // Ignore other event types on this channel
-                        }
-                        StreamNext::Idle => {}
-                        StreamNext::Closed => {
-                            // Subscriber closed
-                            break;
-                        }
-                    }
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    // Session timeout
-                    break;
-                }
-            }
-        }
-    };
-
-    Ok(Sse::new(crate::auth::guard_stream(
-        stream,
-        stream_db,
-        stream_auth,
-        stream_scope,
-        guard_permissions,
-    ))
-    .keep_alive(KeepAlive::default()))
-}
-
-/// POST /mcp/{org_slug}/{env_name}/{service}/messages?sessionId={id}
-///
-/// Receives JSON-RPC messages for the deprecated MCP HTTP+SSE transport.
-/// Routes the message through the standard MCP handler logic, then publishes
-/// the response through the shared pub/sub layer so it reaches the SSE
-/// stream (which may be on a different server instance).
-/// Returns HTTP 202 Accepted immediately (response comes via SSE).
-#[allow(clippy::too_many_arguments)]
-pub async fn mcp_http_sse_messages_handler(
-    State(state): State<ApiStateData>,
-    OptionalAccessId(access_id): OptionalAccessId,
-    client_ip: Option<Extension<ClientIp>>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path((org_slug, env_name, service)): Path<(String, String, String)>,
-    query: Query<HttpSseMessageQuery>,
-    headers: HeaderMap,
-    Json(request): Json<JsonRpcRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let source = McpRouteSource::Path {
-        resolved: resolved.map(|extension| extension.0),
-        org_slug,
-        env_name,
-        service,
-    };
-    mcp_http_sse_messages_inner(
-        state,
-        None,
-        access_id,
-        client_ip.map(|extension| extension.0),
-        true,
-        query,
-        headers,
-        request,
-        source,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn mcp_http_sse_messages_handler_route(
-    State(state): State<ApiStateData>,
-    OptionalAccessId(access_id): OptionalAccessId,
-    client_ip: Option<Extension<ClientIp>>,
-    trusted_proxy: Option<Extension<TrustedProxyPeer>>,
-    blob_store: Option<Extension<Option<Arc<hot::blob::BlobStore>>>>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path((org_slug, env_name, service)): Path<(String, String, String)>,
-    query: Query<HttpSseMessageQuery>,
-    headers: HeaderMap,
-    Json(request): Json<JsonRpcRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let source = McpRouteSource::Path {
-        resolved: resolved.map(|extension| extension.0),
-        org_slug,
-        env_name,
-        service,
-    };
-    let blob_store = super::blob_store_from_ext(blob_store);
-    let trust_forwarded = trusted_proxy.map(|Extension(t)| t.0).unwrap_or(true);
-    mcp_http_sse_messages_inner(
-        state,
-        blob_store,
-        access_id,
-        client_ip.map(|extension| extension.0),
-        trust_forwarded,
-        query,
-        headers,
-        request,
-        source,
-    )
-    .await
-}
-
-/// HTTP+SSE messages handler for custom domain routes (`POST /mcp/{service}/messages`).
-#[allow(clippy::too_many_arguments)]
-pub async fn mcp_http_sse_messages_handler_domain(
-    State(state): State<ApiStateData>,
-    OptionalAccessId(access_id): OptionalAccessId,
-    client_ip: Option<Extension<ClientIp>>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path(service): Path<String>,
-    query: Query<HttpSseMessageQuery>,
-    headers: HeaderMap,
-    Json(request): Json<JsonRpcRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let resolved = resolved
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ApiErrorResponse::not_found(
-                    "This endpoint requires a custom domain",
-                )),
-            )
-        })?
-        .0;
-    let source = McpRouteSource::Domain { resolved, service };
-    mcp_http_sse_messages_inner(
-        state,
-        None,
-        access_id,
-        client_ip.map(|extension| extension.0),
-        true,
-        query,
-        headers,
-        request,
-        source,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn mcp_http_sse_messages_handler_domain_route(
-    State(state): State<ApiStateData>,
-    OptionalAccessId(access_id): OptionalAccessId,
-    client_ip: Option<Extension<ClientIp>>,
-    trusted_proxy: Option<Extension<TrustedProxyPeer>>,
-    blob_store: Option<Extension<Option<Arc<hot::blob::BlobStore>>>>,
-    resolved: Option<Extension<ResolvedDomain>>,
-    Path(service): Path<String>,
-    query: Query<HttpSseMessageQuery>,
-    headers: HeaderMap,
-    Json(request): Json<JsonRpcRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let resolved = resolved
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ApiErrorResponse::not_found(
-                    "This endpoint requires a custom domain",
-                )),
-            )
-        })?
-        .0;
-    let source = McpRouteSource::Domain { resolved, service };
-    let blob_store = super::blob_store_from_ext(blob_store);
-    let trust_forwarded = trusted_proxy.map(|Extension(t)| t.0).unwrap_or(true);
-    mcp_http_sse_messages_inner(
-        state,
-        blob_store,
-        access_id,
-        client_ip.map(|extension| extension.0),
-        trust_forwarded,
-        query,
-        headers,
-        request,
-        source,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn mcp_http_sse_messages_inner(
-    state: ApiStateData,
-    blob_store: Option<Arc<hot::blob::BlobStore>>,
-    access_id: Option<Uuid>,
-    client_ip: Option<ClientIp>,
-    trust_forwarded: bool,
-    query: Query<HttpSseMessageQuery>,
-    headers: HeaderMap,
-    request: JsonRpcRequest,
-    source: McpRouteSource,
-) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let transport_session_id = Uuid::parse_str(&query.transport_session_id).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse::bad_request(
-                "Invalid MCP transport session ID",
-            )),
-        )
-    })?;
-
-    let (db, _storage, conf, stream_pubsub) = &state;
-
-    if let Err(message) = validate_mcp_origin_with_trust(&headers, conf, trust_forwarded) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(ApiErrorResponse::new("forbidden", message)),
-        ));
-    }
-
-    if !conf.get_bool_or_default("mcp.enabled", true) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiErrorResponse::new("mcp_disabled", "MCP is disabled")),
-        ));
-    }
-
-    let pubsub = stream_pubsub.as_ref().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiErrorResponse::new(
-                "pubsub_unavailable",
-                "Stream pub/sub is required for MCP HTTP+SSE transport",
-            )),
-        )
-    })?;
-
-    let route_key = source.sse_transport_route_key();
-    let auth = try_authenticate(db, &headers).await?;
-    let auth = auth.ok_or_else(|| {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(ApiErrorResponse::new(
-                "unauthorized",
-                "MCP HTTP+SSE transport requires authentication. Provide Authorization: Bearer <token>",
-            )),
-        )
-    })?;
-    let ctx = source.clone().resolve(db, Some(auth)).await?;
-    let env_id = ctx.env.env_id;
-    let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
-        org_id: ctx.org.org_id,
-        env_id,
-    }));
-    if let Err(exceeded) = rate_limit::check_org_rate_limit(
-        &scoped_db,
-        conf,
-        &ctx.org.org_id,
-        PublicRateLimitMode::from_conf(conf),
-        "mcp-http-sse-messages",
-    )
-    .await
-    {
-        return Err((
-            exceeded.status_code(),
-            Json(rate_limit::rate_limit_error_body(exceeded)),
-        ));
-    }
-    let principal = mcp_sse_transport_principal_from_context(&ctx)?;
-    let binding = pubsub
-        .get_mcp_sse_transport_session(transport_session_id)
-        .await
-        .map_err(|e| mcp_sse_transport_session_store_error("load", e))?
-        .ok_or_else(mcp_sse_transport_session_not_found)?;
-    verify_mcp_sse_transport_session_binding(&binding, &ctx, &route_key, &principal)?;
-
-    let permit = mcp_http_sse_message_semaphore()
-        .try_acquire_owned()
-        .map_err(|_| {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(ApiErrorResponse::new(
-                    "too_many_requests",
-                    "Too many MCP HTTP+SSE messages are being processed. Try again shortly.",
-                )),
-            )
-        })?;
-
-    let state_clone = state.clone();
-    let pubsub_clone = pubsub.clone();
-    tokio::spawn(async move {
-        let _permit = permit;
-        process_mcp_http_sse_message_request_with_context(
-            state_clone,
-            blob_store,
-            headers,
-            access_id,
-            client_ip,
-            trust_forwarded,
-            source,
-            request,
-            transport_session_id,
-            env_id,
-            pubsub_clone,
-        )
-        .await;
-    });
-
-    Ok(StatusCode::ACCEPTED)
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-async fn process_mcp_http_sse_message_request(
-    state: ApiStateData,
-    headers: HeaderMap,
-    access_id: Option<Uuid>,
-    client_ip: Option<ClientIp>,
-    source: McpRouteSource,
-    request: JsonRpcRequest,
-    transport_session_id: Uuid,
-    env_id: Uuid,
-    pubsub: Arc<hot::stream::StreamPubSub>,
-) {
-    process_mcp_http_sse_message_request_with_context(
-        state,
-        None,
-        headers,
-        access_id,
-        client_ip,
-        true,
-        source,
-        request,
-        transport_session_id,
-        env_id,
-        pubsub,
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn process_mcp_http_sse_message_request_with_context(
-    state: ApiStateData,
-    blob_store: Option<Arc<hot::blob::BlobStore>>,
-    headers: HeaderMap,
-    access_id: Option<Uuid>,
-    client_ip: Option<ClientIp>,
-    trust_forwarded: bool,
-    source: McpRouteSource,
-    request: JsonRpcRequest,
-    transport_session_id: Uuid,
-    env_id: Uuid,
-    pubsub: Arc<hot::stream::StreamPubSub>,
-) {
-    let (db, _, conf, stream_pubsub) = &state;
-    let request_id = request.id.clone();
-    let response = mcp_handler_inner(
-        db,
-        conf,
-        stream_pubsub,
-        blob_store,
-        access_id,
-        client_ip,
-        trust_forwarded,
-        &headers,
-        request,
-        source,
-    )
-    .await;
-
-    match response {
-        Ok(resp) => {
-            let (parts, body) = resp.into_parts();
-            let body_bytes = match axum::body::to_bytes(body, 10 * 1024 * 1024).await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!("MCP HTTP+SSE: failed to read response body: {}", e);
-                    let error = JsonRpcResponse::error(
-                        request_id,
-                        INTERNAL_ERROR,
-                        "Failed to read MCP response body".to_string(),
-                        None,
-                    );
-                    publish_mcp_http_sse_session_payload(
-                        &pubsub,
-                        transport_session_id,
-                        env_id,
-                        &error,
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            let content_type = parts
-                .headers
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-
-            if content_type.contains("text/event-stream") {
-                // Parse full SSE frames so multi-line `data:` payloads are handled correctly.
-                let body_str = String::from_utf8_lossy(&body_bytes);
-                for payload in extract_sse_data_payloads(&body_str) {
-                    if !payload.is_empty() {
-                        publish_mcp_http_sse_session_payload_str(
-                            &pubsub,
-                            transport_session_id,
-                            env_id,
-                            payload,
-                        )
-                        .await;
-                    }
-                }
-            } else {
-                // JSON response — forward directly
-                let body_str = String::from_utf8_lossy(&body_bytes).trim().to_string();
-                if !body_str.is_empty() {
-                    publish_mcp_http_sse_session_payload_str(
-                        &pubsub,
-                        transport_session_id,
-                        env_id,
-                        body_str,
-                    )
-                    .await;
-                }
-            }
-        }
-        Err((_status, error_json)) => {
-            publish_mcp_http_sse_session_payload(
-                &pubsub,
-                transport_session_id,
-                env_id,
-                &error_json.0,
-            )
-            .await;
-        }
-    }
-}
-
-fn extract_sse_data_payloads(sse: &str) -> Vec<String> {
-    let mut payloads = Vec::new();
-    let normalized = sse.replace("\r\n", "\n").replace('\r', "\n");
-
-    for frame in normalized.split("\n\n") {
-        if frame.trim().is_empty() {
-            continue;
-        }
-
-        let mut data_lines = Vec::new();
-        for line in frame.lines() {
-            if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start().to_string());
-            }
-        }
-
-        if !data_lines.is_empty() {
-            payloads.push(data_lines.join("\n"));
-        }
-    }
-
-    payloads
-}
-
-async fn publish_mcp_http_sse_session_payload(
-    pubsub: &Arc<hot::stream::StreamPubSub>,
-    transport_session_id: Uuid,
-    env_id: Uuid,
-    payload: &impl serde::Serialize,
-) {
-    if let Ok(payload_str) = serde_json::to_string(payload) {
-        publish_mcp_http_sse_session_payload_str(pubsub, transport_session_id, env_id, payload_str)
-            .await;
-    }
-}
-
-async fn publish_mcp_http_sse_session_payload_str(
-    pubsub: &Arc<hot::stream::StreamPubSub>,
-    transport_session_id: Uuid,
-    env_id: Uuid,
-    payload: String,
-) {
-    use hot::stream::{StreamEvent, StreamPublisher};
-
-    let event = StreamEvent::StreamData {
-        stream_data_id: Uuid::now_v7(),
-        run_id: Uuid::now_v7(),
-        env_id: Some(env_id),
-        stream_id: transport_session_id,
-        data_type: MCP_HTTP_SSE_SESSION_DATA_TYPE.to_string(),
-        payload: serde_json::Value::String(payload),
-    };
-
-    if let Err(e) = pubsub.publish(event).await {
-        tracing::warn!(
-            "MCP HTTP+SSE: failed to publish transport session payload for {}: {}",
-            transport_session_id,
-            e
-        );
-    }
-}
-
-/// Query parameters for the HTTP+SSE messages endpoint.
-#[derive(Debug, Deserialize)]
-pub struct HttpSseMessageQuery {
-    #[serde(rename = "sessionId")]
-    pub transport_session_id: String,
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use axum::response::IntoResponse;
     use hot::db::api_key::ApiKey;
     use hot::val;
     use serde_json::json;
     use std::sync::Arc;
-    use tokio::time::{Duration, Instant};
 
     #[derive(Debug, Clone)]
     struct TestBuildStorage;
@@ -4393,61 +3395,6 @@ pub(super) mod tests {
         };
 
         (state, api_key, pubsub)
-    }
-
-    fn extract_payload(event: hot::stream::StreamNext) -> String {
-        match event {
-            hot::stream::StreamNext::Event(hot::stream::StreamEvent::StreamData {
-                payload,
-                ..
-            }) => payload
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| payload.to_string()),
-            other => panic!("Expected StreamData, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_mcp_http_sse_session_timeout_default_and_bounds() {
-        let default_conf = val!({});
-        assert_eq!(
-            mcp_http_sse_session_timeout(&default_conf),
-            Duration::from_secs(300)
-        );
-
-        let custom_conf = val!({"mcp": {"http-sse": {"session-timeout": 42i64}}});
-        assert_eq!(
-            mcp_http_sse_session_timeout(&custom_conf),
-            Duration::from_secs(42)
-        );
-
-        let zero_conf = val!({"mcp": {"http-sse": {"session-timeout": 0i64}}});
-        assert_eq!(
-            mcp_http_sse_session_timeout(&zero_conf),
-            Duration::from_secs(1)
-        );
-    }
-
-    #[test]
-    fn test_extract_sse_data_payloads_multiline_and_crlf() {
-        let sse = "event: message\r\ndata: line 1\r\ndata: line 2\r\n\r\nevent: message\r\ndata: {\"ok\":true}\r\n\r\n";
-        let payloads = extract_sse_data_payloads(sse);
-        assert_eq!(payloads.len(), 2);
-        assert_eq!(payloads[0], "line 1\nline 2");
-        assert_eq!(payloads[1], "{\"ok\":true}");
-    }
-
-    #[test]
-    fn test_extract_sse_data_payloads_ignores_non_data_frames() {
-        let sse = ": keep-alive\n\n\
-                   event: message\n\
-                   id: 1\n\
-                   data: hello\n\n\
-                   event: message\n\
-                   id: 2\n\n";
-        let payloads = extract_sse_data_payloads(sse);
-        assert_eq!(payloads, vec!["hello".to_string()]);
     }
 
     fn modern_request(method: &str, params: JsonValue) -> JsonRpcRequest {
@@ -5131,341 +4078,6 @@ pub(super) mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["id"], 9);
         assert_eq!(json["result"], json!({}));
-    }
-
-    #[tokio::test]
-    async fn test_process_mcp_http_sse_message_request_publishes_initialize_response() {
-        let conf = val!({"mcp": {"enabled": true}});
-        let (state, _api_key, pubsub) = make_test_state(conf, true).await;
-        let pubsub = pubsub.unwrap();
-        let transport_session_id = Uuid::now_v7();
-        let env_id = Uuid::now_v7();
-
-        use hot::stream::StreamSubscriberFactory;
-        let mut subscriber = pubsub
-            .subscribe_in_env(env_id, transport_session_id)
-            .await
-            .unwrap();
-
-        process_mcp_http_sse_message_request(
-            state,
-            HeaderMap::new(),
-            None,
-            None,
-            McpRouteSource::Path {
-                resolved: None,
-                org_slug: "local".to_string(),
-                env_name: "development".to_string(),
-                service: "svc".to_string(),
-            },
-            JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(1)),
-                method: "initialize".to_string(),
-                params: Some(json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "1.0"}
-                })),
-            },
-            transport_session_id,
-            env_id,
-            pubsub.clone(),
-        )
-        .await;
-
-        let event = tokio::time::timeout(Duration::from_secs(1), subscriber.next())
-            .await
-            .unwrap();
-        let payload = extract_payload(event);
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["id"], 1);
-        assert_eq!(value["result"]["protocolVersion"], "2025-03-26");
-    }
-
-    #[tokio::test]
-    async fn test_process_mcp_http_sse_message_request_does_not_cross_env_session_channel() {
-        let conf = val!({"mcp": {"enabled": true}});
-        let (state, _api_key, pubsub) = make_test_state(conf, true).await;
-        let pubsub = pubsub.unwrap();
-        let transport_session_id = Uuid::now_v7();
-        let env_id = Uuid::now_v7();
-        let other_env_id = Uuid::now_v7();
-
-        use hot::stream::StreamSubscriberFactory;
-        let mut subscriber = pubsub
-            .subscribe_in_env(env_id, transport_session_id)
-            .await
-            .unwrap();
-        let mut other_env_subscriber = pubsub
-            .subscribe_in_env(other_env_id, transport_session_id)
-            .await
-            .unwrap();
-
-        process_mcp_http_sse_message_request(
-            state,
-            HeaderMap::new(),
-            None,
-            None,
-            McpRouteSource::Path {
-                resolved: None,
-                org_slug: "local".to_string(),
-                env_name: "development".to_string(),
-                service: "svc".to_string(),
-            },
-            JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(10)),
-                method: "initialize".to_string(),
-                params: Some(json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "test",
-                        "version": "1.0",
-                    },
-                })),
-            },
-            transport_session_id,
-            env_id,
-            pubsub.clone(),
-        )
-        .await;
-
-        let event = tokio::time::timeout(Duration::from_secs(1), subscriber.next())
-            .await
-            .unwrap();
-        let payload = extract_payload(event);
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["id"], 10);
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), other_env_subscriber.next())
-                .await
-                .is_err(),
-            "MCP HTTP+SSE transport session response should not be delivered across env-scoped channels"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_process_mcp_http_sse_message_request_publishes_jsonrpc_error() {
-        let conf = val!({"mcp": {"enabled": true}});
-        let (state, _api_key, pubsub) = make_test_state(conf, true).await;
-        let pubsub = pubsub.unwrap();
-        let transport_session_id = Uuid::now_v7();
-        let env_id = Uuid::now_v7();
-
-        use hot::stream::StreamSubscriberFactory;
-        let mut subscriber = pubsub
-            .subscribe_in_env(env_id, transport_session_id)
-            .await
-            .unwrap();
-
-        process_mcp_http_sse_message_request(
-            state,
-            HeaderMap::new(),
-            None,
-            None,
-            McpRouteSource::Path {
-                resolved: None,
-                org_slug: "local".to_string(),
-                env_name: "development".to_string(),
-                service: "svc".to_string(),
-            },
-            JsonRpcRequest {
-                jsonrpc: "1.0".to_string(),
-                id: Some(json!(2)),
-                method: "initialize".to_string(),
-                params: None,
-            },
-            transport_session_id,
-            env_id,
-            pubsub.clone(),
-        )
-        .await;
-
-        let event = tokio::time::timeout(Duration::from_secs(1), subscriber.next())
-            .await
-            .unwrap();
-        let payload = extract_payload(event);
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["id"], 2);
-        assert_eq!(value["error"]["code"], INVALID_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn test_mcp_http_sse_messages_handler_returns_accepted_immediately_and_publishes() {
-        let ctx = make_auth_test_context().await;
-        let headers = bearer_header(&ctx.api_key_token);
-        let auth = try_authenticate(&ctx.state.0, &headers)
-            .await
-            .unwrap()
-            .unwrap();
-        let env_id = auth.0.env_id();
-        let principal = mcp_sse_transport_principal(&auth.0);
-        let pubsub = ctx.state.3.as_ref().unwrap().clone();
-        let transport_session_id = Uuid::now_v7();
-        let route_key = format!("path:{}/{}/{}", ctx.org_slug, ctx.env_name, ctx.service);
-        let session_timeout = mcp_http_sse_session_timeout(&ctx.state.2);
-
-        use hot::stream::StreamSubscriberFactory;
-        let mut subscriber = pubsub
-            .subscribe_in_env(env_id, transport_session_id)
-            .await
-            .unwrap();
-        pubsub
-            .put_mcp_sse_transport_session(
-                McpSseTransportSessionBinding {
-                    transport_session_id,
-                    env_id,
-                    route_key,
-                    principal,
-                    expires_at: mcp_sse_transport_session_expires_at(session_timeout),
-                },
-                session_timeout,
-            )
-            .await
-            .unwrap();
-
-        let started = Instant::now();
-        let status = mcp_http_sse_messages_handler(
-            State(ctx.state.clone()),
-            OptionalAccessId(None),
-            None,
-            None,
-            Path((
-                ctx.org_slug.clone(),
-                ctx.env_name.clone(),
-                ctx.service.clone(),
-            )),
-            Query(HttpSseMessageQuery {
-                transport_session_id: transport_session_id.to_string(),
-            }),
-            headers,
-            Json(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(3)),
-                method: "ping".to_string(),
-                params: None,
-            }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "HTTP+SSE POST should return quickly with 202"
-        );
-
-        let event = tokio::time::timeout(Duration::from_secs(1), subscriber.next())
-            .await
-            .unwrap();
-        let payload = extract_payload(event);
-        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(value["id"], 3);
-        assert_eq!(value["result"], json!({}));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_http_sse_messages_handler_rejects_missing_transport_session_binding() {
-        let ctx = make_auth_test_context().await;
-        let transport_session_id = Uuid::now_v7();
-
-        let result = mcp_http_sse_messages_handler(
-            State(ctx.state.clone()),
-            OptionalAccessId(None),
-            None,
-            None,
-            Path((ctx.org_slug, ctx.env_name, ctx.service)),
-            Query(HttpSseMessageQuery {
-                transport_session_id: transport_session_id.to_string(),
-            }),
-            bearer_header(&ctx.api_key_token),
-            Json(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(4)),
-                method: "ping".to_string(),
-                params: None,
-            }),
-        )
-        .await;
-
-        let (status, error) = result.unwrap_err();
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(error.0.error.code, "mcp_transport_session_not_found");
-    }
-
-    #[tokio::test]
-    async fn test_mcp_http_sse_messages_handler_rejects_principal_mismatch() {
-        let ctx = make_auth_test_context().await;
-        let headers = bearer_header(&ctx.api_key_token);
-        let auth = try_authenticate(&ctx.state.0, &headers)
-            .await
-            .unwrap()
-            .unwrap();
-        let env_id = auth.0.env_id();
-        let pubsub = ctx.state.3.as_ref().unwrap().clone();
-        let transport_session_id = Uuid::now_v7();
-        let session_timeout = mcp_http_sse_session_timeout(&ctx.state.2);
-
-        pubsub
-            .put_mcp_sse_transport_session(
-                McpSseTransportSessionBinding {
-                    transport_session_id,
-                    env_id,
-                    route_key: format!("path:{}/{}/{}", ctx.org_slug, ctx.env_name, ctx.service),
-                    principal: McpSseTransportPrincipal::ApiKey(Uuid::now_v7()),
-                    expires_at: mcp_sse_transport_session_expires_at(session_timeout),
-                },
-                session_timeout,
-            )
-            .await
-            .unwrap();
-
-        let result = mcp_http_sse_messages_handler(
-            State(ctx.state.clone()),
-            OptionalAccessId(None),
-            None,
-            None,
-            Path((ctx.org_slug, ctx.env_name, ctx.service)),
-            Query(HttpSseMessageQuery {
-                transport_session_id: transport_session_id.to_string(),
-            }),
-            headers,
-            Json(JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(json!(5)),
-                method: "ping".to_string(),
-                params: None,
-            }),
-        )
-        .await;
-
-        let (status, error) = result.unwrap_err();
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(error.0.error.code, "mcp_transport_session_mismatch");
-    }
-
-    #[tokio::test]
-    async fn test_mcp_http_sse_get_handler_requires_auth() {
-        let conf = val!({"mcp": {"enabled": true}});
-        let (state, _api_key, _) = make_test_state(conf, true).await;
-
-        // No Authorization header → 401
-        let result = mcp_sse_handler(
-            State(state),
-            None,
-            Path((
-                "local".to_string(),
-                "development".to_string(),
-                "svc".to_string(),
-            )),
-            HeaderMap::new(),
-        )
-        .await;
-        let (status, _) = result.unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     // ========================================================================
@@ -6474,7 +5086,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn custom_domain_cannot_route_long_form_mcp_requests_to_another_environment() {
         use axum::body::Body;
-        use axum::routing::{get, post};
+        use axum::routing::post;
         use tower::ServiceExt;
 
         let ctx = make_auth_test_context().await;
@@ -6487,14 +5099,7 @@ pub(super) mod tests {
         let route = format!("/mcp/{}/{}/{}", ctx.org_slug, ctx.env_name, ctx.service);
         let app_for = |domain: ResolvedDomain| {
             axum::Router::new()
-                .route(
-                    "/mcp/{org_slug}/{env_name}/{service}",
-                    get(mcp_sse_handler).post(mcp_handler),
-                )
-                .route(
-                    "/mcp/{org_slug}/{env_name}/{service}/messages",
-                    post(mcp_http_sse_messages_handler),
-                )
+                .route("/mcp/{org_slug}/{env_name}/{service}", post(mcp_handler))
                 .layer(Extension(domain))
                 .with_state(ctx.state.clone())
         };
@@ -6522,26 +5127,12 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        for (method, path, request, authenticated) in [
-            ("POST", route.clone(), list, false),
-            (
-                "POST",
-                route.clone(),
-                json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"get-forecast", "arguments":{"city":"Boston"}}}),
-                false,
-            ),
-            ("GET", route.clone(), JsonValue::Null, true),
-            (
-                "POST",
-                format!("{route}/messages?sessionId={}", Uuid::now_v7()),
-                json!({"jsonrpc":"2.0", "id":3, "method":"ping"}),
-                true,
-            ),
-        ] {
-            let mut builder = axum::http::Request::builder()
-                .method(method)
-                .uri(&path)
-                .header("content-type", "application/json");
+        let call = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"get-forecast", "arguments":{"city":"Boston"}}});
+        for (request, authenticated) in
+            [(&list, false), (&list, true), (&call, false), (&call, true)]
+        {
+            let mut builder =
+                axum::http::Request::post(&route).header("content-type", "application/json");
             if authenticated {
                 builder = builder.header("authorization", format!("Bearer {}", ctx.api_key_token));
             }
@@ -6550,7 +5141,11 @@ pub(super) mod tests {
                 .oneshot(builder.body(Body::from(request.to_string())).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "authenticated: {authenticated}, {request}"
+            );
         }
     }
 
@@ -7065,50 +5660,6 @@ pub(super) mod tests {
         let body = response_json(response).await;
         assert_eq!(body["result"]["resultType"], "task", "{body}");
         assert_eq!(body["result"]["status"], "working");
-    }
-
-    // --- HTTP+SSE requires auth ---
-
-    #[tokio::test]
-    async fn test_auth_http_sse_without_credentials_returns_401() {
-        let ctx = make_auth_test_context().await;
-        let result = mcp_sse_handler(
-            State(ctx.state.clone()),
-            None,
-            Path((
-                ctx.org_slug.clone(),
-                ctx.env_name.clone(),
-                ctx.service.clone(),
-            )),
-            HeaderMap::new(),
-        )
-        .await;
-        let (status, _) = result.unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn test_auth_http_sse_with_valid_credentials_returns_sse() {
-        let ctx = make_auth_test_context().await;
-        let result = mcp_sse_handler(
-            State(ctx.state.clone()),
-            None,
-            Path((
-                ctx.org_slug.clone(),
-                ctx.env_name.clone(),
-                ctx.service.clone(),
-            )),
-            bearer_header(&ctx.api_key_token),
-        )
-        .await;
-        let response = result.unwrap().into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(content_type.contains("text/event-stream"));
     }
 
     // --- build_request_val tests ---
@@ -7731,24 +6282,6 @@ pub(super) mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["id"], 1);
         assert_eq!(json["result"], json!({}));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_sse_handler_domain_returns_404_without_resolved_domain() {
-        let conf = val!({"mcp": {"enabled": true}});
-        let (state, _api_key, _) = make_test_state(conf, false).await;
-
-        let result = mcp_sse_handler_domain(
-            State(state),
-            None,
-            Path("svc".to_string()),
-            HeaderMap::new(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        let (status, _) = result.unwrap_err();
-        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[test]

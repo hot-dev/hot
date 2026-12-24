@@ -860,3 +860,28 @@ async fn a_missing_build_is_named_once() {
         assert_eq!(body["error"]["message"], message);
     }
 }
+
+/// A Streamable HTTP client asks for this stream when it has connected. A 401
+/// would make it sign in again, every time, and an old HTTP+SSE client learns
+/// here that its transport is gone.
+#[tokio::test]
+async fn an_mcp_client_is_told_there_is_no_event_stream() {
+    let api = api().await;
+    for path in ["/mcp/org/production/weather", "/mcp/weather"] {
+        for credential in [None, Some(api.token.as_str()), Some("a.b.c")] {
+            let mut request = Request::get(path)
+                .header("host", "localhost")
+                .header("accept", "text/event-stream");
+            if let Some(credential) = credential {
+                request = request.header("authorization", format!("Bearer {credential}"));
+            }
+            let (status, headers, _) = api.send(request.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
+            assert_eq!(headers["allow"], "POST", "{path}");
+            assert!(!headers.contains_key("www-authenticate"), "{path}");
+        }
+    }
+    let messages = "/mcp/org/production/weather/messages?sessionId=0";
+    let (status, _) = api.call("POST", messages, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

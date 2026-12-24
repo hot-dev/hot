@@ -66,10 +66,6 @@ use crate::handlers::{
     list_sessions,
     mcp_handler_domain_route,
     mcp_handler_route,
-    mcp_http_sse_messages_handler_domain_route,
-    mcp_http_sse_messages_handler_route,
-    mcp_sse_handler_domain_route,
-    mcp_sse_handler_route,
     publish_event,
     purge_env_calls,
     purge_run_calls,
@@ -305,7 +301,7 @@ pub(crate) async fn build_app(
                 Some(Arc::new(pubsub))
             }
             // A Redis queue means services may span processes or hosts, and
-            // MCP HTTP+SSE delivery depends on shared pub/sub. Refuse to start
+            // results and streams depend on shared pub/sub. Refuse to start
             // rather than serve with a broken cross-instance channel.
             Err(e) if matches!(pubsub_type, StreamPubSubType::Redis) => {
                 panic!("Failed to create Redis stream pub/sub: {}", e);
@@ -447,24 +443,15 @@ pub(crate) fn build_router(
         )
         // MCP (Model Context Protocol) — public route with per-tool auth
         // URL includes env_name for explicit environment targeting (like webhooks)
-        // Streamable HTTP (POST) + deprecated HTTP+SSE compatibility (GET)
+        // Streamable HTTP: only POST, so a GET for an event stream gets a 405
         .route(
             "/mcp/{org_slug}/{env_name}/{service}",
-            axum::routing::post(mcp_handler_route).get(mcp_sse_handler_route),
-        )
-        // MCP HTTP+SSE transport — message POST endpoint
-        .route(
-            "/mcp/{org_slug}/{env_name}/{service}/messages",
-            axum::routing::post(mcp_http_sse_messages_handler_route),
+            axum::routing::post(mcp_handler_route),
         )
         // Custom domain routes (org/env resolved from domain)
         .route(
             "/mcp/{service}",
-            axum::routing::post(mcp_handler_domain_route).get(mcp_sse_handler_domain_route),
-        )
-        .route(
-            "/mcp/{service}/messages",
-            axum::routing::post(mcp_http_sse_messages_handler_domain_route),
+            axum::routing::post(mcp_handler_domain_route),
         )
         // Which identity provider signs in the users of an MCP service (RFC 9728)
         .route(

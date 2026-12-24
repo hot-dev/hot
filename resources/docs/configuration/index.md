@@ -203,9 +203,9 @@ With `redis`, several `hot api`, `hot app`, `hot worker`, and `hot task-worker`
 processes can share one deployment. Where their state lives:
 
 - **Redis:** stream pub/sub (`stream:data`, run events, dashboard updates, task
-  messages) and MCP HTTP+SSE transport sessions, so any API replica can serve
-  any subscription. `hot api` and `hot app` PING Redis at startup, up to ten
-  times one second apart, and refuse to start if it never answers. A subscription that
+  messages), so any API replica can serve any subscription. `hot api` and
+  `hot app` PING Redis at startup, up to ten times one second apart, and refuse
+  to start if it never answers. A subscription that
   loses its Redis connection reconnects with backoff and resumes after the last
   entry it delivered. Each stream keeps about its last 1,000 entries, so a
   subscriber further behind than that, or reconnecting after that many more were

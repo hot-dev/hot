@@ -334,8 +334,6 @@ See [Caller Identity](#caller-identity) for the full `hot.request` structure.
 
 Set `auth: "none"` to make a tool publicly accessible — no credentials required.
 
-This applies to Streamable HTTP. The deprecated HTTP+SSE transport always needs a credential, so a client without one must use Streamable HTTP to call a public tool.
-
 ```hot
 hash-text
 meta {mcp: {service: "utils", auth: "none"}}
@@ -417,7 +415,7 @@ A Hot API key, service key or session with [permission](#api-key-permissions) fo
 
 **Services with several kinds of tools.** A service that has a tool with `auth: "none"` lets clients connect without signing in, and asks them to when they call a tool that needs it. A service without one asks at once. A token that lacks a tool's scope gets a `403` naming the scopes, so the client can ask the user for them. Tools with `auth: "required"` don't take these tokens.
 
-`hot check` reports a map without a usable `issuer` as `invalid-mcp-meta`. The issuer must use `https`, except on `localhost` during development. The deprecated HTTP+SSE transport doesn't take access tokens.
+`hot check` reports a map without a usable `issuer` as `invalid-mcp-meta`. The issuer must use `https`, except on `localhost` during development.
 
 If you host Hot yourself, set `HOT_API_URL` to the address clients use, because tokens are made for that URL. Hot reads the provider's keys under the same [network rules](/docs/configuration/network) as alert deliveries, so a provider on a private network must be on your allowlist.
 
@@ -488,7 +486,10 @@ codec.
 |--------------|-------------|-------|
 | Stateless Streamable HTTP (2026-07-28) | `POST /mcp/{org}/{env}/{service}` | Begins with `server/discover`; every request carries version, client metadata, capabilities, and routing headers. No MCP session is created. |
 | Legacy Streamable HTTP (2025-03-26 through 2025-11-25) | `POST /mcp/{org}/{env}/{service}` | Uses `initialize` and `notifications/initialized`. Existing clients continue to work on the same URL. |
-| HTTP+SSE (2024-11-05, deprecated) | `GET /mcp/{org}/{env}/{service}` + `POST /mcp/{org}/{env}/{service}/messages?sessionId=...` | `GET` opens SSE and returns an `endpoint` event; `POST` sends JSON-RPC messages; responses arrive on the SSE stream. Both requests need a credential, even for `auth: "none"` tools, and return `401` without one. |
+
+Hot doesn't serve the older HTTP+SSE transport (2024-11-05), which MCP replaced
+with Streamable HTTP. A client that only speaks HTTP+SSE gets a `405` when it
+connects, and needs an update.
 
 Supported methods:
 
@@ -534,14 +535,13 @@ before they read the body:
 | `403` | The credential doesn't have permission for this service or tool. The `WWW-Authenticate` header has `error="insufficient_scope"`. |
 | `503` | Hot can't reach the [identity provider](#oauth) of the token and has no recent copy of its keys. |
 | `404` | Unknown endpoint. In 2026-07-28, also an unknown method (`-32601`). |
-| `405` | A Streamable HTTP client sent `GET` to open an event stream of its own. Hot sends every message in the response to a request. |
+| `405` | The client sent `GET` to open an event stream of its own, or because it uses the old HTTP+SSE transport. Hot sends every message in the response to a `POST`. |
 
 Hot learns that a client can't answer a tool's input request only after the tool has run. If the tool takes longer than 10 seconds or sends something first, the `-32021` error arrives on the event stream instead, with status `200`.
 
 ### Timeouts
 
-- `mcp.timeout` controls Streamable HTTP `tools/call` execution timeout (default: `60` seconds).
-- `mcp.http-sse.session-timeout` controls HTTP+SSE transport session lifetime for `GET /mcp/{org}/{env}/{service}` (default: `300` seconds).
+`mcp.timeout` controls how long a `tools/call` can run (default: `60` seconds).
 
 A 2026-07-28 client that closes the connection before the result arrives has
 cancelled its call, as the protocol defines: Hot stops the run within about a
@@ -551,7 +551,7 @@ second and records it as cancelled. Calls of older clients run on.
 
 - A request body can be at most 10 MB. A larger one returns `413`.
 - An organization can have 50 `tools/call` requests and webhook requests in flight at once on each API server. One more returns `429` with the error code `rate_limit_exceeded` and `Retry-After: 1`. An organization with an unlimited rate limit has no such cap.
-- If MCP is turned off on an installation (`mcp.enabled` set to `false`), Streamable HTTP requests get a JSON-RPC error and the HTTP+SSE `GET` returns `503` with the error code `mcp_disabled`.
+- If MCP is turned off on an installation (`mcp.enabled` set to `false`), requests get a JSON-RPC error.
 
 See [Request and Connection Limits](/docs/api#request-and-connection-limits).
 
@@ -657,33 +657,13 @@ curl -N -X POST https://api.hot.dev/mcp/my-org/production/weather \
 # data: {"jsonrpc":"2.0","id":4,"result":{...}}
 ```
 
-### Example: Deprecated HTTP+SSE Transport
-
-```bash
-# 1) Open SSE stream and capture the endpoint event
-curl -N https://api.hot.dev/mcp/my-org/production/weather \
-  -H "Authorization: Bearer $HOT_API_KEY"
-
-# First SSE event:
-# event: endpoint
-# data: /mcp/my-org/production/weather/messages?sessionId=<uuid>
-
-# 2) POST JSON-RPC to the messages endpoint from the endpoint event
-curl -X POST "https://api.hot.dev/mcp/my-org/production/weather/messages?sessionId=<uuid>" \
-  -H "Authorization: Bearer $HOT_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
-
-# 3) Read JSON-RPC responses from the existing SSE stream
-```
-
 ### Connecting AI Clients
 
 Most MCP-compatible AI clients can connect directly to your Hot MCP endpoint. Configure them with:
 
 - **URL**: `https://api.hot.dev/mcp/{org}/{env}/{service}` (or `https://your-domain.com/mcp/{service}` with a [custom domain](#custom-domain-urls))
-- **Transport**: Streamable HTTP (preferred) or HTTP+SSE (deprecated compatibility)
-- **Authentication**: Bearer token (API key, service key, or session). Clients that support OAuth need no token for tools with an [identity provider](#oauth) or [Hot sign-in](#hot-sign-in): they sign the user in. Over Streamable HTTP it is not required for tools with `auth: "none"`. The deprecated HTTP+SSE transport needs one on every request, whatever the tool's `auth` setting.
+- **Transport**: Streamable HTTP
+- **Authentication**: Bearer token (API key, service key, or session). Clients that support OAuth need no token for tools with an [identity provider](#oauth) or [Hot sign-in](#hot-sign-in): they sign the user in. Tools with `auth: "none"` need none.
 
 ## Caller Identity (`hot.request`) {#caller-identity}
 

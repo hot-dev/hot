@@ -282,9 +282,7 @@ run fn () {
 This package implements the [Model Context Protocol](https://modelcontextprotocol.io/)
 2026-07-28 stateless Streamable HTTP protocol and remains compatible with
 initialize-based Streamable HTTP servers using 2025-11-25, 2025-06-18, or
-2025-03-26. The Hot server separately retains its deprecated 2024-11-05
-HTTP+SSE endpoints for older clients. The package uses `hot.dev/json-rpc` for
-JSON-RPC 2.0 framing.
+2025-03-26. It uses `hot.dev/json-rpc` for JSON-RPC 2.0 framing.
 
 ## Documentation
 

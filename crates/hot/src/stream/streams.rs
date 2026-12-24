@@ -15,10 +15,9 @@
 
 use super::wakeup::{TaskWakeupGuard, TaskWakeupHub};
 use super::{
-    EnvEvent, EnvPublisher, EnvSubscriber, EnvSubscriberFactory, McpSseTransportSessionBinding,
-    McpSseTransportSessionStore, Resumed, StreamEvent, StreamNext, StreamPubSubError,
-    StreamPublisher, StreamSubscriber, StreamSubscriberFactory, channel_name, env_channel_name,
-    legacy_channel_name, parse_position,
+    EnvEvent, EnvPublisher, EnvSubscriber, EnvSubscriberFactory, Resumed, StreamEvent, StreamNext,
+    StreamPubSubError, StreamPublisher, StreamSubscriber, StreamSubscriberFactory, channel_name,
+    env_channel_name, legacy_channel_name, parse_position,
 };
 use async_trait::async_trait;
 use redis::Client;
@@ -46,7 +45,6 @@ const PUBLISH_STREAM_SCRIPT: &str = "\
 local id = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], '*', 'event', ARGV[2])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
 return id";
-const MCP_SSE_TRANSPORT_SESSION_PREFIX: &str = "hot:mcp:http-sse-session";
 const REDIS_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const REDIS_SUBSCRIBER_COMMAND_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long one subscriber XREAD parks on the server; must stay below
@@ -98,13 +96,6 @@ const TASK_INBOX_HINTED_FALLBACK_POLL: Duration = Duration::from_secs(30);
 /// the shared wakeup reader parks itself and closes its Redis connection, even
 /// when other pods continue writing completions to `hot:task:wakeup`.
 const TASK_WAKEUP_IDLE_STOP_AFTER: Duration = Duration::from_secs(60);
-
-fn mcp_sse_transport_session_key(transport_session_id: &Uuid) -> String {
-    format!(
-        "{}:{{{}}}",
-        MCP_SSE_TRANSPORT_SESSION_PREFIX, transport_session_id
-    )
-}
 
 /// Connection pool that caches Redis connections to avoid expensive reconnections
 enum RedisConnectionPool {
@@ -295,10 +286,9 @@ impl RedisConnectionPool {
 /// itself. This is load-bearing: an earlier version had the Cluster
 /// variant hold the pool's `MutexGuard` for the guard's whole lifetime,
 /// so any method that called another pool-locking method while its guard
-/// was alive (e.g. `get_mcp_sse_transport_session`'s expired-binding path
-/// calling `delete_mcp_sse_transport_session`) self-deadlocked on the
-/// non-reentrant mutex in cluster mode. Never reintroduce a variant that
-/// carries the pool lock across the guard's lifetime.
+/// was alive self-deadlocked on the non-reentrant mutex in cluster mode.
+/// Never reintroduce a variant that carries the pool lock across the guard's
+/// lifetime.
 enum ConnectionGuard<'a> {
     Standalone {
         conn: MultiplexedConnection,
@@ -1002,76 +992,6 @@ impl RedisStreamsPubSub {
     pub async fn ping(&self) -> Result<(), StreamPubSubError> {
         let mut conn = self.connection_pool.get_connection().await?;
         conn.cmd(&redis::cmd("PING")).await?;
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl McpSseTransportSessionStore for RedisStreamsPubSub {
-    async fn put_mcp_sse_transport_session(
-        &self,
-        binding: McpSseTransportSessionBinding,
-        ttl: Duration,
-    ) -> Result<(), StreamPubSubError> {
-        let key = mcp_sse_transport_session_key(&binding.transport_session_id);
-        let payload = serde_json::to_string(&binding)
-            .map_err(|e| StreamPubSubError::SerializationError(e.to_string()))?;
-        let ttl_secs = ttl.as_secs().max(1);
-
-        let mut conn = self.connection_pool.get_connection().await?;
-        let _: redis::Value = conn
-            .cmd(
-                &redis::cmd("SET")
-                    .arg(&key)
-                    .arg(&payload)
-                    .arg("EX")
-                    .arg(ttl_secs)
-                    .clone(),
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    async fn get_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<Option<McpSseTransportSessionBinding>, StreamPubSubError> {
-        let key = mcp_sse_transport_session_key(&transport_session_id);
-        // Scope the guard to the single GET: the expired-binding path
-        // below re-enters the pool via `delete_mcp_sse_transport_session`,
-        // and no guard should stay alive across another pool call (with
-        // the old lock-holding Cluster guard this exact path deadlocked).
-        let value = {
-            let mut conn = self.connection_pool.get_connection().await?;
-            conn.cmd(&redis::cmd("GET").arg(&key).clone()).await?
-        };
-
-        if matches!(value, redis::Value::Nil) {
-            return Ok(None);
-        }
-
-        let payload: String = redis::from_redis_value_ref(&value)
-            .map_err(|e| StreamPubSubError::SerializationError(e.to_string()))?;
-        let binding: McpSseTransportSessionBinding = serde_json::from_str(&payload)
-            .map_err(|e| StreamPubSubError::SerializationError(e.to_string()))?;
-
-        if binding.is_expired() {
-            self.delete_mcp_sse_transport_session(transport_session_id)
-                .await?;
-            return Ok(None);
-        }
-
-        Ok(Some(binding))
-    }
-
-    async fn delete_mcp_sse_transport_session(
-        &self,
-        transport_session_id: Uuid,
-    ) -> Result<(), StreamPubSubError> {
-        let key = mcp_sse_transport_session_key(&transport_session_id);
-        let mut conn = self.connection_pool.get_connection().await?;
-        let _: redis::Value = conn.cmd(&redis::cmd("DEL").arg(&key).clone()).await?;
         Ok(())
     }
 }
@@ -2120,55 +2040,6 @@ mod tests {
         // The next caller reconnects fresh.
         let mut guard2 = pool.get_connection().await.unwrap();
         guard2.cmd(&redis::cmd("PING")).await.unwrap();
-    }
-
-    /// End-to-end expiry arc against a real standalone Redis: reading an
-    /// expired binding must delete it and return `None`. This is the exact
-    /// get -> delete pool re-entry that self-deadlocked when the Cluster
-    /// guard held the pool mutex for its whole lifetime; the checkout and
-    /// guard-scoping code is shared between arms, so this pins the
-    /// re-entrant behavior for the paths a cluster deployment runs too.
-    #[tokio::test]
-    async fn expired_session_read_deletes_binding_and_returns_none() {
-        let Some(client) = try_client().await else {
-            eprintln!("skipping: Redis not available");
-            return;
-        };
-        let pubsub = RedisStreamsPubSub::new(client.clone());
-
-        let transport_session_id = Uuid::new_v4();
-        let binding = McpSseTransportSessionBinding {
-            transport_session_id,
-            env_id: Uuid::new_v4(),
-            route_key: "test-route".to_string(),
-            principal: crate::stream::McpSseTransportPrincipal::Session(Uuid::new_v4()),
-            // Already logically expired while the Redis TTL (60s) still
-            // holds the key, forcing get() down its eager-delete path.
-            expires_at: chrono::Utc::now() - chrono::Duration::seconds(30),
-        };
-        pubsub
-            .put_mcp_sse_transport_session(binding, Duration::from_secs(60))
-            .await
-            .unwrap();
-
-        let got = tokio::time::timeout(
-            Duration::from_secs(5),
-            pubsub.get_mcp_sse_transport_session(transport_session_id),
-        )
-        .await
-        .expect("expiry path must not hang on pool re-entry")
-        .unwrap();
-        assert_eq!(got, None, "expired binding must read as absent");
-
-        // The expiry path must have deleted the key eagerly, not left it
-        // for the TTL.
-        let mut admin = client.get_multiplexed_async_connection().await.unwrap();
-        let exists: i64 = redis::cmd("EXISTS")
-            .arg(mcp_sse_transport_session_key(&transport_session_id))
-            .query_async(&mut admin)
-            .await
-            .unwrap();
-        assert_eq!(exists, 0, "expired binding must be deleted on read");
     }
 
     fn stream_data(env_id: Uuid, stream_id: Uuid, n: i64) -> StreamEvent {
