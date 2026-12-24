@@ -483,8 +483,10 @@ meta {
     doc: """Internal: whether the API refused a request over the thinking blocks in it."""
 }
 fn (response: Result): Bool {
-    refused and(is-err(response), eq(get(err-value(response), "status"), 400))
-    reason if(refused, to-json(untype(err-value(response))), "")
+    // Only an error from the API is a Map: a missing key is a Str.
+    error if(is-err(response), untype(err-value(response)), null)
+    refused and(is-map(error), eq(get(error, "status"), 400))
+    reason if(refused, to-json(error), "")
     and(contains(reason, "thinking"), contains(reason, "signature"))
 }
 

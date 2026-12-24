@@ -10,7 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hkdf::Hkdf;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::Sha256;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub struct ContextEncryption {
@@ -31,25 +31,51 @@ fn is_ignored_by_git(path: &Path) -> bool {
 }
 
 /// What the repository around `dir` says about `path`, a file under it. As in
-/// git, the `.gitignore` nearest to the file wins, and `.git/info/exclude`
-/// comes last. Outside a repository only the ones from `dir` down count.
+/// git, the `.gitignore` nearest to a path wins, `info/exclude` comes last, and
+/// nothing brings back a file whose directory is ignored. Outside a repository
+/// only the ones from `dir` down count.
 fn ignored_in_repository(dir: &Path, path: &Path) -> Option<bool> {
-    let file = dir.join(path);
-    let decide = |rules: &Gitignore| match rules.matched_path_or_any_parents(&file, false) {
-        ignore::Match::None => None,
-        decided => Some(decided.is_ignore()),
-    };
     let root = dir.ancestors().find(|dir| dir.join(".git").exists());
     let top = root.unwrap_or(dir);
+    let mut exclude = GitignoreBuilder::new(top);
+    if let Some(root) = root {
+        exclude.add(git_directory(root).join("info/exclude"));
+    }
+    let exclude = exclude.build().ok()?;
+
+    let file = dir.join(path);
+    let decide = |entry: &Path| {
+        let decide = |rules: &Gitignore| match rules.matched(entry, entry != file) {
+            ignore::Match::None => None,
+            decided => Some(decided.is_ignore()),
+        };
+        entry
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(top))
+            .find_map(|dir| decide(&Gitignore::new(dir.join(".gitignore")).0))
+            .or_else(|| decide(&exclude))
+    };
     file.ancestors()
         .skip(1)
-        .take_while(|dir| dir.starts_with(top))
-        .find_map(|dir| decide(&Gitignore::new(dir.join(".gitignore")).0))
-        .or_else(|| {
-            let mut exclude = GitignoreBuilder::new(root?);
-            exclude.add(root?.join(".git/info/exclude"));
-            decide(&exclude.build().ok()?)
-        })
+        .take_while(|dir| *dir != top)
+        .any(|dir| decide(dir) == Some(true))
+        .then_some(true)
+        .or_else(|| decide(&file))
+}
+
+/// The directory git keeps a repository's shared files in. A linked worktree
+/// has a `.git` file that leads to it.
+fn git_directory(root: &Path) -> PathBuf {
+    let git = root.join(".git");
+    let Ok(link) = std::fs::read_to_string(&git) else {
+        return git;
+    };
+    let own = root.join(link.trim_start_matches("gitdir:").trim());
+    match std::fs::read_to_string(own.join("commondir")) {
+        Ok(shared) => own.join(shared.trim()),
+        Err(_) => own,
+    }
 }
 
 impl ContextEncryption {
@@ -318,6 +344,30 @@ mod tests {
         assert_eq!(ignored_in_repository(&project, key), None);
         write(".git/info/exclude", "/services/api/hot/dev.key\n");
         assert_eq!(ignored_in_repository(&project, key), Some(true));
+
+        // Nothing under an ignored directory comes back.
+        write(".git/info/exclude", "");
+        write(".gitignore", "/services/\n");
+        write("services/api/hot/.gitignore", "!dev.key\n");
+        assert_eq!(ignored_in_repository(&project, key), Some(true));
+    }
+
+    #[test]
+    fn a_linked_worktree_shares_the_repositorys_exclude_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = directory.path().join("main/.git");
+        let own = shared.join("worktrees/linked");
+        let linked = directory.path().join("linked");
+        for dir in [&shared.join("info"), &own, &linked] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(shared.join("info/exclude"), "dev.key\n").unwrap();
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+        assert_eq!(
+            ignored_in_repository(&linked, Path::new("hot/dev.key")),
+            Some(true)
+        );
     }
 
     #[test]

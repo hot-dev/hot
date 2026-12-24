@@ -536,4 +536,20 @@ fn () {
     refusal (status) { err(HttpError({status: status, headers: {}, body: BOUND})) }
     assert(::ct/is-thinking-refusal(refusal(400)))
     assert(not(::ct/is-thinking-refusal(refusal(500))))
+    assert(not(::ct/is-thinking-refusal(err(null))))
+}
+
+test-an-error-without-a-status-is-returned-as-it-is
+meta {
+    test: true,
+    doc: "A missing API key is a Str error, also while kept thinking goes back."
+}
+fn () {
+    ask [::ai-chat/user-message("Weather?")]
+    options ::ct/DEFAULT_REQUEST_OPTIONS
+    one ::ct/complete("claude-sonnet-5-6", ask, null, null, options, (request) { message-of([SIGNED, LOOKUP]) })
+    history concat(ask, [::ai-chat/assistant-message(null, one.tool-calls), ::ai-chat/Message({role: "tool", content: "sunny", tool-call-id: "toolu_1"})])
+    reply ::ct/complete("claude-sonnet-5-6", history, null, null, options, (request) { err("anthropic: no API key") })
+    assert(is-err(reply))
+    assert(contains(to-json(untype(err-value(reply))), "no API key"), "the real error")
 }
