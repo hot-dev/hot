@@ -689,6 +689,14 @@ async fn error_envelope_middleware(
     let mcp = request.uri().path().starts_with("/mcp/");
     let sent_credential = crate::auth::bearer_token(request.headers()).is_some();
     let mut response = next.run(request).await;
+    let events = response.headers().get(CONTENT_TYPE);
+    if events.is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream")) {
+        // nginx and proxies like it otherwise collect events before sending.
+        response.headers_mut().insert(
+            "x-accel-buffering",
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
     if api || mcp {
         response = crate::auth::challenge_unauthorized(response, sent_credential);
     }

@@ -16,8 +16,9 @@
 use super::wakeup::{TaskWakeupGuard, TaskWakeupHub};
 use super::{
     EnvEvent, EnvPublisher, EnvSubscriber, EnvSubscriberFactory, McpSseTransportSessionBinding,
-    McpSseTransportSessionStore, StreamEvent, StreamNext, StreamPubSubError, StreamPublisher,
-    StreamSubscriber, StreamSubscriberFactory, channel_name, env_channel_name, legacy_channel_name,
+    McpSseTransportSessionStore, Resumed, StreamEvent, StreamNext, StreamPubSubError,
+    StreamPublisher, StreamSubscriber, StreamSubscriberFactory, channel_name, env_channel_name,
+    legacy_channel_name, parse_position,
 };
 use async_trait::async_trait;
 use redis::Client;
@@ -1181,13 +1182,29 @@ impl StreamSubscriberFactory for RedisStreamsPubSub {
 
         Ok(Box::new(RedisStreamsSubscriber { reader, stream_key }))
     }
+
+    async fn subscribe_in_env_after(
+        &self,
+        env_id: Uuid,
+        stream_id: Uuid,
+        position: &str,
+    ) -> Result<Resumed<dyn StreamSubscriber>, StreamPubSubError> {
+        let stream_key = channel_name(&env_id, &stream_id);
+        let pool = Arc::clone(&self.connection_pool);
+        let (reader, complete) = StreamReader::resume(pool, &stream_key, position).await?;
+        tracing::debug!("Resumed Redis Streams channel {stream_key} after {position}");
+        Ok(Resumed {
+            subscriber: Box::new(RedisStreamsSubscriber { reader, stream_key }),
+            complete,
+        })
+    }
 }
 
 /// What a `StreamReader` hands its subscriber.
 #[derive(Debug)]
 enum ReaderItem {
-    /// The `event` field of one stream entry.
-    Entry(String),
+    /// The ID and the `event` field of one stream entry.
+    Entry(String, String),
     /// An `XREAD BLOCK` window passed with no new entries.
     Idle,
 }
@@ -1205,6 +1222,8 @@ enum ReaderItem {
 /// (beyond the newest `STREAM_MAXLEN`) are skipped.
 struct StreamReader {
     entries: mpsc::Receiver<ReaderItem>,
+    /// The ID of the last entry the subscriber took.
+    position: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1226,6 +1245,34 @@ impl StreamReader {
         Self::start_on(pool, conn, stream_key).await
     }
 
+    /// Start after `position`, and say whether the entries since then are all
+    /// still there.
+    async fn resume(
+        pool: Arc<RedisConnectionPool>,
+        stream_key: &str,
+        position: &str,
+    ) -> Result<(Self, bool), StreamPubSubError> {
+        let mut conn = pool.create_subscriber_connection().await?;
+        // One later than every entry would wait for entries that never come.
+        let newest = newest_entry_id(&mut conn, stream_key).await?;
+        let known = parse_position(position).filter(|at| Some(*at) <= parse_position(&newest));
+        if known.is_none() {
+            return Ok((Self::start_on(pool, conn, stream_key).await?, false));
+        }
+        let complete = keeps_entries_after(&mut conn, stream_key, position).await?;
+        let reader = Self::start_on_at(pool, conn, stream_key, Some(position)).await?;
+        Ok((reader, complete))
+    }
+
+    /// The next item. Cancel-safe.
+    async fn next(&mut self) -> Option<ReaderItem> {
+        let item = self.entries.recv().await;
+        if let Some(ReaderItem::Entry(id, _)) = &item {
+            self.position.clone_from(id);
+        }
+        item
+    }
+
     async fn start_on(
         pool: Arc<RedisConnectionPool>,
         conn: SubscriberConnection,
@@ -1245,6 +1292,7 @@ impl StreamReader {
             None => newest_entry_id(&mut conn, stream_key).await?,
         };
         let (tx, entries) = mpsc::channel(READER_BUFFER);
+        let position = start_id.clone();
         let task = tokio::spawn(read_stream(
             pool,
             conn,
@@ -1252,8 +1300,38 @@ impl StreamReader {
             start_id,
             tx,
         ));
-        Ok(Self { entries, task })
+        Ok(Self {
+            entries,
+            position,
+            task,
+        })
     }
+}
+
+/// Whether a stream still has every entry added after the one at `position`.
+/// Entries go from the oldest on, so it has as long as it has that one. An
+/// empty stream's position is `0-0`, and nothing is gone until it is full.
+async fn keeps_entries_after(
+    conn: &mut SubscriberConnection,
+    stream_key: &str,
+    position: &str,
+) -> Result<bool, StreamPubSubError> {
+    let decode = |e: redis::ParsingError| StreamPubSubError::SubscribeError(e.to_string());
+    if position == "0-0" {
+        let length = conn.cmd(redis::cmd("XLEN").arg(stream_key)).await?;
+        let length: usize = redis::from_redis_value(length).map_err(decode)?;
+        return Ok(length < STREAM_MAXLEN);
+    }
+    let entry = conn
+        .cmd(
+            redis::cmd("XRANGE")
+                .arg(stream_key)
+                .arg(position)
+                .arg(position),
+        )
+        .await?;
+    let entry: StreamRangeReply = redis::from_redis_value(entry).map_err(decode)?;
+    Ok(!entry.ids.is_empty())
 }
 
 /// The id of a stream's newest entry, or `0-0` for an empty or missing one.
@@ -1387,7 +1465,7 @@ async fn read_stream(
             let Some(payload) = entry.get::<String>("event") else {
                 continue;
             };
-            if tx.send(ReaderItem::Entry(payload)).await.is_err() {
+            if tx.send(ReaderItem::Entry(entry.id, payload)).await.is_err() {
                 return;
             }
         }
@@ -1569,8 +1647,8 @@ pub struct RedisStreamsSubscriber {
 impl StreamSubscriber for RedisStreamsSubscriber {
     async fn next(&mut self) -> StreamNext {
         loop {
-            match self.reader.entries.recv().await {
-                Some(ReaderItem::Entry(payload)) => {
+            match self.reader.next().await {
+                Some(ReaderItem::Entry(_, payload)) => {
                     match serde_json::from_str::<StreamEvent>(&payload) {
                         Ok(event) => return StreamNext::Event(event),
                         Err(e) => tracing::warn!(
@@ -1584,6 +1662,10 @@ impl StreamSubscriber for RedisStreamsSubscriber {
                 None => return StreamNext::Closed,
             }
         }
+    }
+
+    fn position(&self) -> Option<String> {
+        Some(self.reader.position.clone())
     }
 }
 
@@ -1674,6 +1756,20 @@ impl EnvSubscriberFactory for RedisStreamsPubSub {
 
         Ok(Box::new(RedisEnvSubscriber { reader, stream_key }))
     }
+
+    async fn subscribe_env_after(
+        &self,
+        env_id: Uuid,
+        position: &str,
+    ) -> Result<Resumed<dyn EnvSubscriber>, StreamPubSubError> {
+        let stream_key = env_channel_name(&env_id);
+        let pool = Arc::clone(&self.connection_pool);
+        let (reader, complete) = StreamReader::resume(pool, &stream_key, position).await?;
+        Ok(Resumed {
+            subscriber: Box::new(RedisEnvSubscriber { reader, stream_key }),
+            complete,
+        })
+    }
 }
 
 /// Redis Streams environment subscriber, fed by its own `StreamReader`.
@@ -1686,8 +1782,8 @@ pub struct RedisEnvSubscriber {
 impl EnvSubscriber for RedisEnvSubscriber {
     async fn next(&mut self) -> Option<EnvEvent> {
         loop {
-            match self.reader.entries.recv().await {
-                Some(ReaderItem::Entry(payload)) => {
+            match self.reader.next().await {
+                Some(ReaderItem::Entry(_, payload)) => {
                     match serde_json::from_str::<EnvEvent>(&payload) {
                         Ok(event) => return Some(event),
                         Err(e) => tracing::warn!(
@@ -1706,6 +1802,10 @@ impl EnvSubscriber for RedisEnvSubscriber {
                 }
             }
         }
+    }
+
+    fn position(&self) -> Option<String> {
+        Some(self.reader.position.clone())
     }
 }
 
@@ -2297,6 +2397,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next_payload(&mut sub).await, 3);
+
+        delete_key(&client, &stream_key).await;
+    }
+
+    /// A client that reconnects continues after the entry it had, and is told
+    /// when the stream no longer has all of them.
+    #[tokio::test]
+    async fn a_subscription_continues_where_an_earlier_one_was() {
+        let Some(client) = try_client().await else {
+            eprintln!("skipping: Redis not available");
+            return;
+        };
+        let pubsub = RedisStreamsPubSub::new(client.clone());
+        let (env_id, stream_id) = (Uuid::now_v7(), Uuid::now_v7());
+        let stream_key = channel_name(&env_id, &stream_id);
+        let first = pubsub.subscribe_in_env(env_id, stream_id).await.unwrap();
+        let empty = first.position().unwrap();
+        assert_eq!(empty, "0-0");
+        drop(first);
+        for n in 1..=3 {
+            let event = stream_data(env_id, stream_id, n);
+            pubsub.publish(event).await.unwrap();
+        }
+
+        let mut all = pubsub
+            .subscribe_in_env_after(env_id, stream_id, &empty)
+            .await
+            .unwrap();
+        assert!(all.complete);
+        assert_eq!(next_payload(&mut all.subscriber).await, 1);
+        let position = all.subscriber.position().unwrap();
+        drop(all);
+
+        let mut rest = pubsub
+            .subscribe_in_env_after(env_id, stream_id, &position)
+            .await
+            .unwrap();
+        assert!(rest.complete);
+        assert_eq!(rest.subscriber.position().unwrap(), position);
+        let event = stream_data(env_id, stream_id, 4);
+        pubsub.publish(event).await.unwrap();
+        for n in 2..=4 {
+            assert_eq!(next_payload(&mut rest.subscriber).await, n);
+        }
+
+        // Trimmed away: what is left still comes, after the notice.
+        let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+        let _: i64 = redis::cmd("XTRIM")
+            .arg(&stream_key)
+            .arg("MAXLEN")
+            .arg(2)
+            .query_async(&mut admin)
+            .await
+            .unwrap();
+        let mut trimmed = pubsub
+            .subscribe_in_env_after(env_id, stream_id, &position)
+            .await
+            .unwrap();
+        assert!(!trimmed.complete);
+        assert_eq!(next_payload(&mut trimmed.subscriber).await, 3);
+
+        // Not a position of this stream: only new events.
+        for (n, unknown) in [(5, "nonsense"), (6, "99999999999999-0")] {
+            let mut unknown = pubsub
+                .subscribe_in_env_after(env_id, stream_id, unknown)
+                .await
+                .unwrap();
+            assert!(!unknown.complete);
+            let event = stream_data(env_id, stream_id, n);
+            pubsub.publish(event).await.unwrap();
+            assert_eq!(next_payload(&mut unknown.subscriber).await, n);
+        }
 
         delete_key(&client, &stream_key).await;
     }

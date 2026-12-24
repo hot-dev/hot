@@ -3,7 +3,7 @@
 use axum::{
     Extension, Json,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::sse::{Event as SseEvent, KeepAlive, Sse},
 };
 use futures::stream::Stream;
@@ -133,6 +133,10 @@ pub enum EnvSseEvent {
         duration_ms: Option<i64>,
         error: Option<serde_json::Value>,
     },
+    /// Sent first to a client that reconnects with `Last-Event-ID` when some
+    /// events since then are no longer available.
+    #[serde(rename = "env:gap")]
+    EnvGap { env_id: Uuid },
     #[serde(rename = "keepalive")]
     Keepalive,
 }
@@ -152,10 +156,15 @@ pub enum EnvSseEvent {
 /// - `stream:created` - Emitted when a stream is created
 /// - `task:started` - Emitted when a task starts running
 /// - `task:complete` - Emitted when a task completes
+/// - `env:gap` - Some events since `Last-Event-ID` are gone
+///
+/// A client that sends the last event ID back as `Last-Event-ID` gets the
+/// events it missed.
 pub async fn subscribe_to_env(
     State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
     Extension(auth): Extension<AuthContext>,
     Extension(api_key): Extension<ApiKey>,
+    headers: HeaderMap,
 ) -> Result<
     Sse<impl Stream<Item = Result<SseEvent, Infallible>>>,
     (StatusCode, Json<ApiErrorResponse>),
@@ -174,8 +183,19 @@ pub async fn subscribe_to_env(
             })?;
 
     // Try to subscribe to pub/sub for real-time updates
+    let mut gap = false;
     let subscriber: Option<Box<dyn EnvSubscriber>> = if let Some(ref pubsub) = stream_pubsub {
-        match pubsub.subscribe_env(env_id).await {
+        let opened = match super::streams::last_event_id(&headers) {
+            None => pubsub.subscribe_env(env_id).await,
+            Some(position) => pubsub
+                .subscribe_env_after(env_id, position)
+                .await
+                .map(|resumed| {
+                    gap = !resumed.complete;
+                    resumed.subscriber
+                }),
+        };
+        match opened {
             Ok(sub) => {
                 tracing::debug!("SSE handler subscribed to env pub/sub for {}", env_id);
                 Some(sub)
@@ -224,6 +244,13 @@ pub async fn subscribe_to_env(
         const MAX_CONSECUTIVE_FAST_NONES: u32 = 3;
         let mut consecutive_fast_nones: u32 = 0;
 
+        // Without data, an ID only tells the client where it is.
+        if let Some(start) = subscriber.as_ref().and_then(|subscriber| subscriber.position()) {
+            yield Ok(SseEvent::default().id(start));
+        }
+        if gap && let Ok(json) = serde_json::to_string(&EnvSseEvent::EnvGap { env_id }) {
+            yield Ok(SseEvent::default().event("env:gap").data(json));
+        }
         while let Some(ref mut sub) = subscriber {
             // Receive push event from pub/sub bounded by the subscription deadline
             // so idle memory subscribers also terminate on timeout.
@@ -239,7 +266,11 @@ pub async fn subscribe_to_env(
                     let (event_type, sse_event) = convert_pubsub_to_sse(event);
                     if let Ok(json) = serde_json::to_string(&sse_event) {
                         tracing::debug!("SSE push: {} for env {}", event_type, env_id);
-                        yield Ok(SseEvent::default().event(event_type).data(json));
+                        let event = SseEvent::default().event(event_type).data(json);
+                        yield Ok(match sub.position() {
+                            Some(position) => event.id(position),
+                            None => event,
+                        });
                     }
                 }
                 Ok(None) => {
