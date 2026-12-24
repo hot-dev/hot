@@ -174,7 +174,7 @@ meta {
 The value of the Err that a call returns when a user has to sign in first, or
 has to allow more. `::mcp::auth/is-sign-in-required` recognizes it.
 
-- `url` — where to send the user. It works for 10 minutes
+- `url` — where to send the user. It works for at least 5 minutes
 - `state` — identifies the sign-in. Keep it in the user's session to check in
   `::mcp::auth/finish-sign-in` that the same browser comes back
 - `server` — the MCP server's URL

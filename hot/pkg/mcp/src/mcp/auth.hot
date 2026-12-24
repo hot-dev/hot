@@ -79,7 +79,10 @@ meta {
     account to the `token-store-key` it was made for, so give the URL only to
     that user. When you can recognize their browser, let `finish-sign-in` check
     it: keep the `state` of the `SignInRequired` in the user's session or a
-    cookie, and pass it as `expected-state`.
+    cookie, and pass it as `expected-state`. An agent's model reads the errors of
+    its tools, and with them this URL. When it talks to anybody else, call
+    `start-sign-in` or list the tools first, so that the user is signed in before
+    the agent starts.
 
     **Which client this is.** The server's authorization server has to know your
     app. In this order, the client uses the `client-id` you registered there, a
@@ -117,11 +120,12 @@ CACHE_PREFIX "mcp.token-cache."
 // A token is replaced this long before it expires.
 EXPIRY_MARGIN_MS 60000
 
-// How long one run may take to refresh before another may try.
-LEASE_MS 30000
+// How long one run may take to refresh before another may try. Longer than an
+// HTTP request can take, so that two never send the same refresh token.
+LEASE_MS 150000
 
 // A sign-in URL is given again while younger than this, so a run that repeats
-// every minute doesn't invalidate the link a user is about to open ...
+// every minute doesn't start a new sign-in each time ...
 SIGN_IN_REUSE_MS 300000
 
 // ... and works until this age.
@@ -199,6 +203,13 @@ meta {
 }
 fn (first-scopes: Str?, second-scopes: Str?): Str? {
   join-scopes(concat(scope-list(first-scopes), scope-list(second-scopes)))
+}
+
+// The scopes of `wanted` that are not in `held`.
+missing-scopes
+meta {no-doc: true}
+fn (wanted: Str?, held: Str?): Vec<Str> {
+  filter(scope-list(wanted), not(in(%, scope-list(held))))
 }
 
 parse-challenge
@@ -616,8 +627,9 @@ meta {
     doc: """
     The stored form of a token endpoint's reply: the tokens, when they expire,
     the scopes they have, and what a refresh needs, without the app's secret. A
-    reply without a refresh token keeps the one that was used, and one without a scope has the scopes
-    that were asked for.
+    reply without a refresh token keeps the one that was used, and one without a
+    scope has the scopes that were asked for. `refused-scope` has those that were
+    asked for and not given.
 
     **Example**
 
@@ -632,11 +644,14 @@ meta {
 fn (grant: Map, reply: Map, now: Int): Map {
   expires-in get(reply, "expires_in", null)
   seconds if(is-str(expires-in), Int(expires-in), expires-in)
+  scope or(get(reply, "scope", null), get(grant, "scope", null))
+  asked scope-union(get(grant, "scope", null), get(grant, "refused-scope", null))
   filter-vals({
     access-token: reply.access_token,
     refresh-token: or(get(reply, "refresh_token", null), get(grant, "refresh-token", null)),
     expires-at: if(is-null(seconds), null, add(now, mul(Int(seconds), 1000))),
-    scope: or(get(reply, "scope", null), get(grant, "scope", null)),
+    scope: scope,
+    refused-scope: join-scopes(missing-scopes(asked, scope)),
     client: grant.client,
     issuer: grant.issuer,
     token-endpoint: get(grant, "token-endpoint", null),
@@ -657,6 +672,14 @@ fn (entry: Map?, now: Int, margin: Int): Str? {
     lt(add(now, margin), expires-at) => { token }
     => { null }
   }
+}
+
+// The same, unless it is the token that the server just rejected.
+other-token
+meta {no-doc: true}
+fn (entry: Map?, now: Int, margin: Int, rejected: Str?): Str? {
+  token usable-token(entry, now, margin)
+  if(eq(token, rejected), null, token)
 }
 
 // ============================================================================
@@ -942,17 +965,17 @@ fn (server: Str, auth: Map, found: Map, scope: Str?, now: Int): ::types/SignInRe
   client client-for(auth, found, scope)
   store store-map(auth)
   waiting-key `waiting ${entry-key(server, auth)}`
-  waiting ::store/get(store, waiting-key)
-  fits and(
-    not(is-err(client)),
-    is-map(waiting),
-    eq(get(waiting, "issuer", null), found.issuer),
-    eq(get(waiting, "scope", null), scope),
-    eq(get(waiting, "redirect-uri", null), auth.redirect-uri),
-    eq(get(waiting, "client-id", null), if(is-err(client), null, client.client-id)),
-    lt(sub(now, or(get(waiting, "created-at", null), 0)), SIGN_IN_REUSE_MS)
-  )
-  pending if(fits, ::store/get(store, sign-in-key(waiting.state)), null)
+  waiting or(::store/get(store, waiting-key), [])
+  same if(is-err(client), {}, filter-vals({
+    issuer: found.issuer,
+    scope: scope,
+    redirect-uri: auth.redirect-uri,
+    client-id: client.client-id
+  }, is-some))
+  fits filter(waiting, (one) {
+    and(eq(one.request, same), lt(sub(now, one.created-at), SIGN_IN_REUSE_MS))
+  })
+  pending if(is-empty(fits), null, ::store/get(store, sign-in-key(last(fits).state)))
   cond {
     is-err(client) => { client }
     is-map(pending) => { sign-in-required(pending) }
@@ -986,17 +1009,11 @@ fn (server: Str, auth: Map, found: Map, scope: Str?, now: Int): ::types/SignInRe
         ),
         created-at: now
       }, is-some)
-      // One sign-in waits per user and server, so links nobody opens don't pile up.
-      if(is-map(waiting), ::store/delete(store, sign-in-key(waiting.state)))
+      // Links that nobody opened go once they are too old to work.
+      is-open (one) { lt(sub(now, one.created-at), SIGN_IN_LIFETIME_MS) }
+      for-each(filter(waiting, not(is-open(%))), (one) { ::store/delete(store, sign-in-key(one.state)) })
       ::store/put(store, sign-in-key(state), started)
-      ::store/put(store, waiting-key, filter-vals({
-        state: state,
-        issuer: found.issuer,
-        scope: scope,
-        redirect-uri: auth.redirect-uri,
-        client-id: client.client-id,
-        created-at: now
-      }, is-some))
+      ::store/put(store, waiting-key, [...filter(waiting, is-open), {state: state, request: same, created-at: now}])
       sign-in-required(started)
     }
   }
@@ -1013,15 +1030,31 @@ fn (server: Str, auth: Map, found: Map, needed: Str?, held: Str?): ::types/SignI
   }
 }
 
+// What the server says to a request without a token, or null when it doesn't
+// ask for one. Some name their metadata only here.
+ask-challenge
+meta {no-doc: true}
+fn (server: Str): Map? {
+  response if(is-null(url-parts(server)), null, ::http/request(
+    "POST",
+    server,
+    {Accept: "application/json, text/event-stream"},
+    {jsonrpc: "2.0", id: "1", method: "tools/list"}
+  ))
+  status if(or(is-null(response), is-err(response)), null, response.status)
+  if(eq(status, 401), parse-challenge(response.headers), null)
+}
+
 start-sign-in
 meta {
     doc: """
     Start a user's sign-in to an MCP server before any call needs it, for a
     "Connect" button. Returns a `::mcp::types/SignInRequired`: send the user to
-    its `url`, which works for 10 minutes.
+    its `url`, which works for at least 5 minutes.
 
     You don't need this to handle a call that fails: such an Err already has a
-    `SignInRequired`.
+    `SignInRequired`. It does ask again for scopes that the user or the server
+    refused before, which a call doesn't.
 
     **Example**
 
@@ -1043,9 +1076,11 @@ fn (server: Str, auth: ::types/AuthOptions | Map): ::types/SignInRequired {
     is-err(options) => { options }
     not(for-user(options)) => { err(auth-error("invalid_options", "a user's sign-in needs a `redirect-uri`")) }
     => {
-      found discover(server, null)
-      held get(or(load-entry(server, options), {}), "scope", null)
-      if(is-err(found), found, sign-in(server, options, found, null, held))
+      challenge ask-challenge(server)
+      found discover(server, challenge)
+      entry or(load-entry(server, options), {})
+      held scope-union(get(entry, "scope", null), get(entry, "refused-scope", null))
+      if(is-err(found), found, sign-in(server, options, found, get(or(challenge, {}), "scope", null), held))
     }
   }
 }
@@ -1240,32 +1275,36 @@ fn (server: Str, auth: ::types/AuthOptions | Map): Bool {
 
 busy
 meta {no-doc: true}
-fn (server: Str, entry: Map?, now: Int): Str {
+fn (server: Str, entry: Map?, now: Int, rejected: Str?): Str {
   // Refreshing starts before the old token expires, so it often still works.
   or(
-    usable-token(entry, now, 0),
+    other-token(entry, now, 0, rejected),
     err(auth-error("refresh_in_progress", `another run is refreshing the token for ${server}. Try again shortly`))
   )
 }
 
 // A new access token from the entry's refresh token, null when the sign-in has
-// ended, or an Err when the authorization server couldn't be asked.
+// ended, or an Err when there is no telling yet. Never the `rejected` token.
 refresh-entry
 meta {no-doc: true}
-fn (server: Str, auth: Map, entry: Map): Str? {
+fn (server: Str, auth: Map, entry: Map, rejected: Str?): Str? {
   now now-ms()
   claimed {...entry, lease-until: add(now, LEASE_MS), lease-id: Str(Uuid())}
   cond {
-    gt(or(get(entry, "lease-until", null), 0), now) => { busy(server, entry, now) }
+    gt(or(get(entry, "lease-until", null), 0), now) => { busy(server, entry, now, rejected) }
     not(replace-entry(server, auth, entry, claimed)) => {
       latest load-entry(server, auth)
-      or(usable-token(latest, now, EXPIRY_MARGIN_MS), busy(server, latest, now))
+      or(other-token(latest, now, EXPIRY_MARGIN_MS, rejected), busy(server, latest, now, rejected))
     }
     => {
       client pending-client(auth, {...entry, redirect-uri: get(auth, "redirect-uri", "")})
       grant ::oauth2/build-refresh-body({client-id: client.client-id, refresh-token: entry.refresh-token})
       reply request-tokens(entry.token-endpoint, client, assoc(grant, "resource", get(entry, "resource", null)))
       code if(is-err(reply), err-value(reply).code, null)
+      // An app can register again, but only its developer can correct a
+      // `client-id` or its secret. Until then the sign-in is still good.
+      registers is-null(get(auth, "client-id", null))
+      client-refused in(code, ["invalid_client", "unauthorized_client"])
       cond {
         not(is-err(reply)) => {
           fresh token-entry(entry, reply, now)
@@ -1273,18 +1312,15 @@ fn (server: Str, auth: Map, entry: Map): Str? {
           fresh.access-token
         }
 
-        in(code, ["invalid_grant", "invalid_client", "unauthorized_client"]) => {
+        or(eq(code, "invalid_grant"), and(client-refused, registers)) => {
           // Only what a new sign-in needs is kept: the scopes to ask for again.
           replace-entry(server, auth, claimed, {scope: get(entry, "scope", null), issuer: entry.issuer})
-          if(
-            and(ne(code, "invalid_grant"), is-null(get(auth, "client-id", null))),
-            ::store/delete(store-map(auth), registration-key(auth, entry.issuer))
-          )
+          if(client-refused, ::store/delete(store-map(auth), registration-key(auth, entry.issuer)))
           null
         }
         => {
           replace-entry(server, auth, claimed, entry)
-          reply
+          or(other-token(entry, now-ms(), 0, rejected), reply)
         }
       }
     }
@@ -1299,7 +1335,7 @@ fn (server: Str, auth: Map): Str? {
   token usable-token(entry, now-ms(), EXPIRY_MARGIN_MS)
   cond {
     is-some(token) => { token }
-    is-some(get(or(entry, {}), "refresh-token", null)) => { refresh-entry(server, auth, entry) }
+    is-some(get(or(entry, {}), "refresh-token", null)) => { refresh-entry(server, auth, entry, null) }
     => { null }
   }
 }
@@ -1343,10 +1379,10 @@ renew
 meta {no-doc: true}
 fn (server: Str, auth: Map, challenge: Map, rejected: Str?, renewed: Bool): Str {
   entry or(load-entry(server, auth), {})
-  current usable-token(entry, now-ms(), 0)
+  current other-token(entry, now-ms(), 0, rejected)
   cond {
     // Another run got a new token in the meantime.
-    and(is-some(current), ne(current, rejected)) => { current }
+    is-some(current) => { current }
     => {
       found discover(server, challenge)
       same and(not(is-err(found)), eq(get(entry, "issuer", null), if(is-err(found), null, found.issuer)))
@@ -1354,7 +1390,7 @@ fn (server: Str, auth: Map, challenge: Map, rejected: Str?, renewed: Bool): Str 
       refreshed cond {
         is-err(found) => { found }
         and(same, not(renewed), is-some(rejected), is-some(get(entry, "refresh-token", null))) => {
-          refresh-entry(server, auth, entry)
+          refresh-entry(server, auth, entry, rejected)
         }
         => { null }
       }
@@ -1373,15 +1409,18 @@ fn (server: Str, auth: Map, challenge: Map, rejected: Str?, renewed: Bool): Str 
 }
 
 // After a 403: a token with the scopes the call needs, an Err, or null when
-// the token already has them and asking again can't help.
+// the token already has them or they were refused, so asking again can't help.
 step-up
 meta {no-doc: true}
 fn (server: Str, auth: Map, challenge: Map, rejected: Str?): Str? {
   entry or(load-entry(server, auth), {})
   held get(entry, "scope", null)
-  lacking filter(scope-list(challenge.scope), not(in(%, scope-list(held))))
+  lacking join-scopes(missing-scopes(challenge.scope, held))
   cond {
-    or(ne(challenge.error, "insufficient_scope"), is-null(rejected), is-empty(lacking)) => { null }
+    or(ne(challenge.error, "insufficient_scope"), is-null(rejected)) => { null }
+    // Null too, unless another run got a new token in the meantime.
+    is-null(lacking) => { other-token(entry, now-ms(), 0, rejected) }
+    is-empty(missing-scopes(lacking, get(entry, "refused-scope", null))) => { null }
     => {
       found discover(server, challenge)
       cond {
