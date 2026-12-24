@@ -534,6 +534,27 @@ fn () {
     assert-eq("Hi there.", ::ct/chat-with-tools(MODEL, history, "Be brief.", [WEATHER], picky).text)
 }
 
+test-refused-reasoning-with-a-set-budget-is-returned-as-it-is
+meta ["test"]
+fn () {
+    budget ::ct/ChatRequestOptions({additional-fields: {thinking: {type: "enabled", budget_tokens: 1024}}})
+    refused {message: "messages.1.content.0: Invalid `signature` in `thinking` block"}
+    reply ::ct/chat-with-tools-options(MODEL, history-after(EMPTY_SIGNED), "Be brief.", [WEATHER], budget, creds((req) {
+        kept is-some(get(turn-in(from-json(Str(req.body)))[0], "reasoningContent"))
+        body Bytes(to-json(if(kept, refused, {message: "Expected `thinking`, but found `tool_use`"})))
+        HttpResponse({status: 400, headers: {"content-type": "application/json"}, body: body, body-bytes: body})
+    }))
+    assert(is-err(reply))
+    assert(contains(to-json(untype(err-value(reply))), "Invalid `signature`"), "the first answer, not one to a second try")
+}
+
+test-reasoning-survives-a-store-that-reorders-keys
+meta ["test"]
+fn () {
+    assert-eq(::ct/fingerprint("", [{b: 1, a: {d: [{y: 1, x: 2}], c: 3}}]), ::ct/fingerprint("", [{a: {c: 3, d: [{x: 2, y: 1}]}, b: 1}]))
+    assert(ne(::ct/fingerprint("", [{a: 1, b: 2}]), ::ct/fingerprint("", [{a: 2, b: 1}])))
+}
+
 // ============================================================================
 // run-loop
 // ============================================================================

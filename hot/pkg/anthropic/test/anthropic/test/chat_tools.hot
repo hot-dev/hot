@@ -504,3 +504,52 @@ fn () {
     history concat(ask, [::ai-chat/assistant-message(null, [::ai-tool/ToolCall(saved)])])
     assert-eq([SIGNED, LOOKUP], sent-turn(::ct/send-conversation("claude-sonnet-5-6", history, null, null, ::ct/DEFAULT_REQUEST_OPTIONS, (request) { request }).response))
 }
+
+test-kept-thinking-survives-a-store-that-reorders-keys
+meta {
+    test: true,
+    doc: """Postgres `jsonb` stores keys in an order of its own. Claude compares parsed JSON, so that is no change."""
+}
+fn () {
+    lookup (properties) { ::ai-tool/Tool({...untype(lookup-tool("lookup")), input-schema: {type: "object", properties: properties}}) }
+    options ::ct/DEFAULT_REQUEST_OPTIONS
+    ask ::ai-chat/user-message("Weather?")
+    result ::ai-chat/Message({role: "tool", content: "sunny", tool-call-id: "toolu_1"})
+    called {...LOOKUP, input: {city: "Paris", at: {to: 2, from: 1}}}
+
+    one ::ct/complete("claude-sonnet-5-6", [ask], null, [lookup({city: {}, at: {}})], options, (request) { message-of([SIGNED, called]) })
+    call untype(first(one.tool-calls))
+    turn (input) { ::ai-chat/assistant-message(null, [::ai-tool/ToolCall({...call, input: input})]) }
+
+    // The tools and the first call's input come back in another order each time.
+    tools [lookup({at: {}, city: {}})]
+    two ::ct/complete("claude-sonnet-5-6", [ask, turn({city: "Paris", at: {from: 1, to: 2}}), result], null, tools, options, (request) { message-of([{...SIGNED, signature: "sig-2"}, {...LOOKUP, id: "toolu_2"}]) })
+    history [ask, turn({at: {to: 2, from: 1}, city: "Paris"}), result, ::ai-chat/assistant-message(null, two.tool-calls)]
+    sent ::ct/send-conversation("claude-sonnet-5-6", history, null, tools, options, (request) { request }).response
+    replies filter(sent.messages, (m) { eq(m.role, "assistant") })
+    assert-eq(["sig-1", "sig-2"], map(replies, (m) { get(first(m.content), "signature") }))
+}
+
+test-only-a-400-is-a-thinking-refusal
+meta ["test"]
+fn () {
+    refusal (status) { err(HttpError({status: status, headers: {}, body: BOUND})) }
+    assert(::ct/is-thinking-refusal(refusal(400)))
+    assert(not(::ct/is-thinking-refusal(refusal(500))))
+    assert(not(::ct/is-thinking-refusal(err(null))))
+}
+
+test-an-error-without-a-status-is-returned-as-it-is
+meta {
+    test: true,
+    doc: "A missing API key is a Str error, also while kept thinking goes back."
+}
+fn () {
+    ask [::ai-chat/user-message("Weather?")]
+    options ::ct/DEFAULT_REQUEST_OPTIONS
+    one ::ct/complete("claude-sonnet-5-6", ask, null, null, options, (request) { message-of([SIGNED, LOOKUP]) })
+    history concat(ask, [::ai-chat/assistant-message(null, one.tool-calls), ::ai-chat/Message({role: "tool", content: "sunny", tool-call-id: "toolu_1"})])
+    reply ::ct/complete("claude-sonnet-5-6", history, null, null, options, (request) { err("anthropic: no API key") })
+    assert(is-err(reply))
+    assert(contains(to-json(untype(err-value(reply))), "no API key"), "the real error")
+}

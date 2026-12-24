@@ -224,6 +224,20 @@ pub fn connect_vm(
     connect_with_policy(args, DestinationPolicy::from_vm(vm))
 }
 
+/// One option, untyped, from a plain map or a typed one such as
+/// `WsOptions({...})`. `None` when it is left out or null.
+fn option(fn_name: &str, options: Option<&Val>, name: &str) -> Result<Option<Val>, Val> {
+    let options = match options.map(super::r#type::untype_recursive) {
+        None | Some(HotResult::Ok(Val::Null)) => return Ok(None),
+        Some(HotResult::Ok(options @ Val::Map(_))) => options,
+        Some(HotResult::Ok(_)) => {
+            return Err(err_val(format!("{fn_name}: options must be a map")));
+        }
+        Some(HotResult::Err(e)) => return Err(e),
+    };
+    Ok(options.get(name).filter(|value| *value != Val::Null))
+}
+
 fn connect_with_policy(args: &[Val], policy: DestinationPolicy) -> HotResult<Val> {
     if args.is_empty() || args.len() > 2 {
         return HotResult::Err(err_val(
@@ -240,22 +254,15 @@ fn connect_with_policy(args: &[Val], policy: DestinationPolicy) -> HotResult<Val
         }
     };
 
-    let headers: ValIndexMap = if args.len() > 1 {
-        match &args[1] {
-            // A plain map or a typed `WsOptions({...})`: `Val::get` reads both.
-            options @ Val::Map(_) => match options.get("headers") {
-                Some(Val::Map(h)) => (*h).clone().into_inner(),
-                _ => ValIndexMap::default(),
-            },
-            Val::Null => ValIndexMap::default(),
-            _ => {
-                return HotResult::Err(err_val(
-                    "::hot::ws/connect: options must be a map".to_string(),
-                ));
-            }
+    let headers = match option("::hot::ws/connect", args.get(1), "headers") {
+        Ok(None) => ValIndexMap::default(),
+        Ok(Some(Val::Map(headers))) => (*headers).clone().into_inner(),
+        Ok(Some(_)) => {
+            return HotResult::Err(err_val(
+                "::hot::ws/connect: headers must be a map".to_string(),
+            ));
         }
-    } else {
-        ValIndexMap::default()
+        Err(e) => return HotResult::Err(e),
     };
 
     super::native_io::block_on_hot("::hot::ws/connect", async {
@@ -479,17 +486,23 @@ pub fn receive(args: &[Val]) -> HotResult<Val> {
         ));
     }
 
-    let timeout_ms: Option<u64> = if args.len() == 2 {
-        match &args[1] {
-            Val::Map(m) => m.get(&Val::from("timeout")).and_then(|v| match v {
-                Val::Int(i) => Some(*i as u64),
-                Val::Dec(d) => Some(d.to_string().parse::<u64>().unwrap_or(0)),
+    let timeout_ms = match option("::hot::ws/receive", args.get(1), "timeout") {
+        Ok(None) => None,
+        Ok(Some(timeout)) => {
+            let ms = match &timeout {
+                Val::Int(ms) => Some(*ms),
+                Val::Dec(ms) => ms.floor().to_i64().ok(),
                 _ => None,
-            }),
-            _ => None,
+            };
+            let Some(ms) = ms.and_then(|ms| u64::try_from(ms).ok()) else {
+                return HotResult::Err(err_val(
+                    "::hot::ws/receive: timeout must be a number of milliseconds, 0 or more"
+                        .to_string(),
+                ));
+            };
+            Some(ms)
         }
-    } else {
-        None
+        Err(e) => return HotResult::Err(e),
     };
 
     let iter_box = match extract_messages_iter("::hot::ws/receive", &args[0]) {
@@ -724,7 +737,10 @@ mod tests {
         let url = format!("ws://{}/", listener.local_addr().unwrap());
         let plain = crate::val!({"headers": {"X-Probe": "sent"}});
         let typed = crate::val!({"$type": "::hot::ws/WsOptions", "$val": plain.clone()});
-        for options in [plain, typed] {
+        let typed_headers = crate::val!({
+            "headers": {"$type": "::app/Headers", "$val": {"X-Probe": "sent"}}
+        });
+        for options in [plain, typed, typed_headers] {
             let args = [Val::from(url.clone()), options.clone()];
             let connecting = tokio::task::spawn_blocking(move || connect(&args));
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -738,7 +754,50 @@ mod tests {
             let _ = connecting.await.unwrap();
             let request = String::from_utf8(request).unwrap().to_lowercase();
             assert!(request.contains("x-probe: sent"), "{options:?}: {request}");
+            assert!(!request.contains("$type"), "{options:?}: {request}");
         }
+    }
+
+    #[test]
+    fn options_that_do_not_fit_are_refused() {
+        let id = crate::val!({"$type": "::hot::uuid/Uuid", "$val": "x"});
+        for options in [id, Val::from("x"), crate::val!({"headers": "x"})] {
+            let result = connect(&[Val::from("ws://127.0.0.1:1/"), options.clone()]);
+            let HotResult::Err(error) = result else {
+                panic!("{options:?} was accepted")
+            };
+            assert!(error.to_string().contains("must be a map"), "{error:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receive_reads_its_timeout_from_plain_and_typed_options() {
+        let port = start_echo_server().await;
+        tokio::task::spawn_blocking(move || {
+            let HotResult::Ok(conn) = connect(&[Val::from(format!("ws://127.0.0.1:{port}/"))])
+            else {
+                panic!("connect failed")
+            };
+            let typed =
+                |fields: Val| crate::val!({"$type": "::app/ReceiveOptions", "$val": fields});
+            for timeout in [Val::Int(50), Val::Int(0), Val::from(10.5)] {
+                let fields = crate::val!({"timeout": timeout});
+                for options in [fields.clone(), typed(fields)] {
+                    let received = receive(&[conn.clone(), options]);
+                    assert!(matches!(received, HotResult::Ok(Val::Null)), "{received:?}");
+                }
+            }
+            for fields in [crate::val!({"timeout": -1}), crate::val!({"timeout": "1s"})] {
+                for options in [fields.clone(), typed(fields)] {
+                    assert!(matches!(
+                        receive(&[conn.clone(), options]),
+                        HotResult::Err(_)
+                    ));
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

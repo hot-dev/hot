@@ -214,13 +214,30 @@ fn (b: Map): Bool {
     some(THINKING_BLOCKS, (kind) { eq(kind, b.type) })
 }
 
+in-key-order
+meta {
+    no-doc: true,
+    doc: """
+    Internal: `value` with the keys of every Map in it sorted. Claude compares
+    parsed JSON, so an app may store its messages where keys change order,
+    such as Postgres `jsonb`, and still send the thinking back.
+    """
+}
+fn (value: Any): Any {
+    cond {
+        is-map(value) => { reduce(sort(keys(value)), (sorted, key) { assoc(sorted, key, in-key-order(get(value, key))) }, {}) }
+        is-vec(value) => { map(value, in-key-order) }
+        => { value }
+    }
+}
+
 fingerprint
 meta {
     no-doc: true,
     doc: """Internal: the fingerprint of a conversation, from the fingerprint `before` and the `next` part of it."""
 }
 fn (before: Str, next: Any): Str {
-    sha256(`${before}${to-json(untype(next))}`)
+    sha256(`${before}${to-json(in-key-order(untype(next)))}`)
 }
 
 keep-thinking
@@ -466,7 +483,10 @@ meta {
     doc: """Internal: whether the API refused a request over the thinking blocks in it."""
 }
 fn (response: Result): Bool {
-    reason if(is-err(response), to-json(untype(err-value(response))), "")
+    // Only an error from the API is a Map: a missing key is a Str.
+    error if(is-err(response), untype(err-value(response)), null)
+    refused and(is-map(error), eq(get(error, "status"), 400))
+    reason if(refused, to-json(error), "")
     and(contains(reason, "thinking"), contains(reason, "signature"))
 }
 

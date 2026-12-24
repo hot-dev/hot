@@ -526,7 +526,10 @@ pub(crate) async fn run_dev(
             std::process::exit(1);
         }
     }
-    if let Some(details) = crate::command::context::package_keys_details(&warnings.package_keys) {
+    // `hot dev` serves the default project, so the commands need no `-p`.
+    if let Some(details) =
+        crate::command::context::package_keys_details(&warnings.package_keys, None)
+    {
         report_dev_note(
             diagnostic_output,
             "hot.dev: your code calls packages whose keys are not set",

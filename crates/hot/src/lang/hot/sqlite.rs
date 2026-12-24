@@ -414,8 +414,9 @@ pub fn open(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
 
     let (path, read_only) = match &args[0] {
         Val::Str(s) => (s.to_string(), false),
-        Val::Map(m) => {
-            let path = match m.get(&Val::from("path")) {
+        // A plain map or a typed value: `Val::get` reads the fields of both.
+        options @ Val::Map(_) => {
+            let path = match options.get("path") {
                 Some(Val::Str(s)) => s.to_string(),
                 _ => {
                     return HotResult::Err(Val::from(
@@ -423,7 +424,7 @@ pub fn open(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
                     ));
                 }
             };
-            let read_only = matches!(m.get(&Val::from("read-only")), Some(Val::Bool(true)));
+            let read_only = matches!(options.get("read-only"), Some(Val::Bool(true)));
             (path, read_only)
         }
         _ => {

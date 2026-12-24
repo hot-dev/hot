@@ -16,7 +16,7 @@ use hot::val::Val;
 
 use crate::cli::GlobalOptions;
 use crate::command::context::{
-    SEVERAL_KEYS, drop_warnings_for_keys_in_database, package_keys_details,
+    SEVERAL_KEYS, drop_warnings_for_keys_in_database, package_keys_details, project_in_hint,
 };
 use crate::command::deploy::scan_cli_inputs;
 use crate::conf::{get_merged_src_paths, get_merged_test_paths};
@@ -357,7 +357,10 @@ pub(crate) async fn run_check_once(
         }
         if !failed
             && !options.raw
-            && let Some(details) = package_keys_details(&warnings.package_keys)
+            && let Some(details) = package_keys_details(
+                &warnings.package_keys,
+                project_in_hint(conf, &inputs.project_name),
+            )
         {
             print!("\nNote: your code calls packages whose keys are not set:\n{details}");
         }

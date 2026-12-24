@@ -117,14 +117,13 @@ pub fn start(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     };
 
     // Extract options (default empty). A typed `TaskOptions({...})` is stored
-    // as its plain fields, which is where the task worker reads `retry`.
+    // as its plain fields, which is where the task worker reads `retry`. Any
+    // other typed value, such as a `Uuid`, is a Map only until it is untyped.
     let options = if args.len() > 2 {
-        match &args[2] {
-            Val::Map(_) => match crate::lang::hot::r#type::untype_recursive(&args[2]) {
-                HotResult::Ok(options) => options,
-                HotResult::Err(error) => return HotResult::Err(error),
-            },
-            Val::Null => Val::map_empty(),
+        match crate::lang::hot::r#type::untype_recursive(&args[2]) {
+            HotResult::Ok(options @ Val::Map(_)) => options,
+            HotResult::Err(error) => return HotResult::Err(error),
+            HotResult::Ok(Val::Null) => Val::map_empty(),
             _ => {
                 return HotResult::Err(err_val(
                     "::hot::task/start: options must be a Map".to_string(),
@@ -2950,6 +2949,19 @@ mod tests {
             assert_eq!(task.timeout_ms, 60000);
             let retry = crate::env::retry::RetryConfig::from_meta(task.options.as_ref());
             assert_eq!((retry.max_retries, retry.delay_ms), (5, 7000));
+        }
+
+        // Every typed value is a Map inside, but only a record has options.
+        for value in [Val::from("x"), Val::Int(1), crate::val!([])] {
+            let options = crate::val!({"$type": "::app/MyId", "$val": value});
+            let started = start(
+                &mut vm,
+                &[Val::from("::app/work"), Val::Null, options.clone()],
+            );
+            let HotResult::Err(error) = started else {
+                panic!("{options:?} started a task");
+            };
+            assert!(error.to_string().contains("options must be a Map"));
         }
     }
 

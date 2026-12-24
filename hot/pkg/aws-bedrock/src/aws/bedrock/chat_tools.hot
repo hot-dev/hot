@@ -208,13 +208,30 @@ fn (call: ::ai-tool/ToolCall): Map {
     {toolUse: {toolUseId: call.id, name: ::ai-tool/provider-name(call.name), input: or(call.input, {})}}
 }
 
+in-key-order
+meta {
+    no-doc: true,
+    doc: """
+    Internal: `value` with the keys of every Map in it sorted. Claude compares
+    parsed JSON, so an app may store its messages where keys change order,
+    such as Postgres `jsonb`, and still send the thinking back.
+    """
+}
+fn (value: Any): Any {
+    cond {
+        is-map(value) => { reduce(sort(keys(value)), (sorted, key) { assoc(sorted, key, in-key-order(get(value, key))) }, {}) }
+        is-vec(value) => { map(value, in-key-order) }
+        => { value }
+    }
+}
+
 fingerprint
 meta {
     no-doc: true,
     doc: """Internal: the fingerprint of a conversation, from the fingerprint `before` and the `next` part of it."""
 }
 fn (before: Str, next: Any): Str {
-    sha256(`${before}${to-json(untype(next))}`)
+    sha256(`${before}${to-json(in-key-order(untype(next)))}`)
 }
 
 // Which kept reasoning goes back: all of it, only what still fits the conversation, or none.
@@ -626,7 +643,9 @@ meta {
     doc: """
     Internal: send a conversation with `send`, which takes the JSON body, and
     read the answer with `read`. If Claude refuses the reasoning that went
-    back, the conversation is sent once more without it.
+    back, the conversation is sent once more without it. Not with a set
+    thinking budget: a tool turn without its reasoning is refused as well then,
+    and that answer would hide the first one.
     """
 }
 fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?, options: ChatRequestOptions, send: Fn, read: Fn): ::ai-chat/ChatReply {
@@ -638,10 +657,11 @@ fn (messages: Vec<::ai-chat/Message>, system: Str?, tools: Vec<::ai-tool/Tool>?,
         }
     }
 
-    full conversation(messages, system, tools, replay-for(options))
+    replay replay-for(options)
+    full conversation(messages, system, tools, replay)
     if-ok(ask(full), (response) {
         cond {
-            and(full.has-reasoning, is-reasoning-refusal(response)) => {
+            and(full.has-reasoning, ne(replay, Replay.All), is-reasoning-refusal(response)) => {
                 plain conversation(messages, system, tools, Replay.None)
                 if-ok(ask(plain), (again) { answer(again, plain.prefix) })
             }

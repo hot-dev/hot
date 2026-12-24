@@ -546,9 +546,10 @@ hot webhooks --local -p my-project   # List one project's
 ```
 
 A webhook is listed once `hot dev` or `hot deploy --local` has deployed it. The
-URL starts with the address in `hot.api.host` and `hot.api.port`, or with
-`HOT_API_URL` when it is set. While `hot dev` runs in the same directory, it
-starts with that server's address, including a port given on its command line.
+URL starts with `HOT_API_URL` when it is set. Otherwise, while `hot dev` runs in
+the same directory, it starts with that server's address, including a port given
+on its command line. When neither applies, it starts with the address in
+`hot.api.host` and `hot.api.port`.
 
 Anyone who has the whole URL can call the webhook, so keep it out of logs and
 shared output.

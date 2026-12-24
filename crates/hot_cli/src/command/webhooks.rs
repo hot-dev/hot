@@ -1,6 +1,6 @@
 //! `hot webhooks`: list webhook URLs (local-only).
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -34,12 +34,20 @@ fn running_dev_api_url() -> Option<String> {
 }
 
 fn answers(url: &str) -> bool {
-    let Some(address) = url.strip_prefix("http://") else {
-        return false;
-    };
-    address.to_socket_addrs().is_ok_and(|mut addresses| {
-        addresses.any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok())
-    })
+    let addresses = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.socket_addrs(|| None).ok())
+        .unwrap_or_default();
+    addresses
+        .iter()
+        .any(|a| TcpStream::connect_timeout(a, Duration::from_millis(300)).is_ok())
+}
+
+/// Where webhooks are called: `HOT_API_URL`, or the running `hot dev`, or
+/// what the configuration says.
+fn webhook_api_url(conf: &Val, chosen: bool, running: impl FnOnce() -> Option<String>) -> String {
+    let running = if chosen { None } else { running() };
+    running.unwrap_or_else(|| hot::env::api_url(conf))
 }
 
 pub(crate) async fn run_webhooks(
@@ -74,7 +82,8 @@ pub(crate) async fn run_webhooks(
         return Ok(());
     }
 
-    let api_url = running_dev_api_url().unwrap_or_else(|| hot::env::api_url(conf));
+    let chosen = std::env::var_os("HOT_API_URL").is_some();
+    let api_url = webhook_api_url(conf, chosen, running_dev_api_url);
     // The URLs hold secret tokens: print them, never log them.
     println!("Webhooks in environment '{}':", env.name);
     println!();
@@ -144,9 +153,19 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         assert!(answers(&url));
+        assert!(answers(&format!("{url}/")));
+        assert!(answers(&url.replace("http://", "https://")));
         drop(listener);
         assert!(!answers(&url));
         assert!(!answers("not an address"));
+    }
+
+    #[test]
+    fn a_chosen_address_wins_over_the_running_one() {
+        let running = || Some("http://localhost:9999".to_string());
+        let url = |chosen| webhook_api_url(&Val::Null, chosen, running);
+        assert_eq!(url(false), "http://localhost:9999");
+        assert_eq!(url(true), hot::env::api_url(&Val::Null));
     }
 
     #[test]
