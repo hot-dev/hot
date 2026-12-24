@@ -191,6 +191,7 @@ pub mod file_upload;
 pub mod hierarchy;
 pub mod invite;
 pub mod mcp_tool;
+pub mod oauth;
 pub mod org;
 pub mod org_api_key;
 pub mod org_note;

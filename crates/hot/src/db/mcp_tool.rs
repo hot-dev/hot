@@ -20,6 +20,7 @@ fn compiled_auth(mode: Option<&str>, meta: Option<&JsonValue>) -> McpAuth {
     match mode {
         None => auth_from_meta(meta),
         Some("none") => McpAuth::None,
+        Some("hot") => McpAuth::Hot,
         Some("oauth") => match auth_from_meta(meta) {
             McpAuth::OAuth(oauth) => McpAuth::OAuth(oauth),
             _ => McpAuth::Required,
@@ -1218,6 +1219,7 @@ mod tests {
         };
         assert_eq!(store(Some("required"), "optional".into()), "required");
         assert_eq!(store(None, "none".into()), "none");
+        assert_eq!(store(Some("hot"), "hot".into()), "hot");
         let oauth = serde_json::json!({"issuer": "https://auth.example.com/", "scopes": ["a"]});
         assert_eq!(store(Some("oauth"), oauth.clone()), oauth);
         // Compiled by a version that did not know the form.

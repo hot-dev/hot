@@ -2113,6 +2113,36 @@ pub struct OAuthSelectEmail<'a> {
     pub emails: &'a [String],
 }
 
+/// Asks a user whether an app may use an MCP service as them.
+#[derive(Template)]
+#[template(path = "oauth_consent.html")]
+pub struct OAuthConsent<'a> {
+    pub title: &'a str,
+    pub page_context: PublicPageContext,
+    pub client_name: &'a str,
+    pub published_by: Option<&'a str>,
+    pub is_local_only: bool,
+    pub redirect_host: &'a str,
+    pub org_name: &'a str,
+    pub env_name: &'a str,
+    pub service: &'a str,
+    pub email: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub code_challenge: &'a str,
+    pub resource: &'a str,
+    pub state: Option<&'a str>,
+}
+
+#[derive(Template)]
+#[template(path = "account_apps.html")]
+pub struct AccountApps<'a> {
+    pub title: &'a str,
+    pub page_context: PrivatePageContext,
+    pub billing_enabled: bool,
+    pub grants: &'a [hot::db::oauth::OAuthGrant],
+}
+
 /// The error page for visitors without a session.
 #[derive(Template)]
 #[template(path = "public_error.html")]
@@ -2190,6 +2220,7 @@ pub struct DashboardRecentTasksTable {
 #[template(path = "billing.html")]
 pub struct Billing<'a> {
     pub title: &'a str,
+    pub billing_enabled: bool,
     pub page_context: PrivatePageContext,
     pub user_orgs: Vec<OrgWithBilling>,
 }
@@ -2272,6 +2303,7 @@ pub struct Account<'a> {
 #[template(path = "account_notifications.html")]
 pub struct AccountNotifications<'a> {
     pub title: &'a str,
+    pub billing_enabled: bool,
     pub page_context: PrivatePageContext,
     pub notification_prefs: &'a crate::handlers::account::NotificationPreferences,
     pub saved: bool,

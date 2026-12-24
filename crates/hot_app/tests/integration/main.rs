@@ -13,6 +13,7 @@ mod http_call_retention;
 mod http_isolation_review;
 mod http_link_crawl;
 mod http_new_org;
+mod http_oauth_server;
 mod http_run_rerun;
 mod http_run_stream_graph;
 mod http_script_safety;

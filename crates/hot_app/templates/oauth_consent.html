@@ -1,0 +1,60 @@
+{% extends "public_layout.html" %}
+
+{# The user is signed in. #}
+{% block header_action %}{% endblock %}
+
+{% block content %}
+<div class="flex justify-center items-center mt-10">
+    <div class="glass rounded-lg backdrop-blur-md p-8 border border-gray-200 dark:border-gray-700 bg-white/70 dark:bg-gray-800/70 max-w-md w-full shadow-lg">
+        <div class="mb-6 text-center">
+            <h1 class="text-xl font-bold mb-2 break-words">Allow {{ client_name }} to use {{ service }}?</h1>
+            <p class="text-sm text-gray-600 dark:text-gray-400">
+                It will be able to call every tool of this MCP server as you, until you disconnect it.
+            </p>
+        </div>
+
+        <dl class="mb-6 space-y-3 text-sm">
+            <div>
+                <dt class="text-gray-600 dark:text-gray-400">MCP server</dt>
+                <dd class="font-mono break-all">{{ resource }}</dd>
+            </div>
+            <div>
+                <dt class="text-gray-600 dark:text-gray-400">Organization and environment</dt>
+                <dd class="break-words">{{ org_name }}, {{ env_name }}</dd>
+            </div>
+            <div>
+                <dt class="text-gray-600 dark:text-gray-400">Signed in as</dt>
+                <dd class="break-all">{{ email }} (<a href="/signout" class="link">not you?</a>)</dd>
+            </div>
+            <div>
+                <dt class="text-gray-600 dark:text-gray-400">You will be sent to</dt>
+                <dd class="font-mono break-all">{{ redirect_host }}</dd>
+            </div>
+        </dl>
+
+        <div class="mb-6 p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-sm">
+            {% if is_local_only %}
+            <strong>{{ client_name }} says it runs on this computer.</strong>
+            Hot can't check that. Continue only if you just started connecting from it.
+            {% else if let Some(site) = published_by %}
+            {{ client_name }} is published by <strong class="break-all">{{ site }}</strong>. Continue only if you trust that site and you started this.
+            {% else %}
+            <strong>The app chose the name {{ client_name }} itself.</strong>
+            Hot can't check it. Continue only if you started this and trust <strong class="break-all">{{ redirect_host }}</strong>.
+            {% endif %}
+        </div>
+
+        <form action="/oauth/authorize" method="post" class="flex items-center gap-4">
+            <input type="hidden" name="response_type" value="code">
+            <input type="hidden" name="client_id" value="{{ client_id }}">
+            <input type="hidden" name="redirect_uri" value="{{ redirect_uri }}">
+            <input type="hidden" name="code_challenge" value="{{ code_challenge }}">
+            <input type="hidden" name="code_challenge_method" value="S256">
+            <input type="hidden" name="resource" value="{{ resource }}">
+            {% if let Some(state) = state %}<input type="hidden" name="state" value="{{ state }}">{% endif %}
+            <button type="submit" name="decision" value="deny" class="btn btn-secondary flex-1">Cancel</button>
+            <button type="submit" name="decision" value="allow" class="btn btn-primary flex-1">Allow</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

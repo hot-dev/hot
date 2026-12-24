@@ -7,6 +7,7 @@ pub mod email;
 pub mod handlers;
 mod local_build;
 pub mod oauth;
+mod oauth_clients;
 pub mod rate_limit;
 pub mod routes;
 pub mod server;

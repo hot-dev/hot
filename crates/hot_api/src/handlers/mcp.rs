@@ -1375,8 +1375,7 @@ pub(super) struct McpContext {
 }
 
 /// Read a request's bearer token: a Hot credential, which is checked here, or
-/// an access token from an identity provider, which only the service it is for
-/// can check.
+/// an access token, which only the service it is for can check.
 async fn read_credential<'a>(
     db: &Arc<hot::db::DatabasePool>,
     headers: &'a HeaderMap,
@@ -1388,7 +1387,7 @@ async fn read_credential<'a>(
     (StatusCode, Json<ApiErrorResponse>),
 > {
     match crate::auth::bearer_token(headers) {
-        Some(token) if crate::oauth::issuer::is_jwt(token) => Ok((None, Some(token))),
+        Some(token) if crate::oauth::is_access_token(token) => Ok((None, Some(token))),
         _ => Ok((try_authenticate(db, headers).await?, None)),
     }
 }
@@ -1923,7 +1922,7 @@ async fn mcp_handler_inner(
             // to sign in. A bad route or Hot credential is reported by the
             // requests that use the service.
             let token = crate::auth::bearer_token(headers);
-            if token.is_none_or(crate::oauth::issuer::is_jwt)
+            if token.is_none_or(crate::oauth::is_access_token)
                 && let Ok(ctx) = source.resolve(db, None).await
                 && let Err(response) = mcp_service_caller(db, conf, &ctx, token).await
             {
@@ -2118,7 +2117,7 @@ async fn mcp_service_caller(
         env_id: ctx.env.env_id,
     });
     let tools = mcp_oauth::service_tools(&db, ctx).await?;
-    mcp_oauth::service_caller(ctx, conf, token, &tools).await?;
+    mcp_oauth::service_caller(&db, ctx, conf, token, &tools).await?;
     Ok(())
 }
 
@@ -2133,8 +2132,8 @@ async fn handle_tools_list(
 ) -> Result<axum::response::Response, axum::response::Response> {
     // Get all MCP tools for this environment and service
     let tools = mcp_oauth::service_tools(db, ctx).await?;
-    let caller = mcp_oauth::service_caller(ctx, conf, token, &tools).await?;
-    let uses_oauth = tools.iter().any(|tool| tool.auth().oauth().is_some());
+    let caller = mcp_oauth::service_caller(db, ctx, conf, token, &tools).await?;
+    let uses_oauth = tools.iter().any(|tool| tool.auth().signs_in());
 
     // Convert to MCP tool definitions, filtering to the tools the credential
     // reaches (unauthenticated discovery remains supported). A tool whose scope
@@ -2527,10 +2526,14 @@ async fn handle_tools_call_streaming(
     };
 
     // Resolve user_id: from auth if present, otherwise use org owner
-    let user_id = ctx
-        .auth
+    let user_id = access_token
         .as_ref()
-        .map(|(_, api_key)| api_key.created_by_user_id)
+        .and_then(|token| token.user_id)
+        .or_else(|| {
+            ctx.auth
+                .as_ref()
+                .map(|(_, api_key)| api_key.created_by_user_id)
+        })
         .unwrap_or(ctx.org.created_by_user_id);
 
     // Create execution context for the call (fully populated)
@@ -3232,7 +3235,7 @@ pub async fn mcp_sse_handler(
 /// newer transport has the version header, and only it takes access tokens.
 fn wants_streamable_http(headers: &HeaderMap) -> bool {
     headers.contains_key("mcp-protocol-version")
-        || crate::auth::bearer_token(headers).is_some_and(crate::oauth::issuer::is_jwt)
+        || crate::auth::bearer_token(headers).is_some_and(crate::oauth::is_access_token)
 }
 
 /// Hot sends nothing outside of a request's own response, and 405 is how a

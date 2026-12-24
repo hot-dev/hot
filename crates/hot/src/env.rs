@@ -51,15 +51,30 @@ pub fn api_url(conf: &crate::val::Val) -> String {
     local_api_url(conf)
 }
 
+/// The App's address for this configuration, without a final slash: the issuer
+/// of the tokens the App gives to MCP clients.
+pub fn app_url(conf: &crate::val::Val) -> String {
+    let url = if env::var("HOT_APP_URL").is_ok() || !is_local_dev() {
+        get_app_url()
+    } else {
+        local_url(conf, "app", 4680)
+    };
+    url.trim_end_matches('/').to_string()
+}
+
 fn local_api_url(conf: &crate::val::Val) -> String {
-    let host = conf.get_str_or_default("api.host", "localhost");
+    local_url(conf, "api", 4681)
+}
+
+fn local_url(conf: &crate::val::Val, service: &str, default_port: i64) -> String {
+    let host = conf.get_str_or_default(&format!("{service}.host"), "localhost");
     // An unspecified address is one to listen on, not one to call.
     let host = match host.trim_matches(['[', ']']) {
         "" | "0.0.0.0" | "::" => "localhost".to_string(),
         host if host.contains(':') => format!("[{host}]"),
         host => host.to_string(),
     };
-    let port = conf.get_int_or_default("api.port", 4681);
+    let port = conf.get_int_or_default(&format!("{service}.port"), default_port);
     format!("http://{host}:{port}")
 }
 

@@ -267,6 +267,7 @@ pub async fn account_billing_handler(
 
     let template = templates::Billing {
         title: "Billing",
+        billing_enabled: true,
         page_context: templates::PrivatePageContext::new("billing", &session),
         user_orgs,
     };

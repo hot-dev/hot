@@ -450,6 +450,7 @@ mod tests {
                 client_id: None,
                 scopes: vec!["invoices:read".into()],
                 claims: serde_json::json!({"sub": "user-1", "org": {"id": 7}}),
+                user_id: None,
             },
         );
         let json = serde_json::to_value(&request).unwrap();

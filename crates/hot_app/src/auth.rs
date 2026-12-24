@@ -424,6 +424,9 @@ impl Session {
         let method = request.method().clone();
         let headers = request.headers().clone();
         async move {
+            if is_user_only_path(uri.path()) {
+                return Ok(());
+            }
             let pairs = uri
                 .query()
                 .map(|query| {
@@ -535,7 +538,7 @@ impl Session {
     }
 
     fn database_scope(&self, path: &str) -> DatabaseScope {
-        if path == "/account" || path == "/account/notifications" {
+        if path == "/account" || path == "/account/notifications" || is_user_only_path(path) {
             return DatabaseScope::User {
                 user_id: self.current_user_id(),
             };
@@ -929,6 +932,7 @@ fn is_org_billing_path(path: &str) -> bool {
 
 fn is_plan_gate_exempt_path(path: &str) -> bool {
     path == "/claim-handle"
+        || is_user_only_path(path)
         || path == "/account/billing"
         || path.starts_with("/billing/")
         || path.starts_with("/switch-org/")
@@ -1025,6 +1029,12 @@ fn is_scope_selection_path(path: &str) -> bool {
     path.starts_with("/switch-org/")
         || path.starts_with("/switch-env/")
         || (path.starts_with("/envs/") && path.ends_with("/switch"))
+}
+
+/// Signing in to other apps with a Hot account. The app asks for the
+/// organization it wants, so these neither take nor depend on the selected one.
+fn is_user_only_path(path: &str) -> bool {
+    path == "/oauth/authorize" || path == "/account/apps" || path.starts_with("/account/apps/")
 }
 
 /// Pages about the signed-in user rather than the selected org. An admin of
@@ -1840,6 +1850,19 @@ mod scope_contract_tests {
             Err(StatusCode::FORBIDDEN)
         );
         assert!(is_personal_path(&format!("/switch-org/{}", root.org_id)));
+        for (method, path) in [
+            ("GET", "/oauth/authorize?org_id=anything"),
+            ("POST", "/oauth/authorize"),
+            ("GET", "/account/apps"),
+            ("POST", "/account/apps/1/disconnect"),
+        ] {
+            let request = request(method, path);
+            assert_eq!(admin.select_request_scope(&db, &request).await, Ok(()));
+            assert!(matches!(
+                admin.database_scope(request.uri().path()),
+                DatabaseScope::User { .. }
+            ));
+        }
     }
 
     #[test]

@@ -157,6 +157,7 @@ pub async fn account_update_handler(
 /// GET /account/notifications - Display notification preferences page
 pub async fn notifications_handler(
     State(db): State<Arc<DatabasePool>>,
+    axum::extract::Extension(conf): axum::extract::Extension<Val>,
     axum::extract::Extension(session): axum::extract::Extension<Session>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Html<String>, (StatusCode, String)> {
@@ -181,6 +182,7 @@ pub async fn notifications_handler(
 
     let template = AccountNotifications {
         title: "Notification Preferences",
+        billing_enabled: hot::product::billing_enabled(&conf),
         page_context,
         notification_prefs: &notification_prefs,
         saved,
