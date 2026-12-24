@@ -3717,7 +3717,7 @@ pub struct McpToolDisplay {
 
 impl From<hot::db::McpToolWithProject> for McpToolDisplay {
     fn from(t: hot::db::McpToolWithProject) -> Self {
-        let auth_mode = t.auth_mode().to_string();
+        let auth_mode = t.auth().mode().to_string();
         Self {
             mcp_tool_id: t.mcp_tool_id,
             build_id: t.build_id,

@@ -465,6 +465,15 @@ pub(crate) fn build_router(
             "/mcp/{service}/messages",
             axum::routing::post(mcp_http_sse_messages_handler_domain_route),
         )
+        // Which identity provider signs in the users of an MCP service (RFC 9728)
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/{org_slug}/{env_name}/{service}",
+            axum::routing::any(crate::handlers::mcp_oauth::metadata_handler),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/{service}",
+            axum::routing::any(crate::handlers::mcp_oauth::metadata_handler_domain),
+        )
         // Hot 3.0.0's sub-org management API, replaced by /v1/orgs in 3.0.1.
         .route(
             "/v1/management",

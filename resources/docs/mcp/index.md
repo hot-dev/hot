@@ -76,7 +76,7 @@ The `mcp` metadata is a map with the following fields:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `service` | Yes | Groups tools into a named service. Clients connect to a specific service endpoint. |
-| `auth` | No | `"required"` (default) or `"none"`. Controls whether Hot validates credentials before invocation. See [Authentication](#authentication). |
+| `auth` | No | `"required"` (default), `"none"`, or a map that names your identity provider. Controls who may call the tool. See [Authentication](#authentication). |
 | `name` | No | Override the auto-generated tool name. Defaults to `namespace_function_name` with hyphens normalized to underscores (e.g., `::myapp::weather`'s `get-forecast` becomes `myapp_weather_get_forecast`). |
 | `description` | No | Human-readable description of what the tool does. Helps AI models choose the right tool. |
 | `title` | No | Display title for the tool. |
@@ -298,7 +298,7 @@ Authorization: Bearer YOUR_TOKEN
 
 Hot supports multiple auth modes per tool, controlled by the `auth` field in the `mcp` metadata. The default is `"required"`.
 
-MCP service URLs are public identifiers, not secrets. Clients can call `tools/list` on a reachable service endpoint to discover tool names, descriptions, and input schemas. Tool execution still follows each tool's `auth` setting, so keep the default `"required"` unless you intentionally want a public tool.
+MCP service URLs are public identifiers, not secrets. Clients can call `tools/list` on a reachable service endpoint to discover tool names, descriptions, and input schemas, unless the service asks them to [sign in](#oauth) first. Tool execution still follows each tool's `auth` setting, so keep the default `"required"` unless you intentionally want a public tool.
 
 #### API Keys
 
@@ -374,16 +374,63 @@ fn (model: Str, message: Str): Map {
 
 This is useful for BYOK (bring your own key) patterns where your customers provide their own API keys for third-party services.
 
+#### OAuth with Your Identity Provider {#oauth}
+
+If your customers already sign in through an identity provider such as Auth0, Okta, Microsoft Entra ID, WorkOS or Keycloak, its access tokens can call your MCP tools. Name the provider in `auth`:
+
+```hot
+list-invoices
+meta {
+  mcp: {
+    service: "billing",
+    auth: {
+      issuer: "https://acme.us.auth0.com/",
+      scopes: ["invoices:read"],
+    },
+  }
+}
+fn (status: Str?): Vec {
+  req ::hot::ctx/get("hot.request")
+  invoices-for(req.auth.oauth.subject, status)
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `issuer` | Yes | The provider's issuer URL, exactly as it appears in the `iss` claim of its tokens, including any final slash. |
+| `scopes` | No | Scopes a token needs to call the tool, all of them. |
+| `audience` | No | The `aud` claim your provider puts in its tokens. The default is the service's MCP URL, which clients ask for with OAuth's `resource` parameter. |
+
+An MCP client that connects without a token gets a `401` that points at the service's metadata, reads there which provider to use, and signs the user in with it. You write no sign-in code, and Hot never sees a password.
+
+**What Hot checks.** The token must be a JWT signed with one of the keys your provider publishes (RSA, ECDSA or Ed25519), come from `issuer`, be made for this service, and not be expired. Hot finds the keys through the provider's metadata document and reads them again every 10 minutes, or when a token names a key it doesn't know. Opaque tokens don't work: turn on JWT access tokens in your provider if it has the choice.
+
+**What your function gets.** `hot.request.auth.oauth` has the token's `subject`, `client-id`, `scopes` and all its `claims`. The token itself is removed from the request: it was made for your MCP server, and MCP forbids passing it on.
+
+**Setting up your provider.** Two things usually need attention:
+
+- The token's audience. Register the MCP URL (`https://api.hot.dev/mcp/{org}/{env}/{service}`, or your [custom domain](#custom-domain-urls)'s) as an API or resource with the provider. If it can't use a URL there, or ignores the `resource` parameter, set `audience` to the value it does use. Use a value that belongs to this service alone, or tokens made for another API will work here.
+- How MCP clients register. Turn on Client ID Metadata Documents or dynamic client registration, or create a client by hand and enter its ID in the MCP client.
+
+A Hot API key, service key or session with [permission](#api-key-permissions) for the tool still works. The scopes don't apply to it.
+
+**Services with several kinds of tools.** A service that has a tool with `auth: "none"` lets clients connect without signing in, and asks them to when they call a tool that needs it. A service without one asks at once. A token that lacks a tool's scope gets a `403` naming the scopes, so the client can ask the user for them. Tools with `auth: "required"` don't take these tokens.
+
+`hot check` reports a map without a usable `issuer` as `invalid-mcp-auth`. The issuer must use `https`, except on `localhost` during development. The deprecated HTTP+SSE transport doesn't take access tokens.
+
+If you host Hot yourself, set `HOT_API_URL` to the address clients use, because tokens are made for that URL. Hot reads the provider's keys under the same [network rules](/docs/configuration/network) as alert deliveries, so a provider on a private network must be on your allowlist.
+
 #### Auth Modes Summary
 
 | `auth` value | Default | Behavior |
 |---|---|---|
 | `"required"` | Yes | Hot validates credentials (API key, service key, or session). `hot.request.auth` contains caller identity. |
+| `{issuer: "…"}` | No | Access tokens from your [identity provider](#oauth), or the credentials above. `hot.request.auth` contains caller identity. |
 | `"none"` | No | No Hot credential check. Use for public tools or pass-through auth via `hot.request.headers`. |
 
 #### Secret Headers
 
-Certain HTTP headers are automatically masked in run logs to prevent credential leakage: `authorization`, `cookie`, `proxy-authorization`, and `set-cookie`. Values from the `hot.request.auth` subtree are always masked as well.
+Certain HTTP headers are automatically masked in run logs to prevent credential leakage: `authorization`, `cookie`, `proxy-authorization`, and `set-cookie`. Values from the `hot.request.auth` subtree are masked as well, except the identity in an OAuth access token.
 
 If your tool receives custom credentials via headers (e.g., `x-api-key`), declare them in the top-level `secret-headers` metadata so they are also masked:
 
@@ -455,9 +502,11 @@ before they read the body:
 | Status | When |
 |--------|------|
 | `400` | A malformed request. In 2026-07-28, also missing request metadata (`-32602`), a header that differs from the body (`-32020`), or a tool that asks for input the client can't give (`-32021`, with the missing capabilities in `error.data.requiredCapabilities`). |
-| `401` | The tool needs a credential and the request had none, or it was invalid. The response has a `WWW-Authenticate: Bearer` header. |
+| `401` | The tool needs a credential and the request had none, or it was invalid. The response has a `WWW-Authenticate: Bearer` header, with `resource_metadata` and `scope` for [OAuth tools](#oauth). |
 | `403` | The credential doesn't have permission for this tool. The `WWW-Authenticate` header has `error="insufficient_scope"`. |
+| `503` | Hot can't reach the [identity provider](#oauth) of the token and has no recent copy of its keys. |
 | `404` | Unknown endpoint. In 2026-07-28, also an unknown method (`-32601`). |
+| `405` | A Streamable HTTP client sent `GET` to open an event stream of its own. Hot sends every message in the response to a request. |
 
 Hot learns that a client can't answer a tool's input request only after the tool has run. If the tool takes longer than 10 seconds or sends something first, the `-32021` error arrives on the event stream instead, with status `200`.
 
@@ -602,7 +651,7 @@ Most MCP-compatible AI clients can connect directly to your Hot MCP endpoint. Co
 
 - **URL**: `https://api.hot.dev/mcp/{org}/{env}/{service}` (or `https://your-domain.com/mcp/{service}` with a [custom domain](#custom-domain-urls))
 - **Transport**: Streamable HTTP (preferred) or HTTP+SSE (deprecated compatibility)
-- **Authentication**: Bearer token (API key, service key, or session). Over Streamable HTTP it is not required for tools with `auth: "none"`. The deprecated HTTP+SSE transport needs one on every request, whatever the tool's `auth` setting.
+- **Authentication**: Bearer token (API key, service key, or session). Clients that support OAuth need no token for tools with an [identity provider](#oauth): they sign the user in. Over Streamable HTTP it is not required for tools with `auth: "none"`. The deprecated HTTP+SSE transport needs one on every request, whatever the tool's `auth` setting.
 
 ## Caller Identity (`hot.request`) {#caller-identity}
 
@@ -631,10 +680,15 @@ req.mcp.input-responses      // responses supplied on an MRTR retry, or null
 req.mcp.request-state        // opaque state echoed on an MRTR retry, or null
 
 // Auth context — present when auth: "required" (default)
-req.auth.type                  // "api-key" | "service-key" | "session"
+req.auth.type                  // "api-key" | "service-key" | "session" | "oauth"
 req.auth.service-key.id        // service key UUID (when type = "service-key")
 req.auth.service-key.name      // service key name (when type = "service-key")
 req.auth.service-key.meta      // service key metadata (when type = "service-key")
+req.auth.oauth.issuer          // who signed the user in (when type = "oauth")
+req.auth.oauth.subject         // the user, unique within the issuer
+req.auth.oauth.client-id       // the client application, or null
+req.auth.oauth.scopes          // Vec<Str>
+req.auth.oauth.claims          // every claim of the token
 
 // When auth: "none"
 req.auth                       // null
@@ -765,7 +819,7 @@ This lets you build multi-tenant MCP services where each customer's service key 
 
 Sensitive values in `hot.request` are automatically masked in run logs. Specifically:
 
-- The entire `auth` subtree (credential type, service key metadata, etc.)
+- The entire `auth` subtree (credential type, service key metadata, etc.), except the identity in an OAuth access token, which holds no secret
 - Values of sensitive HTTP headers: `authorization`, `cookie`, `proxy-authorization`, `set-cookie`
 - Values of any headers declared in `secret-headers` metadata
 

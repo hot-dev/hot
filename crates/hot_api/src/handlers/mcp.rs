@@ -1291,9 +1291,10 @@ fn convert_named_args_to_positional(
 const MCP_EVENT_QUEUE_NAME: &str = "hot:event";
 
 /// The event data key for the function name.
+use super::mcp_oauth;
 use super::request::{
     bind_call_event_to_build, build_call_event_data, build_request_val,
-    hash_sensitive_request_fields, redact_event_data_for_persistence,
+    hash_sensitive_request_fields, insert_access_token_identity, redact_event_data_for_persistence,
 };
 
 // ============================================================================
@@ -1362,11 +1363,34 @@ fn mcp_http_sse_message_semaphore() -> Arc<tokio::sync::Semaphore> {
 }
 
 /// Resolved context for an MCP request, including optional authentication.
-struct McpContext {
-    org: Org,
-    env: hot::db::env::Env,
-    service: String,
-    auth: Option<(AuthContext, hot::db::api_key::ApiKey)>,
+pub(super) struct McpContext {
+    pub(super) org: Org,
+    pub(super) env: hot::db::env::Env,
+    pub(super) service: String,
+    /// The Hot credential of the request, if it had one.
+    pub(super) auth: Option<(AuthContext, hot::db::api_key::ApiKey)>,
+    /// The service's route, on the custom domain if the request came to one.
+    pub(super) path: String,
+    pub(super) custom_domain: Option<String>,
+}
+
+/// Read a request's bearer token: a Hot credential, which is checked here, or
+/// an access token from an identity provider, which only the service it is for
+/// can check.
+async fn read_credential<'a>(
+    db: &Arc<hot::db::DatabasePool>,
+    headers: &'a HeaderMap,
+) -> Result<
+    (
+        Option<(AuthContext, hot::db::api_key::ApiKey)>,
+        Option<&'a str>,
+    ),
+    (StatusCode, Json<ApiErrorResponse>),
+> {
+    match crate::auth::bearer_token(headers) {
+        Some(token) if crate::oauth::issuer::is_jwt(token) => Ok((None, Some(token))),
+        _ => Ok((try_authenticate(db, headers).await?, None)),
+    }
 }
 
 /// Try to authenticate from the Authorization header.
@@ -1447,6 +1471,8 @@ async fn resolve_mcp_context(
     }
 
     Ok(McpContext {
+        path: format!("/mcp/{}/{}/{}", org.slug, env.name, service),
+        custom_domain: None,
         org,
         env,
         service,
@@ -1506,6 +1532,8 @@ async fn resolve_mcp_context_from_domain(
     }
 
     Ok(McpContext {
+        path: format!("/mcp/{}/{}/{}", org.slug, env.name, service),
+        custom_domain: None,
         org,
         env,
         service,
@@ -1668,7 +1696,7 @@ pub(crate) async fn mcp_handler_domain_route(
 }
 
 #[derive(Clone)]
-enum McpRouteSource {
+pub(super) enum McpRouteSource {
     Path {
         resolved: Option<ResolvedDomain>,
         org_slug: String,
@@ -1696,7 +1724,7 @@ impl McpRouteSource {
         }
     }
 
-    async fn resolve(
+    pub(super) async fn resolve(
         self,
         db: &hot::db::DatabasePool,
         auth: Option<(AuthContext, hot::db::api_key::ApiKey)>,
@@ -1724,12 +1752,21 @@ impl McpRouteSource {
                         )),
                     ));
                 }
-                Ok(ctx)
+                McpContext {
+                    custom_domain: resolved.map(|domain| domain.domain),
+                    ..ctx
+                }
             }
             McpRouteSource::Domain { resolved, service } => {
-                resolve_mcp_context_from_domain(&routing_db, auth, &resolved, service).await
+                let ctx =
+                    resolve_mcp_context_from_domain(&routing_db, auth, &resolved, service).await?;
+                McpContext {
+                    path: format!("/mcp/{}", ctx.service),
+                    custom_domain: Some(resolved.domain),
+                    ..ctx
+                }
             }
-        }?;
+        };
         crate::auth::runtime_database_scope(db, ctx.env.env_id)
             .await
             .map_err(super::environment_unavailable)?;
@@ -1882,6 +1919,16 @@ async fn mcp_handler_inner(
 
     match request.method.as_str() {
         "initialize" if !protocol.is_modern() => {
+            // The first request of a client that connects, so the one to ask it
+            // to sign in. A bad route or Hot credential is reported by the
+            // requests that use the service.
+            let token = crate::auth::bearer_token(headers);
+            if token.is_none_or(crate::oauth::issuer::is_jwt)
+                && let Ok(ctx) = source.resolve(db, None).await
+                && let Err(response) = mcp_service_caller(db, conf, &ctx, token).await
+            {
+                return Ok(response);
+            }
             let client_version = request
                 .params
                 .as_ref()
@@ -1895,7 +1942,7 @@ async fn mcp_handler_inner(
             Ok(Json(JsonRpcResponse::success(request.id, serde_json::json!({}))).into_response())
         }
         "server/discover" if protocol.is_modern() => {
-            let auth = try_authenticate(db, headers).await?;
+            let (auth, token) = read_credential(db, headers).await?;
             let ctx = source.resolve(db, auth).await?;
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
                 org_id: ctx.org.org_id,
@@ -1913,10 +1960,13 @@ async fn mcp_handler_inner(
             {
                 return Ok(rate_limit::rate_limit_response(exceeded));
             }
+            if let Err(response) = mcp_service_caller(db, conf, &ctx, token).await {
+                return Ok(response);
+            }
             Ok(handle_discover(request.id).into_response())
         }
         "tools/list" => {
-            let auth = try_authenticate(db, headers).await?;
+            let (auth, token) = read_credential(db, headers).await?;
             let ctx = source.resolve(db, auth).await?;
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
                 org_id: ctx.org.org_id,
@@ -1934,12 +1984,14 @@ async fn mcp_handler_inner(
             {
                 return Ok(rate_limit::rate_limit_response(exceeded));
             }
-            handle_tools_list(db, &ctx, request.id, &protocol)
-                .await
-                .map(|r| r.into_response())
+            Ok(
+                handle_tools_list(db, conf, &ctx, token, request.id, &protocol)
+                    .await
+                    .unwrap_or_else(|response| response),
+            )
         }
         "tools/call" => {
-            let auth = try_authenticate(db, headers).await?;
+            let (auth, token) = read_credential(db, headers).await?;
             let ctx = source.resolve(db, auth).await?;
             let scoped_db = Arc::new(db.with_scope(hot::db::DatabaseScope::Environment {
                 org_id: ctx.org.org_id,
@@ -1982,6 +2034,7 @@ async fn mcp_handler_inner(
                 pubsub,
                 blob_store,
                 &ctx,
+                token,
                 request.id,
                 request.params,
                 mcp_timeout,
@@ -2053,26 +2106,39 @@ fn handle_discover(id: Option<JsonValue>) -> Json<JsonRpcResponse> {
     ))
 }
 
+/// Check who calls a service, for a request that is not about one tool.
+async fn mcp_service_caller(
+    db: &hot::db::DatabasePool,
+    conf: &Val,
+    ctx: &McpContext,
+    token: Option<&str>,
+) -> Result<(), axum::response::Response> {
+    let db = db.with_scope(hot::db::DatabaseScope::Environment {
+        org_id: ctx.org.org_id,
+        env_id: ctx.env.env_id,
+    });
+    let tools = mcp_oauth::service_tools(&db, ctx).await?;
+    mcp_oauth::service_caller(ctx, conf, token, &tools).await?;
+    Ok(())
+}
+
 /// Handle tools/list request
 async fn handle_tools_list(
     db: &hot::db::DatabasePool,
+    conf: &Val,
     ctx: &McpContext,
+    token: Option<&str>,
     id: Option<JsonValue>,
     protocol: &ProtocolContext,
-) -> Result<Json<JsonRpcResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+) -> Result<axum::response::Response, axum::response::Response> {
     // Get all MCP tools for this environment and service
-    let tools = McpTool::get_mcp_tools_by_env_and_service(db, &ctx.env.env_id, &ctx.service)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to get MCP tools: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
+    let tools = mcp_oauth::service_tools(db, ctx).await?;
+    let caller = mcp_oauth::service_caller(ctx, conf, token, &tools).await?;
+    let uses_oauth = tools.iter().any(|tool| tool.auth().oauth().is_some());
 
-    // Convert to MCP tool definitions, filtering to authorized tools when a
-    // credential is present (unauthenticated discovery remains supported).
+    // Convert to MCP tool definitions, filtering to the tools the credential
+    // reaches (unauthenticated discovery remains supported). A tool whose scope
+    // an access token lacks stays listed: calling it asks for the scope.
     let tool_defs: Vec<McpToolDef> = tools
         .into_iter()
         .filter(|t| {
@@ -2082,11 +2148,14 @@ async fn handle_tools_list(
                         &format!("mcp:{}/{}", ctx.service, t.name),
                         actions::EXECUTE,
                     )
+            } else if let Some(caller) = &caller {
+                caller.reaches(&t.auth())
             } else {
                 true
             }
         })
         .filter_map(|t| {
+            let security_schemes = mcp_oauth::security_schemes(&t.auth());
             let input_schema = t.input_schema.unwrap_or_else(|| {
                 serde_json::json!({
                     "type": "object",
@@ -2128,6 +2197,13 @@ async fn handle_tools_list(
                     legacy_output_schema(schema)
                 }
             });
+            let mut meta = t.meta;
+            if uses_oauth && let Some(schemes) = security_schemes {
+                let meta = meta.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(meta) = meta.as_object_mut() {
+                    meta.insert("securitySchemes".to_string(), schemes);
+                }
+            }
             Some(McpToolDef {
                 name: t.name,
                 title: t.title,
@@ -2136,7 +2212,7 @@ async fn handle_tools_list(
                 output_schema,
                 icons: t.icons,
                 annotations: t.annotations,
-                meta: t.meta,
+                meta,
             })
         })
         .collect();
@@ -2152,7 +2228,8 @@ async fn handle_tools_list(
     Ok(Json(JsonRpcResponse::success(
         id,
         serde_json::to_value(result).unwrap_or(JsonValue::Null),
-    )))
+    ))
+    .into_response())
 }
 
 /// How long a modern `tools/call` waits for its first frame before the response
@@ -2232,6 +2309,7 @@ async fn handle_tools_call_streaming(
     stream_pubsub: &Arc<hot::stream::StreamPubSub>,
     blob_store: Option<Arc<hot::blob::BlobStore>>,
     ctx: &McpContext,
+    token: Option<&str>,
     id: Option<JsonValue>,
     params: Option<JsonValue>,
     timeout_seconds: u64,
@@ -2293,6 +2371,10 @@ async fn handle_tools_call_streaming(
     {
         Ok(t) => t,
         Err(hot::db::mcp_tool::McpToolError::NotFound) => {
+            // A service that asks its callers to sign in answers nobody else.
+            if let Err(response) = mcp_service_caller(db, conf, ctx, token).await {
+                return Ok(response);
+            }
             return Ok(Json(JsonRpcResponse::error(
                 id,
                 INVALID_PARAMS,
@@ -2317,7 +2399,13 @@ async fn handle_tools_call_streaming(
     // unauthenticated callers cannot probe private tool schemas or burn CPU.
     // Only exact `auth: "none"` is public; missing/unknown values require auth.
     let mut guard_permissions = Vec::new();
-    if !tool.is_public() {
+    let mut access_token = None;
+    if let Some(token) = token {
+        match mcp_oauth::tool_caller(db, ctx, conf, token, &tool).await {
+            Ok(caller) => access_token = Some(caller.token),
+            Err(response) => return Ok(response),
+        }
+    } else if !tool.is_public() {
         match &ctx.auth {
             Some((auth_ctx, _)) => {
                 let tool_resource = format!("mcp:{}/{}", ctx.service, call_params.name);
@@ -2344,18 +2432,7 @@ async fn handle_tools_call_streaming(
                 }
                 guard_permissions.push((tool_resource, actions::EXECUTE.to_string()));
             }
-            None => {
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(ApiErrorResponse::new(
-                        "unauthorized",
-                        format!(
-                            "Tool '{}' requires authentication. Provide Authorization: Bearer <token>",
-                            call_params.name
-                        ),
-                    )),
-                ));
-            }
+            None => return Ok(mcp_oauth::sign_in(ctx, conf, &tool)),
         }
     }
 
@@ -2520,6 +2597,9 @@ async fn handle_tools_call_streaming(
         ctx.auth.as_ref(),
         &ctx.org.org_id,
     );
+    if let Some(token) = &access_token {
+        insert_access_token_identity(&mut caller_val, token);
+    }
     insert_modern_mcp_request_context(&mut caller_val, &protocol, &call_params);
 
     // Pre-compute secret value hashes for targeted masking.
@@ -3147,16 +3227,34 @@ pub async fn mcp_sse_handler(
     .await
 }
 
+/// Whether a `GET` on an MCP URL comes from a Streamable HTTP client that offers
+/// to receive messages, and not from an HTTP+SSE client that connects. Only the
+/// newer transport has the version header, and only it takes access tokens.
+fn wants_streamable_http(headers: &HeaderMap) -> bool {
+    headers.contains_key("mcp-protocol-version")
+        || crate::auth::bearer_token(headers).is_some_and(crate::oauth::issuer::is_jwt)
+}
+
+/// Hot sends nothing outside of a request's own response, and 405 is how a
+/// server says so. A 401 would make the client sign in again.
+fn no_event_stream() -> axum::response::Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "POST")],
+    )
+        .into_response()
+}
+
 pub(crate) async fn mcp_sse_handler_route(
     State((db, _storage, conf, stream_pubsub)): State<ApiStateData>,
     trusted_proxy: Option<Extension<TrustedProxyPeer>>,
     resolved: Option<Extension<ResolvedDomain>>,
     Path((org_slug, env_name, service)): Path<(String, String, String)>,
     headers: HeaderMap,
-) -> Result<
-    Sse<impl futures::stream::Stream<Item = Result<SseEvent, Infallible>>>,
-    (StatusCode, Json<ApiErrorResponse>),
-> {
+) -> axum::response::Response {
+    if wants_streamable_http(&headers) {
+        return no_event_stream();
+    }
     let messages_path_prefix = format!("/mcp/{}/{}/{}", org_slug, env_name, service);
     let source = McpRouteSource::Path {
         resolved: resolved.map(|extension| extension.0),
@@ -3175,6 +3273,7 @@ pub(crate) async fn mcp_sse_handler_route(
         source,
     )
     .await
+    .into_response()
 }
 
 /// SSE handler for custom domain routes (`GET /mcp/{service}`).
@@ -3218,18 +3317,19 @@ pub(crate) async fn mcp_sse_handler_domain_route(
     resolved: Option<Extension<ResolvedDomain>>,
     Path(service): Path<String>,
     headers: HeaderMap,
-) -> Result<
-    Sse<impl futures::stream::Stream<Item = Result<SseEvent, Infallible>>>,
-    (StatusCode, Json<ApiErrorResponse>),
-> {
-    let resolved = resolved.ok_or_else(|| {
-        (
+) -> axum::response::Response {
+    if wants_streamable_http(&headers) {
+        return no_event_stream();
+    }
+    let Some(resolved) = resolved else {
+        return (
             StatusCode::NOT_FOUND,
             Json(ApiErrorResponse::not_found(
                 "This endpoint requires a custom domain",
             )),
         )
-    })?;
+            .into_response();
+    };
     let messages_path_prefix = format!("/mcp/{}", service);
     let source = McpRouteSource::Domain {
         resolved: resolved.0,
@@ -3246,6 +3346,7 @@ pub(crate) async fn mcp_sse_handler_domain_route(
         source,
     )
     .await
+    .into_response()
 }
 
 async fn mcp_sse_handler_core(
@@ -3916,7 +4017,7 @@ pub struct HttpSseMessageQuery {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use hot::db::api_key::ApiKey;
@@ -5862,15 +5963,15 @@ mod tests {
     // ========================================================================
 
     /// Full test context with a real DB, API key, and MCP tools with different auth modes.
-    struct AuthTestContext {
-        state: ApiStateData,
-        api_key_token: String,
-        org_slug: String,
-        env_name: String,
-        service: String,
+    pub(in crate::handlers) struct AuthTestContext {
+        pub(in crate::handlers) state: ApiStateData,
+        pub(in crate::handlers) api_key_token: String,
+        pub(in crate::handlers) org_slug: String,
+        pub(in crate::handlers) env_name: String,
+        pub(in crate::handlers) service: String,
     }
 
-    async fn make_auth_test_context() -> AuthTestContext {
+    pub(in crate::handlers) async fn make_auth_test_context() -> AuthTestContext {
         let db_conf = val!({
             "uri": "sqlite::memory:",
             "schema": "hot"
@@ -6012,7 +6113,7 @@ mod tests {
         }
     }
 
-    fn bearer_header(token: &str) -> HeaderMap {
+    pub(in crate::handlers) fn bearer_header(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             "authorization",
@@ -6021,7 +6122,10 @@ mod tests {
         headers
     }
 
-    fn make_jsonrpc(method: &str, params: Option<JsonValue>) -> JsonRpcRequest {
+    pub(in crate::handlers) fn make_jsonrpc(
+        method: &str,
+        params: Option<JsonValue>,
+    ) -> JsonRpcRequest {
         JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(json!(1)),
@@ -6030,7 +6134,7 @@ mod tests {
         }
     }
 
-    async fn call_mcp(
+    pub(in crate::handlers) async fn call_mcp(
         ctx: &AuthTestContext,
         headers: HeaderMap,
         request: JsonRpcRequest,
@@ -6052,7 +6156,9 @@ mod tests {
         .unwrap()
     }
 
-    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    pub(in crate::handlers) async fn response_json(
+        response: axum::response::Response,
+    ) -> serde_json::Value {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -6364,11 +6470,17 @@ mod tests {
         )
         .await;
         // tools/call on a required-auth tool without credentials returns 401
-        let (status, body) = result.unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let error_msg = body.0.error.message.to_lowercase();
+        let response = result.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()["www-authenticate"],
+            "Bearer realm=\"hot\""
+        );
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["code"], "unauthorized");
+        let error_msg = body["error"]["message"].as_str().unwrap();
         assert!(
-            error_msg.contains("authentication") || error_msg.contains("unauthorized"),
+            error_msg.contains("requires authentication"),
             "Error should mention authentication: {}",
             error_msg
         );
@@ -6394,9 +6506,8 @@ mod tests {
             )),
         )
         .await;
-        let (status, _) = result.unwrap_err();
         assert_eq!(
-            status,
+            result.unwrap().status(),
             StatusCode::UNAUTHORIZED,
             "Tool with no auth meta should default to required"
         );
