@@ -38,14 +38,37 @@ DOCKER_BUILDKIT=1 docker build --progress=plain \
     --output "type=local,dest=target/hotbox-build" \
     . <<'DOCKERFILE'
 # syntax=docker/dockerfile:1.4
-FROM rust:1.100.0-slim-bookworm AS builder
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
-RUN apt-get update && apt-get install -y musl-tools && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gcc \
+    libc6-dev \
+    musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install rustup 1.29.3, checked against the SHA-256 that static.rust-lang.org
+# publishes. It comes without a toolchain: rust-toolchain.toml picks that below.
+RUN set -eux; \
+    case "$(uname -m)" in \
+        x86_64) target=x86_64-unknown-linux-gnu; \
+                sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
+        aarch64) target=aarch64-unknown-linux-gnu; \
+                 sha256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;; \
+        *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/1.29.3/${target}/rustup-init"; \
+    echo "${sha256}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none; \
+    rm /tmp/rustup-init
+ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /workspace
 
-# Build with the toolchain rust-toolchain.toml pins, also when the base image
-# is an older release.
+# Build with the toolchain rust-toolchain.toml pins.
 COPY rust-toolchain.toml ./
 
 # Detect native architecture and add the corresponding musl target.
@@ -67,8 +90,8 @@ COPY crates/ ./crates/
 
 ARG CARGO_LOCK_HASH=default
 
-RUN --mount=type=cache,id=hotbox-registry-${CARGO_LOCK_HASH},target=/usr/local/cargo/registry \
-    --mount=type=cache,id=hotbox-git-${CARGO_LOCK_HASH},target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=hotbox-registry-${CARGO_LOCK_HASH},target=/root/.cargo/registry \
+    --mount=type=cache,id=hotbox-git-${CARGO_LOCK_HASH},target=/root/.cargo/git \
     --mount=type=cache,id=hotbox-target-${CARGO_LOCK_HASH},target=/workspace/target \
     MUSL_TARGET=$(cat /tmp/musl-target) && \
     cargo build --release --locked --target $MUSL_TARGET -p hotbox && \

@@ -71,8 +71,9 @@ cdn-output/
 node_modules/
 package*.json
 
-# Scripts directory (not needed for compilation)
+# Scripts directory (the build Dockerfiles need only the Tailwind installer)
 scripts/
+!scripts/install-tailwind.sh
 
 # GitHub workflows (not needed for compilation)
 .github/
