@@ -35,8 +35,7 @@ use uuid::Uuid;
 use hot::blob::BlobStore;
 
 use super::{
-    blob_store_from_ext, get_and_verify_project, publish_event_internal, rehydrate_payload_json,
-    rehydrate_payloads,
+    blob_store_from_ext, get_and_verify_project, publish_event_internal, rehydrate_payloads,
 };
 use crate::ApiStateData;
 use crate::access_log::OptionalAccessId;
@@ -456,12 +455,15 @@ impl StreamSubscription {
         }
     }
 
-    /// This stream's run `run_id`, trying `attempts` times.
+    /// This stream's run `run_id` as it is sent, trying `attempts` times.
     async fn load_run(&self, run_id: Uuid, attempts: u32) -> Option<Run> {
         for attempt in 1..=attempts {
-            if let Ok(run) = Run::get_run(&self.db, &run_id).await {
-                return (run.env_id == self.env_id && run.stream_id == self.stream_id)
-                    .then_some(run);
+            if let Ok(mut run) = Run::get_run(&self.db, &run_id).await {
+                if run.env_id != self.env_id || run.stream_id != self.stream_id {
+                    return None;
+                }
+                self.restore_results(std::slice::from_mut(&mut run)).await;
+                return Some(run);
             }
             if attempt < attempts {
                 tokio::time::sleep(RUN_LOOKUP_DELAY).await;
@@ -470,19 +472,31 @@ impl StreamSubscription {
         None
     }
 
+    /// Read the spilled results of `runs` that are sent. Only once for each run
+    /// read from the database, which can be sent twice: a restored value may
+    /// hold what looks like another spilled one.
+    async fn restore_results(&self, runs: &mut [Run]) {
+        let results = runs
+            .iter_mut()
+            .filter(|run| self.passes_filter(run))
+            .filter_map(|run| run.result.as_mut())
+            .collect();
+        rehydrate_payloads(&self.db, self.blob_store.as_ref(), self.env_id, results).await;
+    }
+
     fn passes_filter(&self, run: &Run) -> bool {
         self.project_filter
             .is_none_or(|project_id| run.project_id == Some(project_id))
     }
 
     /// `retry` is the run's scheduled retry (see `scheduled_retry`).
-    async fn run_event(
+    fn run_event(
         &self,
         event_type: &'static str,
         run: &Run,
         retry: Option<Option<Uuid>>,
     ) -> Option<SseEvent> {
-        let mut run = run_to_response(&self.db, self.blob_store.as_ref(), run).await;
+        let mut run = run_to_response(run);
         if retry.is_some() {
             run.status = "pending_retry".to_string();
         }
@@ -527,7 +541,7 @@ impl StreamSubscription {
             self.held_data.remove(&run.run_id);
             return;
         }
-        if let Some(event) = self.run_event("run:start", run, retry).await {
+        if let Some(event) = self.run_event("run:start", run, retry) {
             tracing::debug!("SSE: run:start for {}", run.run_id);
             out.push(event);
         }
@@ -575,7 +589,7 @@ impl StreamSubscription {
         if !self.ended.insert(run.run_id) || !self.passes_filter(run) {
             return;
         }
-        if let Some(event) = self.run_event(end.event_type(), run, retry).await {
+        if let Some(event) = self.run_event(end.event_type(), run, retry) {
             tracing::debug!("SSE: {} for {}", end.event_type(), run.run_id);
             out.push(event);
         }
@@ -791,14 +805,8 @@ impl StreamSubscription {
     async fn poll(&mut self, pushing: bool, out: &mut Vec<SseEvent>) {
         match self.due_runs(pushing).await {
             Ok(mut runs) => {
-                // Read spilled results for the whole page: each run can be
-                // sent twice, and one at a time takes several queries.
-                let results = runs
-                    .iter_mut()
-                    .filter(|run| self.passes_filter(run))
-                    .filter_map(|run| run.result.as_mut())
-                    .collect();
-                rehydrate_payloads(&self.db, self.blob_store.as_ref(), self.env_id, results).await;
+                // For the whole page: one at a time takes several queries.
+                self.restore_results(&mut runs).await;
                 let mut recent = None;
                 // Newest first from the query; report them in start order.
                 for run in runs.iter().rev() {
@@ -934,14 +942,9 @@ fn subscription_events(
     }
 }
 
-/// Helper to convert a Run database record to RunResponse, rehydrating any
-/// spilled BlobRefs in the run result before it goes out over SSE.
-async fn run_to_response(
-    db: &hot::db::DatabasePool,
-    blob_store: Option<&Arc<BlobStore>>,
-    run: &Run,
-) -> RunResponse {
-    let result = rehydrate_payload_json(db, blob_store, run.env_id, run.result.clone()).await;
+/// Helper to convert a Run database record to RunResponse. Its spilled result
+/// is read before, by `StreamSubscription::restore_results`.
+fn run_to_response(run: &Run) -> RunResponse {
     RunResponse {
         run_id: run.run_id,
         env_id: run.env_id,
@@ -953,7 +956,7 @@ async fn run_to_response(
         stop_time: run.stop_time,
         origin_run_id: run.origin_run_id,
         event_id: run.event_id,
-        result,
+        result: run.result.clone(),
         project_id: run.project_id,
         project_name: run.project_name.clone(),
         retry_attempt: run.retry_attempt,
@@ -1444,9 +1447,12 @@ mod tests {
         }
 
         let s = subscription;
-        let runs = Run::get_runs_by_stream(&s.db, &s.stream_id, &s.env_id, Some(100), Some(0))
+        let mut runs = Run::get_runs_by_stream(&s.db, &s.stream_id, &s.env_id, Some(100), Some(0))
             .await
             .unwrap();
+        for run in &mut runs {
+            s.restore_results(std::slice::from_mut(run)).await;
+        }
         for run in runs.iter().rev() {
             if !s.started.contains(&run.run_id) {
                 let retry = scheduled_retry(s, run).await;
@@ -1469,7 +1475,7 @@ mod tests {
             s.polled_ends.remove(&run.run_id);
             if s.ended.insert(run.run_id)
                 && s.passes_filter(run)
-                && let Some(event) = s.run_event(end.event_type(), run, retry).await
+                && let Some(event) = s.run_event(end.event_type(), run, retry)
             {
                 out.push(event);
             }
@@ -1627,27 +1633,35 @@ mod tests {
         }
     }
 
-    /// Spilled results are read together, and each run is sent its own.
-    #[tokio::test]
-    async fn a_poll_restores_every_spilled_result() {
-        let mut stream = PolledStream::new().await;
-        let dir = tempfile::tempdir().unwrap();
-        let storage = hot::file_storage::LocalFileStorage::new(dir.path().to_path_buf());
+    fn blob_store(stream: &PolledStream, dir: &std::path::Path) -> Arc<BlobStore> {
+        let storage = hot::file_storage::LocalFileStorage::new(dir.to_path_buf());
         let config = hot::blob::BlobConfig {
             mode: hot::blob::BlobMode::Service,
             spill_threshold_bytes: 1024,
             ..Default::default()
         };
-        let store = Arc::new(BlobStore::new(
+        Arc::new(BlobStore::new(
             Arc::clone(&stream.db),
             Arc::new(storage),
             config,
-        ));
-        let scope = hot::blob::BlobScope {
+        ))
+    }
+
+    fn blob_scope(stream: &PolledStream) -> hot::blob::BlobScope {
+        hot::blob::BlobScope {
             org_id: stream.data.org_id,
             env_id: Some(stream.data.env_id),
             run_id: None,
-        };
+        }
+    }
+
+    /// Spilled results are read together, and each run is sent its own.
+    #[tokio::test]
+    async fn a_poll_restores_every_spilled_result() {
+        let mut stream = PolledStream::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = blob_store(&stream, dir.path());
+        let scope = blob_scope(&stream);
         let texts = ["a", "b", "c", "d"].map(|text| text.repeat(2000));
         for text in &texts {
             stream.start_run(RunType::Event, None, 0).await;
@@ -1688,6 +1702,68 @@ mod tests {
         assert_eq!(got, format!("{want:#?}"));
         for (i, text) in texts.iter().enumerate() {
             assert_eq!(got.contains(text), i != 2, "result {i}");
+        }
+    }
+
+    /// A program can return a value that looks like a reference to a blob.
+    /// Restoring its spilled result once gives that value back, and restoring it
+    /// again would replace the reference.
+    #[tokio::test]
+    async fn a_spilled_result_is_restored_once() {
+        let mut stream = PolledStream::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = blob_store(&stream, dir.path());
+        let scope = blob_scope(&stream);
+        let source = hot::blob::SpillSource::RunResult;
+        // The reference itself holds a preview of the value's start.
+        let value = format!("\"{}another value\"", "x".repeat(4096));
+        let other = store
+            .spill_whole_json(&value, scope, source, None)
+            .await
+            .unwrap();
+        let id = hot::blob::BlobRefVal::from_val(&other).unwrap().unwrap().id;
+        let id = id.to_string();
+        let returned = serde_json::json!({"copy": serde_json::to_value(&other).unwrap()});
+        assert!(hot::blob::json_contains_blob_ref(&returned));
+
+        stream.start_run(RunType::Event, None, 0).await;
+        let run_id = stream.runs[1];
+        stream.write_run(run_id, 2, 0, true).await;
+        let spilled = store
+            .spill_whole_json(&returned.to_string(), scope, source, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE run SET result = ? WHERE run_id = ?")
+            .bind(serde_json::to_value(&spilled).unwrap())
+            .bind(run_id)
+            .execute(stream.sqlite())
+            .await
+            .unwrap();
+        let run = Run::get_run(&stream.db, &run_id).await.unwrap();
+
+        let ended = PubSubEvent::RunStop {
+            run_id,
+            env_id: run.env_id,
+            stream_id: run.stream_id,
+            event_id: None,
+            result: None,
+        };
+        for pushed in [false, true] {
+            let mut subscription = stream.subscription(None);
+            subscription.blob_store = Some(Arc::clone(&store));
+            // The stream's first run has nothing to restore.
+            subscription.started.insert(stream.runs[0]);
+            subscription.ended.insert(stream.runs[0]);
+            let mut out = Vec::new();
+            if pushed {
+                subscription.pushed(ended.clone(), &mut out).await;
+            } else {
+                subscription.poll(false, &mut out).await;
+            }
+            let sent = format!("{out:?}");
+            assert_eq!(out.len(), 2, "{sent}");
+            assert_eq!(sent.matches(&id).count(), 2, "{sent}");
+            assert!(!sent.contains("another value"), "{sent}");
         }
     }
 

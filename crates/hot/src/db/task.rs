@@ -2653,33 +2653,47 @@ impl Task {
                 }
 
                 let where_clause = where_clauses.join(" AND ");
+                // Only a search needs the origins to find the page.
+                let searched = if id_search.is_some() {
+                    TASK_ORIGIN_JOIN
+                } else {
+                    ""
+                };
                 // Read the newest matches of each status from its own index
                 // range, then merge. In one scan over all of them, how many
                 // tasks have a status is a guess across environments, and a
                 // wrong one reads the whole environment.
                 let by_status = status_filter("ts.task_status_id", statuses);
-                let query = if let Some(by_status) = &by_status {
+                let page = if let Some(by_status) = &by_status {
                     format!(
-                        "SELECT page.* FROM task_status ts CROSS JOIN LATERAL (\
-                         SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} FROM task t \
-                         {TASK_ORIGIN_JOIN} \
+                        "SELECT newest.* FROM task_status ts CROSS JOIN LATERAL (\
+                         SELECT t.task_id, t.created_at FROM task t {searched} \
                          WHERE {where_clause} AND t.task_status_id = ts.task_status_id \
-                         ORDER BY t.created_at DESC LIMIT ${}) page \
-                         WHERE {by_status} ORDER BY page.created_at DESC LIMIT ${} OFFSET ${}",
+                         ORDER BY t.created_at DESC, t.task_id DESC LIMIT ${}) newest \
+                         WHERE {by_status} \
+                         ORDER BY newest.created_at DESC, newest.task_id DESC \
+                         LIMIT ${} OFFSET ${}",
                         param_count + 2,
                         param_count,
                         param_count + 1
                     )
                 } else {
                     format!(
-                        "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} FROM task t \
-                         JOIN task_status ts ON t.task_status_id = ts.task_status_id \
-                         {TASK_ORIGIN_JOIN} \
-                         WHERE {where_clause} ORDER BY t.created_at DESC LIMIT ${} OFFSET ${}",
+                        "SELECT t.task_id, t.created_at FROM task t {searched} \
+                         WHERE {where_clause} \
+                         ORDER BY t.created_at DESC, t.task_id DESC LIMIT ${} OFFSET ${}",
                         param_count,
                         param_count + 1
                     )
                 };
+                // Whole rows and their origins are read for the page alone, not for
+                // every row before it.
+                let query = format!(
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} FROM ({page}) page \
+                     JOIN task t ON t.task_id = page.task_id \
+                     JOIN task_status ts ON t.task_status_id = ts.task_status_id \
+                     {TASK_ORIGIN_JOIN} ORDER BY page.created_at DESC, page.task_id DESC"
+                );
 
                 let mut q =
                     sqlx::query_as::<_, Task>(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
@@ -2798,7 +2812,7 @@ impl Task {
                     "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_SQLITE} FROM task t \
                      JOIN task_status ts ON t.task_status_id = ts.task_status_id \
                      {TASK_ORIGIN_JOIN} \
-                     WHERE {} ORDER BY t.created_at DESC LIMIT ? OFFSET ?",
+                     WHERE {} ORDER BY t.created_at DESC, t.rowid LIMIT ? OFFSET ?",
                     where_clause
                 );
 

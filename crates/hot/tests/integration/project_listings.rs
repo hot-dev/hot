@@ -6,7 +6,8 @@ use chrono::{DateTime, Duration, Utc};
 use hot::db::alert::Alert;
 use hot::db::file::list_files_by_env;
 use hot::db::run::{RunScope, RunStatus, RunType};
-use hot::db::stream::StreamSummary;
+use hot::db::stream::{Stream, StreamSummary};
+use hot::db::task::{Task, TaskStatus};
 use hot::db::{self, DatabasePool, DatabaseScope, Env, Run, TestData};
 use uuid::Uuid;
 
@@ -436,6 +437,23 @@ async fn tied_rows_come_once(listed: &Listed) {
             fixture.env_id,
             at
         );
+        // Task lists read each status on its own, then merge them.
+        execute!(
+            db,
+            "INSERT INTO task (task_id, env_id, stream_id, build_id, task_status_id, \
+             function_name, created_at) VALUES ($1, $2, $3, $4, $5, '::app/listed', $6)",
+            Uuid::new_v4(),
+            fixture.env_id,
+            listed.streams[0].0,
+            fixture.build_id,
+            [
+                TaskStatus::Queued,
+                TaskStatus::Running,
+                TaskStatus::Completed
+            ][i as usize % 3]
+                .as_id(),
+            at
+        );
     }
 
     for project_id in [None, Some(&listed.projects[0]), Some(&listed.projects[1])] {
@@ -504,13 +522,85 @@ async fn tied_rows_come_once(listed: &Listed) {
             .collect()
     });
     assert_eq!(alerts, ROWS);
+    for (statuses, expected) in [
+        (None, ROWS),
+        (Some(&["queued", "running", "completed"][..]), ROWS),
+        (Some(&["queued"][..]), (ROWS + 2) / 3),
+    ] {
+        for search in [None, Some("listed")] {
+            let tasks = page_through!(|offset| {
+                Task::get_filtered_by_env(db, env_id, statuses, None, None, search, LIMIT, offset)
+                    .await
+                    .expect("a page of tasks")
+                    .iter()
+                    .map(|task| task.task_id)
+                    .collect()
+            });
+            assert_eq!(tasks, expected, "{statuses:?} {search:?}");
+        }
+    }
+}
+
+/// A stream's own page lists its runs, in the same way.
+async fn tied_runs_of_a_stream_come_once(listed: &Listed) {
+    let (db, env_id) = (&listed.db, &listed.fixture.env_id);
+    const ROWS: i64 = 130;
+    let stream_id = Uuid::now_v7();
+    let start_time = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    insert_stream(db, stream_id, *env_id, start_time).await;
+    for _ in 0..ROWS {
+        let run = RunRow {
+            run_id: Uuid::new_v4(),
+            stream_id,
+            project: 0,
+            run_type: RunType::Event,
+            status: RunStatus::Succeeded,
+            start_time,
+        };
+        insert_run(
+            db,
+            &run,
+            *env_id,
+            listed.fixture.build_id,
+            listed.fixture.user_id,
+        )
+        .await;
+    }
+    let runs = page_through!(|offset| {
+        Run::get_runs_by_stream(db, &stream_id, env_id, Some(20), Some(offset))
+            .await
+            .expect("a page of a stream's runs")
+            .iter()
+            .map(|run| run.run_id)
+            .collect()
+    });
+    assert_eq!(runs, ROWS);
+}
+
+/// A listing goes by when a stream started, which is what it shows.
+async fn streams_go_by_their_start(listed: &Listed) {
+    execute!(
+        &listed.db,
+        "UPDATE stream SET created_at = $1",
+        DateTime::from_timestamp(1_790_000_000, 0).unwrap()
+    );
+    streams_match(listed).await;
+    let streams =
+        Stream::get_streams_by_env(&listed.db, &listed.fixture.env_id, Some(20), Some(20))
+            .await
+            .expect("a page of streams");
+    let ids: Vec<Uuid> = streams.iter().map(|stream| stream.stream_id).collect();
+    let expected: Vec<Uuid> = listed.streams.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, page(&expected, 20, 20));
 }
 
 async fn listings_match(db: DatabasePool) {
     let listed = seed(db).await;
     runs_match(&listed).await;
     streams_match(&listed).await;
+    streams_go_by_their_start(&listed).await;
     tied_rows_come_once(&listed).await;
+    tied_runs_of_a_stream_come_once(&listed).await;
 }
 
 #[tokio::test]
