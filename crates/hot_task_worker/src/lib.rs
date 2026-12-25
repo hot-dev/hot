@@ -1862,6 +1862,19 @@ pub async fn run_with_stream_pubsub(
     orphan_reaper::reap_orphan_kata_processes().await;
 
     let task_queue_arc = Arc::new(task_queue);
+    // Only Redis can end a message's backoff early. Started before anything
+    // below settles boxes a previous worker left.
+    let box_waker = matches!(task_queue_arc.as_ref(), ProcessingQueue::Redis(_)).then(|| {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let waker = tokio::spawn(wake_waiting_boxes(
+            Arc::clone(&db),
+            Arc::clone(&task_queue_arc),
+            Arc::clone(&box_defaults),
+            BOX_ROOM.subscribe(),
+            stopped,
+        ));
+        (stop, waker)
+    });
 
     // Settle cancelled executions, adopt orphaned containers from a previous
     // worker (or clean them up), and only then clean up stale data volumes
@@ -2586,6 +2599,17 @@ pub async fn run_with_stream_pubsub(
             }
         }
     }
+    // The boxes this worker ended as it stopped leave room other workers can
+    // use now.
+    if let Some((stop, mut waker)) = box_waker {
+        let _ = stop.send(());
+        if tokio::time::timeout(std::time::Duration::from_secs(3), &mut waker)
+            .await
+            .is_err()
+        {
+            waker.abort();
+        }
+    }
     if let Ok(Ok(false)) = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         task_queue_arc.consumer_has_pending(),
@@ -2703,7 +2727,11 @@ async fn reap_zombie_tasks(
         )
         .await
         {
-            Ok(write) if write.applied => {}
+            Ok(write) if write.applied => {
+                if task.task_type == "container" {
+                    box_room_changed(task.task_id);
+                }
+            }
             Ok(_) => {
                 discard_minted_retry_id(&task.task_id, &retry_task_id);
                 tracing::info!(task_id = %task.task_id, "Zombie candidate is no longer stale, or became terminal, before the reaper update; skipping event and retry");
@@ -2826,6 +2854,16 @@ async fn reconcile_queued_tasks(
 
     for task in tasks {
         let task_id = task.task_id;
+        // A box waiting at its account's limit still has its message, unless
+        // Redis lost it: a copy would only be turned away beside it.
+        if task.task_type == "container"
+            && matches!(task_queue.is_deferred(&task_id.to_string()).await, Ok(true))
+        {
+            let next_check_at =
+                chrono::Utc::now() + chrono::Duration::seconds(reconcile_interval_secs as i64);
+            defer_queued_reconcile(db, &task_id, next_check_at).await;
+            continue;
+        }
         let request = match task_request_from_db_row(db, &task).await {
             Ok(request) => request,
             Err(e) => {
@@ -3190,6 +3228,238 @@ const QUOTA_RETRY_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_s
 /// [`is_account_limit_deferral`]).
 const ACCOUNT_LIMIT_DEFERRAL: &str = "account limit reached";
 
+/// How far apart the timed retries of one account's waiting boxes are kept on
+/// each worker, while [`BOX_WAIT_MAX`] allows it. A box that ends wakes the
+/// next one (see [`box_room_changed`]), so the timed retries only cover what no
+/// wake reports, and one a second is enough.
+const BOX_WAIT_SPACING: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest a waiting box goes without a timed retry. Room can appear with
+/// no wake: Redis dropped the retry's wake record, the worker that ended a box
+/// stopped before it could wake another or runs a release that does not, the
+/// account's plan was raised. A box must not sit out the cause for longer than
+/// about the queued-task reconciler's own interval, so with more boxes than
+/// fit at [`BOX_WAIT_SPACING`] the spacing gives way, not this: a retry that
+/// is turned away is one cheap read.
+const BOX_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many of an account's waiting boxes a wake tries. Those it passes over
+/// are already on their way back to a worker.
+const BOX_WAKE_CANDIDATES: i64 = 16;
+
+/// When the last timed retry given to each account's waiting boxes is due.
+static BOX_WAIT_TURNS: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<Uuid, tokio::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Tasks after whose change the account may have room for a waiting box, for
+/// [`wake_waiting_boxes`]. Reported here, not to a queue, as the places where a
+/// box ends do not all have one.
+static BOX_ROOM: std::sync::LazyLock<tokio::sync::broadcast::Sender<Uuid>> =
+    std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(1_024).0);
+
+/// Report that the account of the box `task_id` may have room for another
+/// box. Call this wherever a box's row ends or its quota is released, after the
+/// write committed, and when a box that waited is claimed: several slots freed
+/// at once, or a raised limit, are then all taken up one after the other.
+pub(crate) fn box_room_changed(task_id: Uuid) {
+    // No receiver: the queue is not Redis, and has nothing to wake.
+    let _ = BOX_ROOM.send(task_id);
+}
+
+/// How long the account's next waiting box waits for its timed retry: at
+/// least `min`, and [`BOX_WAIT_SPACING`] after the one before it, up to
+/// [`BOX_WAIT_MAX`].
+fn next_box_wait(
+    turns: &mut HashMap<Uuid, tokio::time::Instant>,
+    org_id: Uuid,
+    now: tokio::time::Instant,
+    min: std::time::Duration,
+) -> std::time::Duration {
+    turns.retain(|_, turn| *turn > now);
+    let wait = turns
+        .get(&org_id)
+        .map_or(min, |last| *last - now + BOX_WAIT_SPACING)
+        .min(BOX_WAIT_MAX)
+        .max(min);
+    turns.insert(org_id, now + wait);
+    wait
+}
+
+/// What a claim reserves on the account for a box with these limits.
+fn box_reservation(limits: &box_limits::BoxLimits) -> hot::db::task::TaskQuotaReservation {
+    let duration_ms = limits
+        .timeout_secs
+        .saturating_mul(1000)
+        .min(i64::MAX as u64) as i64;
+    hot::db::task::TaskQuotaReservation {
+        compute_units: limits.size.compute_units(duration_ms),
+        duration_ms,
+    }
+}
+
+/// Whether the account has a limit that can make a box wait for another task
+/// of the account to finish.
+fn boxes_can_wait(features: &hot::db::features::Features) -> bool {
+    features.box_concurrent_tasks() >= 0
+        || features.compute_units_budget() > 0
+        || features.compute_units_per_month() >= 0
+        || features.task_minutes_per_month() >= 0
+}
+
+fn queue_scoped(db: &DatabasePool) -> DatabasePool {
+    db.with_scope(DatabaseScope::Maintenance {
+        operation: MaintenanceOperation::Queue,
+        org_id: None,
+    })
+}
+
+/// The reason a claim of this box would be deferred now, if its account is at
+/// a limit that its own running tasks free. Read-only, so a box can be sent
+/// back to the queue before it takes a slot, a budget or a data volume. `None`
+/// decides nothing: the claim admits or refuses the box.
+async fn box_account_limit(
+    db: &DatabasePool,
+    task_id: &Uuid,
+    env_id: Uuid,
+    reserve: impl FnOnce(&hot::db::features::Features) -> hot::db::task::TaskQuotaReservation,
+) -> Option<String> {
+    let db = queue_scoped(db);
+    match tokio::time::timeout(DB_CALL_TIMEOUT, Task::container_capacity(&db, &env_id)).await {
+        Ok(Ok(capacity)) => match capacity.check(&reserve(&capacity.features())) {
+            Err(hot::db::TaskError::AccountLimit(reason)) => {
+                Some(account_limit_deferral(task_id, &reason))
+            }
+            _ => None,
+        },
+        Ok(Err(e)) => {
+            tracing::debug!(task_id = %task_id, "Box capacity check failed; leaving it to the claim: {}", e);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn account_limit_deferral(task_id: &Uuid, reason: &str) -> String {
+    format!(
+        "{ACCOUNT_LIMIT_DEFERRAL}: task {task_id} waits for a running task to finish ({reason})"
+    )
+}
+
+/// Leave a queued box in the queue while its account is at a limit, without
+/// the queued-task reconciler adding another copy of it. Returns the error that
+/// requeues it, for [`wake_waiting_boxes`] or its timed retry.
+async fn defer_at_account_limit(
+    db: &DatabasePool,
+    task_queue: &ProcessingQueue<TaskRequest>,
+    task_id: &Uuid,
+    org_id: Uuid,
+    held_until: Option<chrono::DateTime<chrono::Utc>>,
+    worker_conf: &Val,
+    reason: String,
+) -> QueueInfrastructureError {
+    let min = std::time::Duration::from_millis(
+        worker_conf
+            .get_int_or_default("queue.infra-retry-backoff-ms", 1_000)
+            .max(0) as u64,
+    )
+    .max(QUOTA_RETRY_MIN_BACKOFF);
+    if matches!(task_queue, ProcessingQueue::Redis(_)) {
+        let now = tokio::time::Instant::now();
+        let backoff = next_box_wait(&mut BOX_WAIT_TURNS.lock(), org_id, now, min);
+        return QueueInfrastructureError::new(reason, backoff).with_wake_key(task_id.to_string());
+    }
+    // No other queue can wake a waiting message, so its timed retries are the
+    // hand-off and are not spaced out. Nor can one say that it still has the
+    // message, so the row is held from the reconciler.
+    hold_off_queued_reconcile(db, task_id, held_until, min, worker_conf).await;
+    QueueInfrastructureError::new(reason, min)
+}
+
+/// Wake a waiting box for every change [`box_room_changed`] reports, until
+/// `stop`, and then for those reported before it.
+async fn wake_waiting_boxes(
+    db: Arc<DatabasePool>,
+    task_queue: Arc<ProcessingQueue<TaskRequest>>,
+    box_defaults: Arc<box_limits::BoxDefaults>,
+    mut changes: tokio::sync::broadcast::Receiver<Uuid>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        tokio::select! {
+            biased;
+            change = changes.recv() => match change {
+                Ok(task_id) => wake_waiting_box(&db, &task_queue, &box_defaults, &task_id).await,
+                // The boxes woken for later changes wake more as they start.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            _ = &mut stop => return,
+        }
+    }
+}
+
+/// Those of an account's `waiting` boxes that a claim would not send back to
+/// wait. A large box does not keep a smaller one from compute units that only
+/// the smaller one fits.
+fn boxes_with_room(
+    capacity: &hot::db::task::ContainerCapacity,
+    waiting: &[hot::db::task::WaitingContainer],
+    box_defaults: &box_limits::BoxDefaults,
+) -> Vec<Uuid> {
+    let features = capacity.features();
+    let has_room = |waiting: &&hot::db::task::WaitingContainer| {
+        let args = waiting.args.as_ref().unwrap_or(&serde_json::Value::Null);
+        let limits = box_limits::BoxLimits::resolve_with_defaults(&features, args, box_defaults);
+        !matches!(
+            capacity.check(&box_reservation(&limits)),
+            Err(hot::db::TaskError::AccountLimit(_))
+        )
+    };
+    waiting
+        .iter()
+        .filter(has_room)
+        .map(|waiting| waiting.task_id)
+        .collect()
+}
+
+/// Bring back from its backoff the longest waiting box in the account of
+/// `task_id` that a claim has room for. A wake that is lost, or finds the room
+/// gone by the time its box is claimed, leaves that box to the next wake or its
+/// timed retry.
+async fn wake_waiting_box(
+    db: &DatabasePool,
+    task_queue: &ProcessingQueue<TaskRequest>,
+    box_defaults: &box_limits::BoxDefaults,
+    task_id: &Uuid,
+) {
+    let db = queue_scoped(db);
+    let wake = async {
+        let waiting = Task::waiting_containers(&db, task_id, BOX_WAKE_CANDIDATES).await?;
+        let Some(oldest) = waiting.first() else {
+            return Ok(());
+        };
+        let capacity = Task::container_capacity(&db, &oldest.env_id).await?;
+        for waiting_id in boxes_with_room(&capacity, &waiting, box_defaults) {
+            if task_queue.wake_deferred(&waiting_id.to_string()).await? {
+                tracing::debug!(task_id = %waiting_id, "Woke a box waiting at its account's limit");
+                break;
+            }
+        }
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    match tokio::time::timeout(DB_CALL_TIMEOUT, wake).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(task_id = %task_id, "Failed to wake a waiting box after this one; its timed retry takes it up: {}", e);
+        }
+        Err(_) => {
+            tracing::warn!(task_id = %task_id, "Timed out waking a waiting box after this one; its timed retry takes it up");
+        }
+    }
+}
+
 async fn claim_task_for_execution(
     db: &DatabasePool,
     task_id: &Uuid,
@@ -3225,9 +3495,7 @@ async fn claim_task_for_execution_with_timing(
         Ok(Err(hot::db::TaskError::Suspended)) => Ok(TaskClaim::NotClaimable),
         Ok(Err(hot::db::TaskError::QuotaExhausted(reason))) => Ok(TaskClaim::Refused(reason)),
         Ok(Err(hot::db::TaskError::AccountLimit(reason))) => Err(QueueInfrastructureError::new(
-            format!(
-                "{ACCOUNT_LIMIT_DEFERRAL}: task {task_id} waits for a running task to finish ({reason})"
-            ),
+            account_limit_deferral(task_id, &reason),
             backoff.max(QUOTA_RETRY_MIN_BACKOFF),
         )),
         Ok(Err(e)) => {
@@ -3714,7 +3982,38 @@ async fn process_task_inner(
         return Ok(());
     }
     if !env_info.admitted {
+        release_reconcile_hold_off(&db, &task).await;
         return Ok(()); // Durable queued task is rediscovered after reactivation.
+    }
+    // Timing is recorded by a delivery that got as far as trying to claim the
+    // box. One that has been here before and would only be turned away again
+    // goes back before the build load, the writes, the lease and the slot. A
+    // first delivery takes the full path, so an error in the box itself is
+    // reported at once, whatever the account is running.
+    let waited = task.task_type == "container" && task.timing.is_some();
+    if waited
+        && let Some(reason) = box_account_limit(&db, &task_id, env_id, |features| {
+            let args = task.args.as_ref().unwrap_or(&serde_json::Value::Null);
+            box_reservation(&box_limits::BoxLimits::resolve_with_defaults(
+                features,
+                args,
+                &box_defaults,
+            ))
+        })
+        .await
+    {
+        return Err(Box::new(
+            defer_at_account_limit(
+                &db,
+                &task_queue,
+                &task_id,
+                env_info.org_id,
+                task.next_retry_at,
+                &worker_conf,
+                reason,
+            )
+            .await,
+        ));
     }
     let db = Arc::new(db.with_scope(DatabaseScope::Environment {
         org_id: env_info.org_id,
@@ -3746,6 +4045,7 @@ async fn process_task_inner(
     if !project.active {
         // As for an environment that is not admitted: the row stays queued
         // and is rediscovered once the project is active again.
+        release_reconcile_hold_off(&db, &task).await;
         return Ok(());
     }
     // During a rolling upgrade, a code task of a build made by a newer Hot of
@@ -3959,6 +4259,7 @@ async fn process_task_inner(
                 execution_services,
                 queue_timing,
                 worker_id.clone(),
+                waited,
             )
             .await;
             finish_container_task_run(&run_db, env_id, task_id).await;
@@ -4417,31 +4718,61 @@ async fn defer_box_task(
         backoff_ms = backoff.as_millis() as u64,
         "{reason}; deferring queue message"
     );
+    hold_off_queued_reconcile(db, &task.task_id, task.next_retry_at, backoff, worker_conf).await;
+    Box::new(QueueInfrastructureError::new(reason, backoff))
+}
+
+/// Keep the queued-task reconciler from adding a copy of a box whose message
+/// comes back after `backoff` (see [`box_deferral_reconcile_hold_off`]).
+async fn hold_off_queued_reconcile(
+    db: &DatabasePool,
+    task_id: &Uuid,
+    held_until: Option<chrono::DateTime<chrono::Utc>>,
+    backoff: std::time::Duration,
+    worker_conf: &Val,
+) {
     let reconcile_interval_secs = worker_conf
         .get_int_or_default("task.reconcile-interval-seconds", 30)
         .max(1);
     if let Some(next_check_at) = box_deferral_reconcile_hold_off(
-        now,
-        task.next_retry_at,
+        chrono::Utc::now(),
+        held_until,
         backoff,
         chrono::Duration::seconds(reconcile_interval_secs),
     ) {
-        match tokio::time::timeout(
-            DB_CALL_TIMEOUT,
-            Task::defer_queued_reconcile(db, &task.task_id, next_check_at),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(task_id = %task.task_id, "Failed to defer queued-task reconcile: {}", e);
-            }
-            Err(_) => {
-                tracing::warn!(task_id = %task.task_id, "Timed out deferring queued-task reconcile");
-            }
+        defer_queued_reconcile(db, task_id, next_check_at).await;
+    }
+}
+
+/// End the hold-off of a box whose message is about to be acknowledged while
+/// its row stays queued, so the reconciler takes the row up as soon as its
+/// account or project is active again.
+async fn release_reconcile_hold_off(db: &DatabasePool, task: &Task) {
+    let now = chrono::Utc::now();
+    if task.task_type == "container" && task.next_retry_at.is_some_and(|until| until > now) {
+        defer_queued_reconcile(db, &task.task_id, now).await;
+    }
+}
+
+async fn defer_queued_reconcile(
+    db: &DatabasePool,
+    task_id: &Uuid,
+    next_check_at: chrono::DateTime<chrono::Utc>,
+) {
+    match tokio::time::timeout(
+        DB_CALL_TIMEOUT,
+        Task::defer_queued_reconcile(db, task_id, next_check_at),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(task_id = %task_id, "Failed to defer queued-task reconcile: {}", e);
+        }
+        Err(_) => {
+            tracing::warn!(task_id = %task_id, "Timed out deferring queued-task reconcile");
         }
     }
-    Box::new(QueueInfrastructureError::new(reason, backoff))
 }
 
 /// The infrastructure retry behind a delivery's error, if it is one.
@@ -4861,6 +5192,8 @@ async fn process_container_task(
     execution_services: Arc<TaskExecutionServices>,
     queue_timing: QueueLeaseTiming,
     worker_id: String,
+    // An earlier delivery already tried to claim this box.
+    waited: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = &request.args;
     let function_name = request.function_name.clone();
@@ -5080,6 +5413,19 @@ async fn process_container_task(
         }
     }
 
+    let reservation = box_reservation(&limits);
+    // A box that waited passed this check on its way here.
+    if !waited
+        && let Some(oid) = org_id
+        && boxes_can_wait(&features)
+        && let Some(reason) = box_account_limit(&db, &task_id, env_id, |_| reservation).await
+    {
+        return Err(Box::new(
+            defer_at_account_limit(&db, &task_queue, &task_id, oid, None, &worker_conf, reason)
+                .await,
+        ));
+    }
+
     // -- Acquire resource budget --
     let resource_mem = limits.memory_mb + limits.tmp_size_mb;
     let resource_disk = resource_budget::disk_admission_mb(limits.disk_size_mb);
@@ -5197,22 +5543,15 @@ async fn process_container_task(
                 .get_int_or_default("queue.infra-retry-backoff-ms", 1_000)
                 .max(0) as u64,
         ),
-        hot::db::task::TaskQuotaReservation {
-            compute_units: limits.size.compute_units(
-                limits
-                    .timeout_secs
-                    .saturating_mul(1000)
-                    .min(i64::MAX as u64) as i64,
-            ),
-            duration_ms: limits
-                .timeout_secs
-                .saturating_mul(1000)
-                .min(i64::MAX as u64) as i64,
-        },
+        reservation,
     )
     .await
     {
-        Ok(TaskClaim::Claimed) => {}
+        Ok(TaskClaim::Claimed) => {
+            if waited {
+                box_room_changed(task_id);
+            }
+        }
         Ok(TaskClaim::NotClaimable) => {
             // Not ours to run: clean the just-created volume via the bounded
             // helper rather than an implicit (synchronous) Drop.
@@ -5240,6 +5579,24 @@ async fn process_container_task(
         Err(e) => {
             if let Some(vol) = data_volume {
                 cleanup_data_volume_with_timeout(&task_id, vol).await;
+            }
+            // Another box took the slot after the check above.
+            if let Some(oid) = org_id
+                && is_account_limit_deferral(&e)
+            {
+                drop(resource_guard);
+                return Err(Box::new(
+                    defer_at_account_limit(
+                        &db,
+                        &task_queue,
+                        &task_id,
+                        oid,
+                        None,
+                        &worker_conf,
+                        e.to_string(),
+                    )
+                    .await,
+                ));
             }
             return Err(Box::new(e));
         }
@@ -8543,6 +8900,9 @@ async fn finish_task_with_event(
             "Terminal task state was not persisted; suppressing completion events, alerts, and retries"
         );
         return false;
+    }
+    if task_type == "container" {
+        box_room_changed(*task_id);
     }
 
     // On PostgreSQL, `complete*_and_finalize` already merged timing and
@@ -12136,6 +12496,600 @@ mod tests {
                 std::time::Duration::ZERO,
             ));
         assert!(!is_account_limit_deferral(failed.as_ref()));
+    }
+
+    #[test]
+    fn timed_retries_of_an_accounts_waiting_boxes_are_a_second_apart() {
+        let secs = std::time::Duration::from_secs;
+        let min = QUOTA_RETRY_MIN_BACKOFF;
+        let mut turns = HashMap::new();
+        let (account, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let now = tokio::time::Instant::now();
+        assert_eq!(next_box_wait(&mut turns, account, now, min), secs(5));
+        assert_eq!(next_box_wait(&mut turns, account, now, min), secs(6));
+        assert_eq!(next_box_wait(&mut turns, account, now, min), secs(7));
+        assert_eq!(
+            next_box_wait(&mut turns, other, now, min),
+            min,
+            "accounts do not wait for each other"
+        );
+        // A few waiting boxes each come back as often as the least backoff.
+        let later = now + secs(5);
+        assert_eq!(next_box_wait(&mut turns, account, later, min), min);
+        // Many stay within the cap.
+        for _ in 0..500 {
+            assert!(next_box_wait(&mut turns, account, later, min) <= BOX_WAIT_MAX);
+        }
+        assert_eq!(
+            next_box_wait(&mut turns, account, later, secs(60)),
+            secs(60),
+            "a longer configured infrastructure backoff holds"
+        );
+        // Accounts with nothing waiting are forgotten.
+        next_box_wait(&mut turns, other, later + secs(3_600), min);
+        assert_eq!(turns.len(), 1);
+    }
+
+    /// A box refused for its account's limit goes back to the queue before a
+    /// data volume is made, and from its second delivery on before anything
+    /// but its row is read. Its message is acknowledged only while the account
+    /// is suspended, and the reconciler can then take the row up at once.
+    #[tokio::test]
+    async fn a_box_waiting_at_its_accounts_limit_is_turned_away_early() {
+        let Some(executor) = docker_executor_or_skip("box at its account's limit").await else {
+            return;
+        };
+        let db = Arc::new(hot::db::test_db().await);
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = db.as_ref() else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org SET features = ? WHERE org_id = ?")
+            .bind(r#"{"runs_per_month":-1,"box_concurrent_tasks":1,"compute_units_per_month":-1}"#)
+            .bind(data.org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let directory = std::env::temp_dir().join(format!("hot-box-limit-{}", Uuid::now_v7()));
+        let volumes = directory.join("volumes");
+        std::fs::create_dir_all(&volumes).unwrap();
+        let conf = val!({"box": {"enabled": true}, "billing": {"enabled": false}});
+        let insert = || async {
+            let (_, mut task, _, _, _) = make_task_request_and_row();
+            task.env_id = data.env_id;
+            task.stream_id = data.stream_id;
+            task.build_id = data.build_id;
+            task.function_name = hot::lang::hot::r#box::START_FUNCTION.to_string();
+            task.args = Some(serde_json::json!({"image": "alpine:3.21", "script": "true"}));
+            task.task_type = "container".to_string();
+            insert_test_task(&db, &task).await;
+            task.task_id
+        };
+        let reservation = hot::db::task::TaskQuotaReservation {
+            compute_units: 60,
+            duration_ms: 60_000,
+        };
+        let running = insert().await;
+        let backoff = std::time::Duration::from_secs(1);
+        assert!(matches!(
+            claim_task_for_execution(&db, &running, "worker-other", backoff, reservation)
+                .await
+                .unwrap(),
+            TaskClaim::Claimed
+        ));
+        let waiting = insert().await;
+        let request = synthesize_task_request_from_row(&Task::get(&db, &waiting).await.unwrap());
+
+        let queue = Arc::new(ProcessingQueue::Memory(
+            hot::queue::mem::MemQueue::<TaskRequest>::new(format!("box-limit-{}", Uuid::now_v7()))
+                .unwrap(),
+        ));
+        let publisher = Arc::new(
+            StreamPubSub::new(hot::stream::StreamPubSubType::Memory, None, false).unwrap(),
+        );
+        let cache = Arc::new(BytecodeCache::new(directory.join("cache")));
+        let usage_cache: UsageStatsCache = Arc::new(Mutex::new(HashMap::new()));
+        let execution_services = Arc::new(TaskExecutionServices::new(Arc::clone(&db), &conf).await);
+        let coordinator = Arc::new(shutdown::TaskShutdownCoordinator::new());
+        let boxes = Arc::new(BoxRuntime::ready(executor::Backend::Docker, executor));
+        let deliver = |container_slots: usize, redelivered: bool| {
+            process_task(
+                request.clone(),
+                Arc::clone(&db),
+                Arc::clone(&queue),
+                Arc::clone(&publisher),
+                Arc::clone(&cache),
+                Arc::new(hot::run_slots::RunSlots::new(1)),
+                Arc::new(Semaphore::new(1)),
+                Arc::new(Semaphore::new(container_slots)),
+                resource_budget::ResourceBudget::new(65_536, 1_048_576),
+                conf.clone(),
+                None,
+                Arc::clone(&boxes),
+                Arc::new(volumes.clone()),
+                Arc::new(box_limits::BoxDefaults::default()),
+                Arc::clone(&usage_cache),
+                Arc::clone(&execution_services),
+                Arc::clone(&coordinator),
+                Arc::new(task_lease::NoopTaskLease),
+                QueueLeaseTiming {
+                    claimed_at: chrono::Utc::now(),
+                    enqueued_at: None,
+                    queue_wait: std::time::Duration::ZERO,
+                    redelivered,
+                    buffered: None,
+                },
+                "worker-test".to_string(),
+            )
+        };
+
+        let deferred_at = chrono::Utc::now();
+        let error = deliver(1, false).await.unwrap_err();
+        assert!(is_account_limit_deferral(error.as_ref()), "{error}");
+        assert_eq!(
+            infrastructure_retry(error.as_ref()).unwrap().backoff(),
+            QUOTA_RETRY_MIN_BACKOFF
+        );
+        assert_eq!(std::fs::read_dir(&volumes).unwrap().count(), 0);
+        let row = Task::get(&db, &waiting).await.unwrap();
+        assert_eq!(row.task_status_id, TaskStatus::Queued.as_id());
+        assert_eq!((row.retry_attempt, row.infra_retry_count), (0, 0));
+        assert!(row.timing.is_some(), "a first delivery got to the claim");
+        let held_until = row.next_retry_at.expect("held from the reconciler");
+        assert!(held_until >= deferred_at + chrono::Duration::seconds(35));
+
+        // With no container slot at all, a later delivery is still refused
+        // for the account's limit, at once, and writes nothing.
+        let error = tokio::time::timeout(CONTAINER_SLOT_ACQUIRE_GRACE / 2, deliver(0, true))
+            .await
+            .expect("no wait for a container slot")
+            .unwrap_err();
+        assert!(is_account_limit_deferral(error.as_ref()), "{error}");
+        let again = Task::get(&db, &waiting).await.unwrap();
+        assert_eq!(again.timing, row.timing);
+        assert_eq!(again.next_retry_at, row.next_retry_at, "still held");
+        assert!(
+            Task::get_stale_queued(&db, chrono::Utc::now(), chrono::Utc::now(), 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the reconciler adds no copy of a box that is only waiting"
+        );
+
+        // Suspended: the message is dropped, and the row is no longer held.
+        let set_state = |state: &'static str| {
+            sqlx::query("UPDATE org SET lifecycle_state = ? WHERE org_id = ?")
+                .bind(state)
+                .bind(data.org_id)
+                .execute(pool)
+        };
+        set_state("suspended").await.unwrap();
+        deliver(0, true).await.unwrap();
+        set_state("active").await.unwrap();
+        let found = Task::get_stale_queued(&db, chrono::Utc::now(), chrono::Utc::now(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|task| task.task_id).collect::<Vec<_>>(),
+            vec![waiting]
+        );
+
+        // Once the other box ends, the check lets the box through.
+        let limit = || box_account_limit(&db, &waiting, data.env_id, |_| reservation);
+        assert!(limit().await.is_some());
+        assert!(
+            Task::complete(
+                &db,
+                &running,
+                &TaskStatus::Completed,
+                None,
+                None,
+                Some("worker-other")
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(limit().await, None);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// Every way a box gives its account's slot back is reported to
+    /// [`wake_waiting_boxes`]: its own end, a start that failed, the zombie
+    /// reaper, a cancel once its quota is settled, and this worker's shutdown.
+    #[tokio::test]
+    async fn every_end_of_a_box_is_reported_for_the_boxes_waiting() {
+        async fn finish(
+            db: &DatabasePool,
+            publisher: &StreamPubSub,
+            task: &Task,
+            status: TaskStatus,
+            fence: Option<&str>,
+        ) -> bool {
+            complete_task_with_event(
+                db,
+                publisher,
+                &task.task_id,
+                task.env_id,
+                task.stream_id,
+                &task.function_name,
+                &task.task_type,
+                status,
+                None,
+                None,
+                fence,
+            )
+            .await
+        }
+
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let publisher =
+            StreamPubSub::new(hot::stream::StreamPubSubType::Memory, None, false).unwrap();
+        let queue = retry_test_queue("box-room");
+        let mut changes = BOX_ROOM.subscribe();
+        // Other tests report their own boxes meanwhile.
+        let mut reported = |task_id: Uuid| {
+            let mut found = 0;
+            loop {
+                match changes.try_recv() {
+                    Ok(changed) => found += usize::from(changed == task_id),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                    Err(_) => return found,
+                }
+            }
+        };
+        let insert = |task_type: &'static str, claimed: bool| {
+            let db = &db;
+            async move {
+                let (_, mut task, _, _, _) = make_task_request_and_row();
+                task.env_id = data.env_id;
+                task.stream_id = data.stream_id;
+                task.build_id = data.build_id;
+                task.task_type = task_type.to_string();
+                insert_test_task(db, &task).await;
+                if claimed {
+                    let reservation = hot::db::task::TaskQuotaReservation {
+                        compute_units: 60,
+                        duration_ms: 60_000,
+                    };
+                    let backoff = std::time::Duration::ZERO;
+                    assert!(matches!(
+                        claim_task_for_execution(
+                            db,
+                            &task.task_id,
+                            "worker-a",
+                            backoff,
+                            reservation
+                        )
+                        .await
+                        .unwrap(),
+                        TaskClaim::Claimed
+                    ));
+                }
+                task
+            }
+        };
+
+        let task = insert("container", true).await;
+        assert_eq!(reported(task.task_id), 0, "a first claim frees nothing");
+        assert!(
+            finish(
+                &db,
+                &publisher,
+                &task,
+                TaskStatus::Completed,
+                Some("worker-a")
+            )
+            .await
+        );
+        assert_eq!(reported(task.task_id), 1, "its own end");
+
+        let task = insert("container", false).await;
+        assert!(finish(&db, &publisher, &task, TaskStatus::Failed, None).await);
+        assert_eq!(reported(task.task_id), 1, "a start that failed");
+
+        let task = insert("code", true).await;
+        assert!(
+            finish(
+                &db,
+                &publisher,
+                &task,
+                TaskStatus::Completed,
+                Some("worker-a")
+            )
+            .await
+        );
+        assert_eq!(reported(task.task_id), 0, "code tasks take no box slot");
+
+        let task = insert("container", true).await;
+        sqlx::query("UPDATE task SET last_heartbeat_at = ? WHERE task_id = ?")
+            .bind(chrono::Utc::now() - chrono::Duration::seconds(ZOMBIE_HEARTBEAT_STALE_SECS + 30))
+            .bind(task.task_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let coordinator = shutdown::TaskShutdownCoordinator::new();
+        reap_zombie_tasks(&db, &publisher, &queue, &coordinator, true).await;
+        assert_eq!(reported(task.task_id), 1, "the zombie reaper");
+
+        let task = insert("container", true).await;
+        assert!(
+            Task::cancel(&db, &task.task_id, &data.env_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            reported(task.task_id),
+            0,
+            "a cancelled box holds its slot until it is known to have stopped"
+        );
+        assert!(
+            cancellation_quota::settle(
+                &db,
+                &task.task_id,
+                "worker-a",
+                cancellation_quota::Termination::Confirmed,
+                None
+            )
+            .await
+        );
+        assert_eq!(reported(task.task_id), 1, "the settled cancel");
+
+        let task = insert("container", true).await;
+        let coordinator = shutdown::TaskShutdownCoordinator::with_drain_secs(1);
+        assert!(coordinator.try_register_task(shutdown::ActiveTask {
+            task_id: task.task_id,
+            env_id: task.env_id,
+            stream_id: task.stream_id,
+            function_name: task.function_name.clone(),
+            task_type: task.task_type.clone(),
+            cancel_token: None,
+            original_request: synthesize_task_request_from_row(&task),
+        }));
+        coordinator.initiate_shutdown(&db, &publisher, &queue).await;
+        assert_eq!(reported(task.task_id), 1, "this worker's shutdown");
+    }
+
+    /// Of the boxes waiting for compute units, the oldest that fits what is left
+    /// is woken, and the oldest of all as soon as it fits.
+    #[tokio::test]
+    async fn a_large_waiting_box_does_not_hold_back_a_small_one() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let units = |timeout_secs: u64| {
+            let args = serde_json::json!({"size": "nano", "timeout_secs": timeout_secs});
+            let limits = box_limits::BoxLimits::resolve_with_defaults(
+                &hot::db::features::Features::default(),
+                &args,
+                &box_limits::BoxDefaults::default(),
+            );
+            (args, box_reservation(&limits))
+        };
+        // With a little over, for what the running box is charged as it ends.
+        let budget = units(600).1.compute_units + units(60).1.compute_units;
+        sqlx::query("UPDATE org SET features = ? WHERE org_id = ?")
+            .bind(
+                serde_json::json!({"runs_per_month": -1, "compute_units_budget": budget})
+                    .to_string(),
+            )
+            .bind(data.org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for timeout_secs in [300, 600, 120, 60] {
+            let (_, mut task, _, _, _) = make_task_request_and_row();
+            task.env_id = data.env_id;
+            task.build_id = data.build_id;
+            task.task_type = "container".to_string();
+            task.args = Some(units(timeout_secs).0);
+            insert_test_task(&db, &task).await;
+            Task::set_timing(&db, &task.task_id, &serde_json::json!({}))
+                .await
+                .unwrap();
+            tasks.push(task.task_id);
+        }
+        let running = tasks[0];
+        let with_room = || async {
+            let waiting = Task::waiting_containers(&db, &running, 10).await.unwrap();
+            let capacity = Task::container_capacity(&db, &data.env_id).await.unwrap();
+            boxes_with_room(&capacity, &waiting, &box_limits::BoxDefaults::default())
+        };
+        assert!(matches!(
+            claim_task_for_execution(
+                &db,
+                &running,
+                "worker-test",
+                std::time::Duration::ZERO,
+                units(300).1
+            )
+            .await
+            .unwrap(),
+            TaskClaim::Claimed
+        ));
+        assert_eq!(with_room().await, tasks[2..], "the oldest needs it all");
+        assert!(
+            Task::complete(
+                &db,
+                &running,
+                &TaskStatus::Completed,
+                None,
+                None,
+                Some("worker-test")
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(with_room().await.first(), Some(&tasks[1]));
+    }
+
+    /// When a box ends, the account's longest waiting box comes back from its
+    /// backoff, one per freed slot, and none while the account is at its limit.
+    #[tokio::test]
+    async fn a_freed_slot_wakes_the_longest_waiting_box() {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".to_string());
+        let client = redis::Client::open(url).unwrap();
+        if client.get_multiplexed_async_connection().await.is_err() {
+            eprintln!("skipping: Redis not available");
+            return;
+        }
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org SET features = ? WHERE org_id = ?")
+            .bind(r#"{"runs_per_month":-1,"box_concurrent_tasks":1,"compute_units_per_month":-1}"#)
+            .bind(data.org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let queue_name = format!("test-box-wake-{}", Uuid::now_v7());
+        let queue: ProcessingQueue<TaskRequest> = ProcessingQueue::Redis(Box::new(
+            hot::queue::streams::RedisStreamQueue::new(client.clone(), queue_name.clone()),
+        ));
+        let conf = val!({});
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let (_, mut task, _, _, _) = make_task_request_and_row();
+            task.env_id = data.env_id;
+            task.build_id = data.build_id;
+            task.task_type = "container".to_string();
+            insert_test_task(&db, &task).await;
+            tasks.push(task.task_id);
+        }
+        let (running, first, second) = (tasks[0], tasks[1], tasks[2]);
+        let reservation = hot::db::task::TaskQuotaReservation {
+            compute_units: 60,
+            duration_ms: 60_000,
+        };
+        assert!(matches!(
+            claim_task_for_execution(
+                &db,
+                &running,
+                "worker-test",
+                std::time::Duration::ZERO,
+                reservation
+            )
+            .await
+            .unwrap(),
+            TaskClaim::Claimed
+        ));
+        let claim_now = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Some(lease) = queue.claim_blocking().await.unwrap() {
+                        return lease;
+                    }
+                }
+            })
+            .await
+            .expect("a message is due")
+        };
+        // The younger one is deferred first: the queue's order is not theirs.
+        for task_id in [second, first] {
+            let row = Task::get(&db, &task_id).await.unwrap();
+            Task::set_timing(&db, &task_id, &serde_json::json!({}))
+                .await
+                .unwrap();
+            queue
+                .enqueue(synthesize_task_request_from_row(&row))
+                .await
+                .unwrap();
+            let deferred = claim_now()
+                .await
+                .process(|_| async {
+                    Err::<(), Box<dyn std::error::Error + Send + Sync>>(Box::new(
+                        defer_at_account_limit(
+                            &db,
+                            &queue,
+                            &task_id,
+                            data.org_id,
+                            None,
+                            &conf,
+                            account_limit_deferral(&task_id, "test"),
+                        )
+                        .await,
+                    ))
+                })
+                .await;
+            assert!(is_account_limit_deferral(deferred.unwrap_err().as_ref()));
+        }
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let key = format!("{{{queue_name}}}");
+        let entries = |mut conn: redis::aio::MultiplexedConnection| {
+            let mut xlen = redis::cmd("XLEN");
+            xlen.arg(&key);
+            async move { xlen.query_async::<i64>(&mut conn).await.unwrap() }
+        };
+        let before = entries(conn.clone()).await;
+        reconcile_queued_tasks(&db, &queue, 0, 0).await;
+        assert_eq!(
+            entries(conn.clone()).await,
+            before,
+            "the reconciler adds no copy of a box whose message waits"
+        );
+        let defaults = box_limits::BoxDefaults::default();
+        let wake = || wake_waiting_box(&db, &queue, &defaults, &running);
+        let wakeable = |task_id: Uuid| {
+            let queue = &queue;
+            async move { queue.wake_deferred(&task_id.to_string()).await.unwrap() }
+        };
+
+        wake().await;
+        assert!(
+            Task::complete(
+                &db,
+                &running,
+                &TaskStatus::Completed,
+                None,
+                None,
+                Some("worker-test")
+            )
+            .await
+            .unwrap()
+        );
+        let woken_at = std::time::Instant::now();
+        wake().await;
+        let lease = claim_now().await;
+        assert!(woken_at.elapsed() < QUOTA_RETRY_MIN_BACKOFF);
+        assert!(lease.timing().redelivered);
+        let delivered = lease
+            .process(|request: TaskRequest| async move {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(request.task_id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(delivered, Some(first.to_string()));
+        assert!(!wakeable(first).await);
+        assert!(
+            wakeable(second).await,
+            "the wake at the limit, and the one for the freed slot, left it waiting"
+        );
+
+        // Redis lost all it had of the second one.
+        let _: () = redis::cmd("DEL")
+            .arg(&key)
+            .arg(format!("{key}:delayed:wake:{second}"))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        reconcile_queued_tasks(&db, &queue, 0, 0).await;
+        assert_eq!(entries(conn.clone()).await, 1, "it is enqueued again");
+
+        let _: redis::RedisResult<()> = redis::cmd("DEL")
+            .arg(&key)
+            .arg(format!("{key}:delayed"))
+            .arg(format!("{key}:delayed:entries"))
+            .arg(format!("{key}:delayed:wake:{first}"))
+            .query_async(&mut conn)
+            .await;
     }
 
     #[tokio::test]

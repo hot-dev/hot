@@ -6,7 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 mod quota;
-pub use quota::TaskQuotaReservation;
+pub use quota::{ContainerCapacity, TaskQuotaReservation, WaitingContainer};
 
 use super::search::{IdSearch, id_filter, pg_placeholders, sqlite_placeholders};
 use super::sqlite::{since_binds, since_clause};

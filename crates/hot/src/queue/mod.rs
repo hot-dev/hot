@@ -150,6 +150,7 @@ impl std::error::Error for QueueProcessingError {}
 pub struct QueueInfrastructureError {
     message: String,
     backoff: Duration,
+    wake_key: Option<String>,
 }
 
 impl QueueInfrastructureError {
@@ -157,11 +158,23 @@ impl QueueInfrastructureError {
         Self {
             message: message.into(),
             backoff,
+            wake_key: None,
         }
+    }
+
+    /// Name the message, so [`ProcessingQueue::wake_deferred`] can end its
+    /// backoff early.
+    pub fn with_wake_key(mut self, key: impl Into<String>) -> Self {
+        self.wake_key = Some(key.into());
+        self
     }
 
     pub fn backoff(&self) -> Duration {
         self.backoff
+    }
+
+    pub fn wake_key(&self) -> Option<&str> {
+        self.wake_key.as_deref()
     }
 }
 
@@ -786,6 +799,33 @@ impl<T> ProcessingQueue<T> {
                 .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
             ProcessingQueue::Redis(q) => q
                 .consumer_has_pending()
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
+        }
+    }
+
+    /// End the backoff of the message last deferred under `key` (see
+    /// [`QueueInfrastructureError::with_wake_key`]): it goes back to the end
+    /// of the queue now. False if no such message is waiting out a backoff,
+    /// and always for SQLite and memory, where the backoff runs its course.
+    pub async fn wake_deferred(&self, key: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        match self {
+            ProcessingQueue::Memory(_) | ProcessingQueue::Sqlite(_) => Ok(false),
+            ProcessingQueue::Redis(q) => q
+                .wake_deferred(key)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
+        }
+    }
+
+    /// Whether a message deferred under `key` is known to be in the queue: it
+    /// waits out its backoff, was woken from it, or came due moments ago.
+    /// Always false for SQLite and memory, which do not record it.
+    pub async fn is_deferred(&self, key: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        match self {
+            ProcessingQueue::Memory(_) | ProcessingQueue::Sqlite(_) => Ok(false),
+            ProcessingQueue::Redis(q) => q
+                .is_deferred(key)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>),
         }
