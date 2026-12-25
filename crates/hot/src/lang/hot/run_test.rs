@@ -6831,6 +6831,67 @@ m {a: 1}
         }
     }
 
+    /// `"0"` and `0` are one item of a Vec, but two entries of a Map: writing
+    /// one of them doesn't replace the other, which has just been read.
+    #[test]
+    fn writing_a_position_leaves_the_entry_named_like_it() {
+        let src = r#"::t ns
+by-int fn (a: Map): Vec { x a["0"]
+ a[0] 99
+ [x, a] }
+by-name fn (a: Map): Vec { x a[0]
+ a["0"] 99
+ [x, a] }
+by-other-name fn (a: Map): Vec { x a["0"]
+ a["00"] 99
+ [x, a] }
+item fn (a: Vec): Vec { x a["0"]
+ a[0] 99
+ [x, a] }
+same fn (a: Map): Vec { x a["0"]
+ a["0"] concat(x, [3])
+ [length(x), a] }
+fresh fn (n: Int): Map { m {"0": [n, 2]}
+ m[0] [n, 4]
+ m }
+run fn (n: Int): Vec {
+    [
+        by-int(fresh(n)), by-name(fresh(n)), by-other-name(fresh(n)),
+        item([[n, 2], 5]), same(fresh(n))
+    ]
+}
+run(1)
+run(1)
+run(1)"#;
+        let map = |entries: Vec<(Val, Val)>| Val::map(entries.into_iter().collect());
+        let (name, position) = (Val::from("0"), Val::Int(0));
+        let (named, placed) = (val!([1, 2]), val!([1, 4]));
+        let expected = Val::vec(vec![
+            Val::vec(vec![
+                named.clone(),
+                map(vec![(name.clone(), named.clone()), (position.clone(), val!(99))]),
+            ]),
+            Val::vec(vec![
+                placed.clone(),
+                map(vec![(name.clone(), val!(99)), (position.clone(), placed.clone())]),
+            ]),
+            Val::vec(vec![
+                named.clone(),
+                map(vec![
+                    (name.clone(), named.clone()),
+                    (position.clone(), placed.clone()),
+                    (Val::from("00"), val!(99)),
+                ]),
+            ]),
+            val!([[1, 2], [99, 5]]),
+            Val::vec(vec![
+                val!(2),
+                map(vec![(name, val!([1, 2, 3])), (position, placed)]),
+            ]),
+        ]);
+        assert_same_in_every_mode(src, &expected);
+    }
+
     /// A choice among overloads that test their argument (a refinement, a
     /// literal union) depends on the value, so a by-name call doesn't keep
     /// it for the next call with an argument of the same type: `-5` after `5`

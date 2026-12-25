@@ -956,6 +956,30 @@ impl<'a> RecordMask<'a> {
         serde_json::to_string(&self.mask_val(value)).ok()
     }
 
+    /// [`Self::mask_read_json`] for a collection apart from what holds it, or,
+    /// if `is_items`, for some of a Vec's items. `None` too when what it says
+    /// can decide whether all that holds it is masked: a collection may have
+    /// been registered with this in it, and a Vec of bytes is masked as one.
+    pub(crate) fn mask_part_json(&self, json: &str, is_items: bool) -> Option<String> {
+        let value = serde_json::from_str::<Val>(json).ok()?;
+        if is_items
+            && let Val::Vec(items) = &value
+            && (vec_as_bytes(items).is_some()
+                || items
+                    .iter()
+                    // An empty item isn't registered with the collection it's in.
+                    .all(|item| self.is_exact(item) || !holds_credential(item)))
+        {
+            return None;
+        }
+        let masked = self.mask_val(value);
+        // It's masked itself, or is read back as a Byte or Bytes.
+        if !matches!(masked, Val::Vec(_) | Val::Map(_)) {
+            return None;
+        }
+        serde_json::to_string(&masked).ok()
+    }
+
     /// Mask a stored JSON payload again: what it should now hold, if that
     /// differs from what it does.
     pub fn remask_json(&self, json: &str) -> Option<String> {

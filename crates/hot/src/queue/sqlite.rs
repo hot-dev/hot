@@ -127,6 +127,19 @@ const CLAIM_OLDEST_SQL: &str = concat!(
         lease_token, last_error",
 );
 
+/// Since when the longest waiting ready message has waited: a retry since its
+/// backoff ended. Bind the time twice. Reads one row of each of the indexes that
+/// [`oldest_ready_messages!`] reads.
+const LONGEST_WAIT_SQL: &str = "SELECT MIN(available_at_ms) FROM (\
+        SELECT * FROM (\
+            SELECT available_at_ms FROM queue_message \
+            WHERE state = 0 AND available_at_ms <= created_at_ms AND available_at_ms <= ? \
+            ORDER BY created_at_ms, message_id LIMIT 1) \
+        UNION ALL SELECT * FROM (\
+            SELECT available_at_ms FROM queue_message \
+            WHERE state = 0 AND available_at_ms > created_at_ms AND available_at_ms <= ? \
+            ORDER BY available_at_ms LIMIT 1))";
+
 fn duration_ms(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -2956,12 +2969,11 @@ impl SqliteQueueAdmin {
                         .await?;
                 // A retried message waits from when it became available again.
                 let now = now_ms();
-                let oldest_available_ms: Option<i64> = sqlx::query_scalar(
-                    "SELECT MIN(available_at_ms) FROM queue_message WHERE state = 0 AND available_at_ms <= ?",
-                )
-                .bind(now)
-                .fetch_one(&pool)
-                .await?;
+                let oldest_available_ms: Option<i64> = sqlx::query_scalar(LONGEST_WAIT_SQL)
+                    .bind(now)
+                    .bind(now)
+                    .fetch_one(&pool)
+                    .await?;
                 summary.push(QueueStatus {
                     name,
                     pending,
@@ -3524,6 +3536,52 @@ mod tests {
             .position(|(.., detail)| detail.contains("fresh_idx"))
             .unwrap();
         assert!(!plan[fresh + 1].3.contains("TEMP B-TREE"), "{plan:?}");
+    }
+
+    /// The longest wait is read without going through the backlog.
+    #[tokio::test]
+    async fn status_finds_the_longest_wait_through_the_partial_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = isolated_queue::<String>(temp.path(), "hot:status-plan");
+        seed_mixed_messages(&queue, 6).await;
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LONGEST_WAIT_SQL}"
+        )))
+        .fetch_all(queue.shared.pool())
+        .await
+        .unwrap();
+        let reads: Vec<&str> = plan
+            .iter()
+            .map(|(.., detail)| detail.as_str())
+            .filter(|detail| detail.contains("queue_message") || detail.contains("TEMP B-TREE"))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                "SEARCH queue_message USING INDEX queue_message_fresh_idx (state=?)",
+                "SEARCH queue_message USING COVERING INDEX queue_message_retry_idx \
+                 (state=? AND available_at_ms<?)",
+            ]
+        );
+
+        let now = now_ms();
+        let read = async |sql: &'static str, binds: usize| -> i64 {
+            let mut query = sqlx::query_scalar(sql);
+            for _ in 0..binds {
+                query = query.bind(now);
+            }
+            query.fetch_one(queue.shared.pool()).await.unwrap()
+        };
+        let first = read(
+            "SELECT MIN(available_at_ms) FROM queue_message \
+             WHERE state = 0 AND available_at_ms <= ?",
+            1,
+        )
+        .await;
+        // A row of the seed can be ready 1 ms before it was created, as after a
+        // clock was set back, and then counts from about when it was created.
+        let found = read(LONGEST_WAIT_SQL, 2).await;
+        assert!((first..=first + 1).contains(&found), "{found}, not {first}");
     }
 
     /// Expire a lease as if its holder stopped, keeping its delivery's mark.

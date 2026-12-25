@@ -181,18 +181,20 @@ async fn hot_path_statements_keep_their_plans_under_rls() -> Result<(), Box<dyn 
         "{store_plan}"
     );
     // A page of tasks filtered by status takes the newest of each status from
-    // that status's own range, sorted by the index. Any other index reads every
-    // task of the environment to find a few, or none, of a rare status.
+    // that status's own range, sorted by the index but for tied ones. Any other
+    // index reads every task of the environment to find a few, or none, of a
+    // rare status.
     let environment = ScopedPgPool::new(raw.clone()).with_scope(DatabaseScope::Environment {
         org_id: Uuid::new_v4(),
         env_id: Uuid::new_v4(),
     });
     let lines: Vec<String> = sqlx::query_scalar(
         "EXPLAIN SELECT page.* FROM task_status ts CROSS JOIN LATERAL (\
-         SELECT t.*, ts.name AS status FROM task t \
+         SELECT t.task_id, t.created_at FROM task t \
          WHERE t.env_id = $1 AND t.task_status_id = ts.task_status_id \
-         ORDER BY t.created_at DESC LIMIT $2) page \
-         WHERE ts.task_status_id IN (4, 6) ORDER BY page.created_at DESC LIMIT $2",
+         ORDER BY t.created_at DESC, t.task_id DESC LIMIT $2) page \
+         WHERE ts.task_status_id IN (4, 6) \
+         ORDER BY page.created_at DESC, page.task_id DESC LIMIT $2",
     )
     .bind(Uuid::new_v4())
     .bind(10_i64)
@@ -201,7 +203,8 @@ async fn hot_path_statements_keep_their_plans_under_rls() -> Result<(), Box<dyn 
     let task_plan = lines.join("\n");
     assert!(
         task_plan.contains("Index Scan using idx_task_env_status_created_at on task t")
-            && task_plan.matches("Sort Key").count() == 1,
+            && task_plan.contains("Presorted Key: t.created_at")
+            && task_plan.matches("Sort Key").count() == 2,
         "{task_plan}"
     );
     // Sign-in finds an account through its lowered address, a plain text

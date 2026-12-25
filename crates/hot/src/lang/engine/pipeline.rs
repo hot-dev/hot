@@ -47,13 +47,18 @@ impl SourceOverlays {
     /// The key a discovered path has in `files`. Discovery walks from a
     /// canonical root and follows no links to directories, so only a path
     /// that is itself a link names another file.
-    fn key(&self, path: &str) -> std::path::PathBuf {
+    fn key(path: &str) -> std::path::PathBuf {
         let path = std::path::Path::new(path);
         if std::fs::symlink_metadata(path).is_ok_and(|found| !found.file_type().is_symlink())
             && path.is_absolute()
         {
             return path.to_path_buf();
         }
+        Self::canonical_key(path)
+    }
+
+    /// The key any other path has, such as an extra file's.
+    fn canonical_key(path: &std::path::Path) -> std::path::PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| {
             if path.is_absolute() {
                 path.to_path_buf()
@@ -751,21 +756,21 @@ impl Engine {
         let mut keys: AHashMap<String, std::path::PathBuf> = AHashMap::new();
         for file in units.iter().flat_map(|u| u.files.iter()) {
             if !keys.contains_key(file) {
-                keys.insert(file.clone(), overlays.key(file));
+                keys.insert(file.clone(), SourceOverlays::key(file));
             }
         }
-        let extra: Vec<String> = {
+        let extra: Vec<(String, std::path::PathBuf)> = {
             let known: AHashSet<&std::path::PathBuf> = keys.values().collect();
             overlays
                 .extra_files
                 .iter()
-                .filter(|f| !known.contains(&overlays.key(&f.to_string_lossy())))
-                .map(|f| f.to_string_lossy().to_string())
+                .map(|file| (file, SourceOverlays::canonical_key(file)))
+                .filter(|(_, key)| !known.contains(key))
+                .map(|(file, key)| (file.to_string_lossy().to_string(), key))
                 .collect()
         };
-        for file in &extra {
-            keys.insert(file.clone(), overlays.key(file));
-        }
+        keys.extend(extra.iter().cloned());
+        let extra: Vec<String> = extra.into_iter().map(|(file, _)| file).collect();
         if let Some(first) = extra.first() {
             let dir = std::path::Path::new(first)
                 .parent()
@@ -3521,6 +3526,29 @@ fn (): Str { "unused" }
                 .is_some_and(|f| f.ends_with("lib.hot")),
             "{diagnostics:?}"
         );
+    }
+
+    /// An extra file is the project's own however its path is spelled.
+    #[cfg(unix)]
+    #[test]
+    fn an_extra_file_reached_through_a_link_is_not_read_twice() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        write_file(
+            project.join("src/lib.hot"),
+            "::lib ns\n\nhelper fn (x: Int): Int { x }\n",
+        );
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let overlays = SourceOverlays {
+            extra_files: vec![link.join("src/lib.hot")],
+            ..SourceOverlays::default()
+        };
+        let conf = crate::val::Val::map_empty();
+        let src_paths = vec![project.join("src").to_string_lossy().to_string()];
+        let sources =
+            Engine::read_check_sources(&src_paths, &[], Some(&conf), None, &overlays).ok();
+        assert_eq!(sources.unwrap().canonical_files().len(), 1);
     }
 
     /// What a check of `root`'s `src` and `test` with `buffers` open covers.

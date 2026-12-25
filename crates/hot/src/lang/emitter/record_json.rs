@@ -12,7 +12,8 @@
 //! [`record_json`] and [`RecordJson::masked`] return `None` for them.
 
 use super::postgres_safety::sanitize_json_for_jsonb;
-use crate::lang::masking::{MASK, MaskHints, MaskId, RecordMask};
+use crate::lang::bytecode::LambdaInfo;
+use crate::lang::masking::{MaskHints, MaskId, RecordMask, holds_credential};
 use crate::lang::runtime::limits;
 use crate::val::{HOT_BYTES_TYPE, ShapeIdentity, Val};
 use ahash::AHashMap;
@@ -239,14 +240,10 @@ impl RecordJson {
             return pass.clone();
         }
         let pass = self.pass(
-            |json| {
-                let json = mask.mask_read_json(json)?;
-                // A registered collection masks what holds it too, if that was
-                // registered with it. Only the whole value shows whether it was.
-                let is_masked = json[usize::from(self.0.items)..]
-                    .strip_prefix('"')
-                    .is_some_and(|text| text.starts_with(MASK));
-                (!is_masked).then_some(json)
+            |json| match self.0.height {
+                // Nothing holds a leaf.
+                0 => mask.mask_read_json(json),
+                _ => mask.mask_part_json(json, self.0.items),
             },
             |part| part.mask_pass(mask),
         );
@@ -528,7 +525,7 @@ impl Writer<'_> {
             Val::Str(text) if text.len() >= LARGE_LEAF_BYTES => return Err(Unshared::Value),
             Val::Bytes(bytes) if bytes.len() >= LARGE_LEAF_BYTES => return Err(Unshared::Value),
             Val::Box(_) => {
-                if value.check_record_shape("record").is_err() {
+                if !can_fit(value) {
                     return Err(Unshared::Value);
                 }
                 self.value(&value.to_hot_data_repr(), depth, false)?
@@ -624,7 +621,8 @@ impl Writer<'_> {
     }
 
     /// Write some of a Vec's items, sharing them if they're a full run of
-    /// collections.
+    /// collections, and not all empty: a run of those doesn't show whether the
+    /// Vec it's in was registered as a secret.
     fn items(&mut self, items: &[Val], depth: usize, share: bool) -> Result<usize, Unshared> {
         let key = (share && items.len() == RUN_ITEMS)
             .then(|| address_of_all(items))
@@ -645,7 +643,7 @@ impl Writer<'_> {
             }
             height = height.max(self.value(item, depth, share)?);
         }
-        let Some(key) = key else {
+        let Some(key) = key.filter(|_| items.iter().any(holds_credential)) else {
             return Ok(height);
         };
         let json = self.cut(&mark, height, true, true).ok_or(Unshared::Value)?;
@@ -653,6 +651,42 @@ impl Writer<'_> {
         self.kept.keep(key, identity, Some(json.clone()));
         self.part(json, depth)
     }
+}
+
+/// Whether what `value` holds, a closure's captures included, can be within
+/// [`MAX_BYTES`] and [`MAX_HEIGHT`]. Copies nothing, and stops once it can't.
+fn can_fit(value: &Val) -> bool {
+    let mut left = MAX_BYTES;
+    let mut pending = vec![(value, 0)];
+    while let Some((value, depth)) = pending.pop() {
+        // At the least, a digit or a pair of quotes or brackets, and a comma.
+        let (least, held) = match value {
+            Val::Str(text) => (2 + text.len(), 0),
+            Val::Bytes(bytes) => (2 + 2 * bytes.len(), 0),
+            Val::Vec(items) => (2, items.len()),
+            Val::Map(entries) => (2, 2 * entries.len()),
+            _ => (2, 0),
+        };
+        if depth > MAX_HEIGHT || least + 2 * held > left {
+            return false;
+        }
+        left -= least;
+        match value {
+            Val::Vec(items) => pending.extend(items.iter().map(|item| (item, depth + 1))),
+            Val::Map(entries) => pending.extend(
+                entries
+                    .iter()
+                    .flat_map(|(key, item)| [(key, depth + 1), (item, depth + 1)]),
+            ),
+            Val::Box(boxed) => {
+                if let Some(lambda) = boxed.as_any().downcast_ref::<LambdaInfo>() {
+                    pending.extend(lambda.closure_env.values().map(|held| (held, depth + 3)));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Where a collection is stored, which tells it from any other that exists.
@@ -676,7 +710,7 @@ fn address_of_all(items: &[Val]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lang::masking::SecretValues;
+    use crate::lang::masking::{MASK, SecretValues};
     use crate::val;
     use ahash::AHashSet;
 
@@ -852,6 +886,269 @@ mod tests {
         assert!(keeps_any());
         forget();
         assert!(!keeps_any());
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+
+        fn pick(&mut self, from: &[Val]) -> Val {
+            from[self.below(from.len())].clone()
+        }
+    }
+
+    /// Values that say nothing, and some too long to be written with the value
+    /// that holds them. With `bytes`, Maps that are read back as Bytes too.
+    fn small_values(bytes: bool) -> Vec<Val> {
+        let junk = "j".repeat(MIN_PART_BYTES);
+        let mut values = vec![
+            Val::Null,
+            Val::Bool(true),
+            Val::from(""),
+            Val::from("text"),
+            Val::from("a secret text"),
+            Val::from(junk.clone()),
+            Val::Int(112),
+            Val::Byte(9),
+            Val::bytes(vec![]),
+            Val::bytes(b"password=hunter2".to_vec()),
+            Val::vec(vec![]),
+            Val::map_empty(),
+            Val::vec(vec![Val::vec(vec![])]),
+            Val::vec(vec![Val::Null]),
+            val!({"id": 1}),
+            val!({"text": "a secret text"}),
+            val!({"text": junk.clone(), "id": 1}),
+            val!({"text": junk.clone(), "$type": "::app/State"}),
+            Val::vec(vec![Val::from(junk.clone())]),
+        ];
+        if bytes {
+            for (name, val) in [
+                (HOT_BYTES_TYPE, Val::vec(vec![])),
+                (HOT_BYTES_TYPE, Val::vec(vec![Val::Int(1), Val::Int(2)])),
+                ("::hot::type/Byte", Val::Int(9)),
+            ] {
+                values.push(val!({"$type": name, "$val": val.clone()}));
+                values.push(val!({"$type": name, "$val": val, "junk": junk.clone()}));
+            }
+        }
+        values
+    }
+
+    /// A credential, each byte of it a Map until it's read back.
+    fn bytes_as_maps(random: &mut Random) -> Val {
+        let text = format!("{}password=hunter2", "-".repeat(random.below(RUN_ITEMS)));
+        let byte = |byte: u8| val!({"$type": "::hot::type/Byte", "$val": i64::from(byte)});
+        Val::vec(text.bytes().map(byte).collect())
+    }
+
+    fn some_vec(random: &mut Random, pool: &[Val]) -> Val {
+        let length = match random.below(3) {
+            0 => random.below(4),
+            1 => RUN_ITEMS - 1 + random.below(4),
+            _ => 2 * RUN_ITEMS - 1 + random.below(4),
+        };
+        // Vecs of one kind of thing, of a few and of many.
+        let kinds: Vec<Val> = match random.below(4) {
+            0 => pool.to_vec(),
+            1 => vec![random.pick(pool)],
+            2 => vec![Val::map_empty(), Val::vec(vec![]), random.pick(pool)],
+            _ => (0..3).map(|_| random.pick(pool)).collect(),
+        };
+        let mut items: Vec<Val> = (0..length).map(|_| random.pick(&kinds)).collect();
+        if let Some(last) = items.last_mut() {
+            *last = random.pick(pool);
+        }
+        Val::vec(items)
+    }
+
+    fn some_map(random: &mut Random, pool: &[Val]) -> Val {
+        const KEYS: [&str; 6] = ["a", "b", "text", "password", "a secret text", "$type"];
+        let mut map = crate::val::ValIndexMap::default();
+        for _ in 0..random.below(5) {
+            let key = Val::from(KEYS[random.below(KEYS.len())]);
+            map.insert(key, random.pick(pool));
+        }
+        Val::map(map)
+    }
+
+    /// A collection of some of `pool`, small enough to compare many of.
+    fn some_value(random: &mut Random, pool: &[Val]) -> Val {
+        loop {
+            let value = match random.below(16) {
+                0..=7 => some_vec(random, pool),
+                8..=10 => some_map(random, pool),
+                11 => bytes_as_maps(random),
+                _ => {
+                    let last = pool[pool.len() - 1 - random.below(8)].clone();
+                    Val::vec(vec![random.pick(pool), last])
+                }
+            };
+            if crate::blob::estimate_val_size(&value) <= 10_000 {
+                return value;
+            }
+        }
+    }
+
+    /// Whatever is registered, and however a value is put together, it is
+    /// recorded as when all of it is written out, masked and read back.
+    #[test]
+    fn a_value_in_parts_is_masked_as_the_whole_is() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut in_parts, mut masked_in_parts, mut whole) = (0, 0, 0);
+        for set in 0..16 {
+            let mut pool = small_values(set % 4 == 3);
+            for _ in 0..40 {
+                let value = some_value(&mut random, &pool);
+                pool.push(value);
+            }
+            // What matches inside text is costly to prepare, so it's one short
+            // text. The collections match whole.
+            let secrets = SecretValues::default();
+            if set % 2 == 0 {
+                secrets.register(&Val::from("a secret text"));
+            }
+            for _ in 0..set / 4 {
+                secrets.register_exact(&random.pick(&pool));
+            }
+            let hashes = AHashSet::new();
+            let mask = RecordMask::new(&secrets, &hashes);
+            let run = Uuid::now_v7();
+            for _ in 0..150 {
+                let value = some_value(&mut random, &pool);
+                let written = serde_json::to_string(&value.to_record_repr()).unwrap();
+                let json = record_json(run, &value, random.below(2) == 0).unwrap();
+                assert_eq!(json.text(), written);
+                let Some(masked) = json.masked(&mask) else {
+                    whole += 1;
+                    continue;
+                };
+                let expected = mask.mask_json(&written).unwrap_or(written);
+                assert_eq!(masked.text(), expected);
+                let read = serde_json::from_str::<Val>(&expected).unwrap();
+                let (reread, _) = masked.reread().unwrap();
+                assert_eq!(reread.text(), serde_json::to_string(&read).unwrap());
+                if json.has_parts() {
+                    in_parts += 1;
+                    masked_in_parts += usize::from(expected.contains(MASK));
+                }
+            }
+        }
+        assert!(in_parts > 500, "{in_parts} values had parts");
+        assert!(
+            masked_in_parts > 100,
+            "{masked_in_parts} of them were masked"
+        );
+        assert!(whole > 50, "{whole} were left to be masked whole");
+    }
+
+    /// Most calls return one. It isn't masked again as a whole.
+    #[test]
+    fn a_leaf_is_masked_once() {
+        let secrets = SecretValues::default();
+        secrets.register(&Val::from("a secret text"));
+        let hashes = AHashSet::new();
+        let mask = RecordMask::new(&secrets, &hashes);
+        for (value, expected) in [
+            (Val::from("holds a secret text"), r#""holds <secret>""#),
+            (Val::from("text"), r#""text""#),
+            (Val::Int(7), "7"),
+        ] {
+            let json = record_json(Uuid::now_v7(), &value, false).unwrap();
+            assert_eq!(json.masked(&mask).unwrap().text(), expected);
+        }
+    }
+
+    /// A long Vec's items are masked some at a time, and what they are can
+    /// still mean that the whole Vec is masked.
+    #[test]
+    fn a_long_vec_that_is_a_secret_is_masked_whole() {
+        let row = |id: i64| val!({"id": id});
+        let empty = Val::map_empty;
+        let rows = |count: usize| (0..count as i64).map(row);
+        let mixed = std::iter::once(empty()).chain(rows(RUN_ITEMS)).collect();
+        let empty_first = std::iter::repeat_n(empty(), RUN_ITEMS)
+            .chain(rows(1))
+            .collect();
+        let hashes = AHashSet::new();
+        for (name, items) in [("one empty", mixed), ("all empty", empty_first)] {
+            let secret = Val::vec(items);
+            let secrets = SecretValues::default();
+            secrets.register(&secret);
+            let mask = RecordMask::new(&secrets, &hashes);
+            let args = Val::vec(vec![secret, Val::from("beside")]);
+            let json = record_json(Uuid::now_v7(), &args, true).unwrap();
+            let masked = json.masked(&mask).map(|json| json.text().into_owned());
+            let masked = masked.or_else(|| mask.mask_json(&json.text()));
+            assert_eq!(masked.unwrap(), r#"["<secret>","beside"]"#, "{name}");
+        }
+
+        // `password=` is before the 32nd byte and what it's for after it.
+        let byte = |byte: u8| val!({"$type": "::hot::type/Byte", "$val": i64::from(byte)});
+        let text = format!("{}password=hunter2", "-".repeat(RUN_ITEMS - 9));
+        let bytes = Val::vec(text.bytes().map(byte).collect());
+        let secrets = SecretValues::default();
+        secrets.register(&Val::from("another secret"));
+        let mask = RecordMask::new(&secrets, &hashes);
+        let json = record_json(Uuid::now_v7(), &Val::vec(vec![bytes]), true).unwrap();
+        let masked = json.masked(&mask).map(|json| json.text().into_owned());
+        let masked = masked.or_else(|| mask.mask_json(&json.text()));
+        assert_eq!(masked.unwrap(), r#"["<secret>"]"#);
+    }
+
+    /// What a closure holds is copied to write it, so not when it's too large.
+    #[test]
+    fn a_closure_that_holds_too_much_is_not_copied() {
+        use crate::lang::bytecode::LambdaParts;
+
+        static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+        struct Handle;
+        impl std::fmt::Display for Handle {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                WRITTEN.fetch_add(1, Ordering::Relaxed);
+                f.write_str("handle")
+            }
+        }
+        let closure = |held: Val| {
+            let handle = Val::Box(Box::new(Handle));
+            let held = [("handle", handle), ("held", held)];
+            let held = held.map(|(name, value)| (name.to_string(), value));
+            Val::Box(Box::new(LambdaInfo::from(LambdaParts {
+                parameters: vec!["x".to_string()],
+                instructions: vec![],
+                register_count: 1,
+                moves: Vec::new(),
+                capture_vars: held.iter().map(|(name, _)| name.clone()).collect(),
+                closure_env: held.into_iter().collect(),
+                defining_namespace: "::app".to_string(),
+                is_lazy_param: false,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            })))
+        };
+        let run = Uuid::now_v7();
+        let rows = |count: usize| Val::vec(vec![Val::vec(vec![Val::Int(1); 1_000]); count]);
+
+        let small = Val::vec(vec![closure(rows(10))]);
+        let json = record_json(run, &small, true).unwrap();
+        assert_eq!(
+            json.text(),
+            serde_json::to_string(&small.to_record_repr()).unwrap()
+        );
+        assert!(WRITTEN.swap(0, Ordering::Relaxed) > 0);
+
+        let large = Val::vec(vec![closure(rows(1_100))]);
+        assert!(record_json(run, &large, true).is_none());
+        assert_eq!(WRITTEN.load(Ordering::Relaxed), 0);
     }
 
     #[test]

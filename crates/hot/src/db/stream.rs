@@ -162,8 +162,8 @@ const SUMMARIES_SQLITE: &str = r#"
         WHERE r.stream_id IN (SELECT stream_id FROM page_streams)
         GROUP BY r.stream_id, p.project_id
     ) p ON p.stream_id = s.stream_id
-    GROUP BY s.stream_id, s.env_id, s.started_at, s.last_activity_at, s.total_runs, s.total_events, s.created_at
-    ORDER BY s.created_at DESC, s.seq DESC
+    GROUP BY s.stream_id, s.env_id, s.started_at, s.last_activity_at, s.total_runs, s.total_events
+    ORDER BY s.started_at DESC, s.seq DESC
 "#;
 
 /// Whether the project bound right after this ran in the stream `s`.
@@ -610,7 +610,7 @@ impl Stream {
                     r#"
                     SELECT * FROM stream
                     WHERE env_id = ?
-                    ORDER BY created_at DESC, rowid DESC
+                    ORDER BY started_at DESC, rowid DESC
                     LIMIT ? OFFSET ?
                     "#,
                 )
@@ -790,7 +790,7 @@ impl StreamSummary {
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let since = if time_range_cutoff.is_some() {
-                    format!(" AND {}", since_clause("s.created_at"))
+                    format!(" AND {}", since_clause("s.started_at"))
                 } else {
                     String::new()
                 };
@@ -823,9 +823,9 @@ impl StreamSummary {
                     query.push_str(" AND LOWER(HEX(s.stream_id)) LIKE ?");
                 }
 
-                // `created_at` has whole seconds here. The rowid settles ties, so
+                // `started_at` has whole seconds here. The rowid settles ties, so
                 // that both ways to read a page put them in the same order.
-                query.push_str(" ORDER BY s.created_at DESC, s.rowid DESC LIMIT ? OFFSET ?)");
+                query.push_str(" ORDER BY s.started_at DESC, s.rowid DESC LIMIT ? OFFSET ?)");
 
                 query.push_str(SUMMARIES_SQLITE);
 
@@ -963,7 +963,7 @@ impl StreamSummary {
 
                 if time_range_cutoff.is_some() {
                     query.push_str(" AND ");
-                    query.push_str(&since_clause("s.created_at"));
+                    query.push_str(&since_clause("s.started_at"));
                 }
 
                 if let Some(search) = &id_search

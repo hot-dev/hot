@@ -15730,6 +15730,10 @@ impl VirtualMachine {
                                     var_name_for_label, panic
                                 ));
                             }
+                            // The panic may have left this thread's own state
+                            // half-changed. The flow fails now, so branches
+                            // that no other worker takes need not run.
+                            break;
                         }
                     }
                 });
@@ -16254,7 +16258,7 @@ impl VirtualMachine {
                 match property.parse::<usize>() {
                     Ok(index) => {
                         let vec = crate::val::make_mut(vec);
-                        Self::set_vector_index(vec, index, new_value)
+                        Self::set_vector_index(vec.to_mut(), index, new_value)
                     }
                     Err(_) => Err(VmError::runtime(format!(
                         "Cannot set property '{}' on vector - property must be a valid index",
@@ -16358,10 +16362,8 @@ impl VirtualMachine {
                     let index = usize::try_from(*index).map_err(|_| {
                         VmError::runtime(format!("Vector index {} is too large to address", index))
                     })?;
-                    {
-                        let vec = crate::val::make_mut(vec);
-                        Self::set_vector_index(vec, index, new_value)
-                    }
+                    let vec = crate::val::make_mut(vec);
+                    Self::set_vector_index(vec.to_mut(), index, new_value)
                 }
                 other => Err(VmError::runtime(format!(
                     "Vector index must be an integer, got {:?}",
