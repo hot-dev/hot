@@ -11914,6 +11914,110 @@ caller(true)"#;
         interpreted
     }
 
+    // The interpreter gave an Err and went on, where compiled code halted.
+    #[test]
+    fn calling_an_enum_by_its_name_halts_in_every_mode() {
+        for call in [
+            "::hot::type/Result(v)",
+            "add(1, ::hot::type/Result(v))",
+            "[::hot::type/Result(v), 1]",
+        ] {
+            let source = format!("::t ns\nf fn (v: Any): Any {{ {call} }}\nf(1)");
+            let err = same_in_every_jit_mode(&source).expect_err("an enum can't be called");
+            assert!(err.contains("'::hot::type/Result' is an enum"), "{call}: {err}");
+        }
+    }
+
+    // Compiled code keeps its locals out of the VM's scopes, where
+    // `meta/get` looks for the one it is given.
+    #[test]
+    fn meta_of_a_local_reads_the_same_in_every_mode() {
+        let source = r#"::t ns
+noted fn (): Any { v meta {doc: "a note"} 5 ::hot::meta/get(v) }
+plain fn (): Any { v 5 ::hot::meta/get(v) }
+param fn (v: Int): Any { ::hot::meta/get(v) }
+later fn (): Any { v meta ["x"] 5 first(map([1], (i) { ::hot::meta/get(v) })) }
+own fn (): Any { first(map([1], (i) { w meta ["y"] i ::hot::meta/get(w) })) }
+all fn (): Vec { [noted(), plain().type, param(7).name, later(), own()] }
+first(map(range(3), (i) { all() }))
+"#;
+        assert_eq!(
+            same_in_every_jit_mode(source),
+            Ok(val!([{"doc": "a note"}, "Int", "v", ["x"], ["y"]]))
+        );
+    }
+
+    // Compiled code took a Dec overflow for impossible, so its Err was given
+    // back by the function that computed it, or passed to the next, rather
+    // than halting where it was used.
+    #[test]
+    fn a_dec_overflow_is_used_the_same_in_every_mode() {
+        let run = |body: &str| {
+            same_in_every_jit_mode(&format!(
+                r#"::t ns
+grow fn (n: Int): Dec {{ reduce(range(n), (a, i) {{ mul(a, a) }}, 2.0) }}
+square fn (p: Dec): Dec {{ mul(p, p) }}
+more fn (p: Dec): Dec {{ add(p, 1.5) }}
+after fn (p: Dec): Dec {{ more(mul(p, p)) }}
+deep fn (k: Int, p: Dec): Dec {{ v deep(sub(k, 1), mul(p, p)) 1.5 }}
+f fn (p: Dec): Any {{ {body} }}
+big grow(16)
+fits map(range(3), (i) {{ f(2.0) }})
+f(big)
+"#
+            ))
+        };
+        for halts in [
+            "more(mul(p, p))",
+            "v more(mul(p, p)) 1.5",
+            "v more(square(p)) 1.5",
+            "v after(p) 1.5",
+            "[after(p)]",
+            "is-err(after(p))",
+            "add(after(p), 1)",
+            "v add(mul(p, p), 1.0) 1.5",
+            "add(mul(p, p), mul(2, 3))",
+        ] {
+            let err = run(halts).expect_err("the overflow's Err is consumed");
+            assert!(err.contains("Decimal overflow"), "{halts}: {err}");
+        }
+        for kept in ["is-err(mul(p, p))", "is-err(square(p))", "v mul(p, p) is-err(v)"] {
+            assert_eq!(run(kept), Ok(val!(true)), "{kept}");
+        }
+        // Which of two overflows halts shows in the message.
+        let ints_first = r#"::t ns
+f fn (n: Int, p: Dec): Any { add(mul(n, n), mul(p, p)) }
+fits map(range(3), (i) { f(2, 2.0) })
+f(9000000000000000000, reduce(range(16), (a, i) { mul(a, a) }, 2.0))
+"#;
+        let err = same_in_every_jit_mode(ints_first).expect_err("the first Err halts");
+        assert!(err.contains("Integer overflow"), "{err}");
+    }
+
+    #[test]
+    fn a_function_is_found_at_its_own_source() {
+        let source = r#"::t ns
+split fn (x: Any): Any { x }
+
+  aside fn (): Int { 1 }
+at fn (s: Any): Vec { [s.line, s.column] }
+[
+    at(source(split)), at(source("::t/aside")), at(source("aside")),
+    at(source(aside)), at(source("::t/none")), at(source("no-such-name")),
+    source(::hot::str/split).line, source("::t/split").line,
+]
+"#;
+        let value = compile_and_run_with_std_ast(source).expect("the program runs");
+        let Val::Vec(found) = &value else { panic!("{value:?}") };
+        assert_eq!(found[0], val!([2, 1]));
+        assert_eq!(found[1], val!([4, 3]));
+        assert_eq!(found[1], found[2]);
+        assert_eq!(found[1], found[3]);
+        assert_eq!(found[4], val!([(Val::Null), (Val::Null)]));
+        assert_eq!(found[4], found[5]);
+        assert_ne!(found[6], found[7]);
+    }
+
     // Compiled `add` and the like refused a numeric newtype's value, which
     // hot-std's function unwraps at its parameter, and reported the native's
     // refusal rather than the sum.
@@ -13263,7 +13367,7 @@ mod parallel_failure_tests {
                         scope.spawn(move || {
                             let won = state.set(failure(format!("branch {i}")));
                             // Whoever sees the failure finds its record.
-                            assert!(state.has_failed() && state.get().is_some());
+                            assert!(state.is_set() && state.get().is_some());
                             won.then(|| format!("branch {i}"))
                         })
                     })
@@ -13275,7 +13379,7 @@ mod parallel_failure_tests {
             });
             assert_eq!(first, [state.get().unwrap().msg]);
             state.reset();
-            assert!(!state.has_failed() && state.get().is_none());
+            assert!(!state.is_set() && state.get().is_none());
         }
     }
 }

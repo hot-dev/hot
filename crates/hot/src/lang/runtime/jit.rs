@@ -2325,12 +2325,16 @@ fn only_computes(
     })
 }
 
+/// The function that gives a variable's metadata.
+const META_GET: &str = "::hot::meta/get";
+
 /// Whether this function, or a lambda it creates, calls a function that reads
 /// one of its locals by name. A local function such as hot-ai's `item-text`
 /// in `fit` does: called directly, it finds the values it captured in its
 /// caller's scope, and compiled code doesn't keep its locals in the VM. So
 /// does one this body holds by reference: a call through the reference
-/// reads the same frame.
+/// reads the same frame. `::hot::meta/get` reads the local it is given by
+/// name, and the meta written on it.
 fn calls_read_caller_locals(
     program: &BytecodeProgram,
     function_id: FunctionId,
@@ -2366,6 +2370,11 @@ fn calls_read_caller_locals(
         }
         for inst in body {
             match inst {
+                Instruction::LoadConst { constant, .. }
+                    if constant_string(program, *constant).is_ok_and(|name| name == META_GET) =>
+                {
+                    return true;
+                }
                 Instruction::LoadConst { constant, .. } => {
                     if let Some(Constant::Val(Val::Box(boxed))) =
                         program.constants.get(*constant as usize)
@@ -2383,7 +2392,7 @@ fn calls_read_caller_locals(
                     let Some(callee) = program.functions.get(*callee_id as usize) else {
                         continue;
                     };
-                    if reads_locals(callee) {
+                    if callee.name == META_GET || reads_locals(callee) {
                         return true;
                     }
                 }
@@ -2393,6 +2402,9 @@ fn calls_read_caller_locals(
                     let Ok(name) = constant_string(program, *function_name) else {
                         continue;
                     };
+                    if name == META_GET {
+                        return true;
+                    }
                     if crate::lang::compiler::local_names::is_local_name(name)
                         && program.functions.iter().enumerate().any(|(id, callee)| {
                             id != function_id as usize
@@ -11818,6 +11830,16 @@ impl<'a> EmitCtx<'a> {
     }
 }
 
+/// How many iterations of a tail loop pass between two checks for a
+/// cancellation.
+const CANCEL_POLL_INTERVAL: i64 = 1023;
+
+/// The iteration after which a call's tail loop first checks. A function
+/// that loops and calls itself can run many short loops, none as long as the
+/// interval, at depths where its calls don't check either; so each call that
+/// loops at all checks once.
+const FIRST_CANCEL_POLL: i64 = 1;
+
 #[allow(clippy::too_many_arguments)]
 fn build_supported_body(
     builder: &mut FunctionBuilder<'_>,
@@ -12021,10 +12043,10 @@ fn build_supported_body(
     let cancel_budget = builder.declare_var(types::I32);
     // VM entry samples ordinary calls. Tail loops count their iterations in
     // this local counter, and direct self-calls, which bypass the VM's
-    // dispatch, sample by depth (see `emit_self_call_cancel_poll`). A frame
-    // starts with a full budget, so a recursive call makes no helper call
-    // on entry: polling on every entry cost a third of a recursive call.
-    let initial_budget = builder.ins().iconst(types::I32, 1023);
+    // dispatch, sample by depth (see `emit_self_call_cancel_poll`). A
+    // recursive call makes no helper call on entry: polling on every entry
+    // cost a third of a recursive call.
+    let initial_budget = builder.ins().iconst(types::I32, FIRST_CANCEL_POLL);
     builder.def_var(cancel_budget, initial_budget);
     // Where each run of the body starts: the call's, and one per iteration of
     // a self tail call's loop.
@@ -12075,7 +12097,7 @@ fn build_supported_body(
             builder.ins().brif(due, poll, &[], resume, &[]);
             builder.switch_to_block(poll);
             builder.seal_block(poll);
-            let reset = builder.ins().iconst(types::I32, 1023);
+            let reset = builder.ins().iconst(types::I32, CANCEL_POLL_INTERVAL);
             builder.def_var(cancel_budget, reset);
             let call = builder.ins().call(ctx.helper_refs.poll_cancel, &[]);
             let result = builder.inst_results(call)[0];
@@ -14382,9 +14404,9 @@ fn int_arithmetic_chain(
     Ok((RawKind::OwnedVal, builder.use_var(var), exits))
 }
 
-/// `add`, `sub` or `mul`. Two Ints give an Int unless the result is kept
-/// (`err_use`), where an overflow's Err has to be a value; an owned operand
-/// gives an owned result; otherwise a Dec.
+/// `add`, `sub` or `mul`. Two Ints give an Int, and a Dec with either a Dec,
+/// unless the result is kept (`err_use`), where an overflow's Err has to be a
+/// value; an owned operand gives an owned result.
 #[allow(clippy::too_many_arguments)]
 fn numeric_binop(
     builder: &mut FunctionBuilder<'_>,
@@ -14440,7 +14462,11 @@ fn numeric_binop(
         builder.seal_block(cont_block);
         return Ok((RawKind::Int, value, exits));
     }
-    if ints || left_kind == RawKind::OwnedVal || right_kind == RawKind::OwnedVal {
+    if ints
+        || err_use == NumericErrUse::Kept
+        || left_kind == RawKind::OwnedVal
+        || right_kind == RawKind::OwnedVal
+    {
         return owned_numeric_binop(
             builder,
             helper_refs,
@@ -14452,7 +14478,6 @@ fn numeric_binop(
             right,
         );
     }
-    // Adding, subtracting or multiplying Decs can't fail.
     dec_numeric_binop(
         builder,
         ptr_ty,
@@ -14463,7 +14488,7 @@ fn numeric_binop(
         register_kinds,
         left,
         right,
-        NumericErrUse::Returned,
+        err_use,
     )
 }
 
@@ -15061,10 +15086,10 @@ fn compile_thunk_inline(
     let cancel_budget = builder.declare_var(types::I32);
     // VM entry samples ordinary calls. Tail loops count their iterations in
     // this local counter, and direct self-calls, which bypass the VM's
-    // dispatch, sample by depth (see `emit_self_call_cancel_poll`). A frame
-    // starts with a full budget, so a recursive call makes no helper call
-    // on entry: polling on every entry cost a third of a recursive call.
-    let initial_budget = builder.ins().iconst(types::I32, 1023);
+    // dispatch, sample by depth (see `emit_self_call_cancel_poll`). A
+    // recursive call makes no helper call on entry: polling on every entry
+    // cost a third of a recursive call.
+    let initial_budget = builder.ins().iconst(types::I32, FIRST_CANCEL_POLL);
     builder.def_var(cancel_budget, initial_budget);
     builder.ins().jump(ctx.blocks[0], &[]);
 
@@ -15085,7 +15110,7 @@ fn compile_thunk_inline(
             builder.ins().brif(due, poll, &[], resume, &[]);
             builder.switch_to_block(poll);
             builder.seal_block(poll);
-            let reset = builder.ins().iconst(types::I32, 1023);
+            let reset = builder.ins().iconst(types::I32, CANCEL_POLL_INTERVAL);
             builder.def_var(cancel_budget, reset);
             let call = builder.ins().call(ctx.helper_refs.poll_cancel, &[]);
             let result = builder.inst_results(call)[0];

@@ -252,6 +252,56 @@ fn cancellation_exits_jitted_non_tail_recursion() {
     thread.join().unwrap();
 }
 
+// Each call loops fewer times than a tail loop's checks are apart, and the
+// calls three and more levels down are made from depths that don't check
+// either, so nothing between two calls of the outermost one noticed.
+#[test]
+fn cancellation_exits_jitted_recursion_with_short_tail_loops() {
+    let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = token.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .stack_size(VM_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let source = r#"::t ns
+nest fn cond (d: Int, n: Int, turns: Int, acc: Int): Int {
+    lt(n, 1) => { acc }
+    lt(d, 1) => { nest(d, sub(n, 1), turns, mod(add(mul(acc, 3), 1), 1000003)) }
+    => { nest(d, sub(n, 1), turns, nest(sub(d, 1), turns, turns, acc)) }
+}
+"#;
+            let mut vm = source_vm(source, val!({"mode": "enabled", "threshold": 1}));
+            let args = |depth: i64, turns: i64| {
+                [
+                    Val::Int(depth),
+                    Val::Int(turns),
+                    Val::Int(turns),
+                    Val::Int(1),
+                ]
+            };
+            call(&mut vm, "::t/nest", &args(2, 2)).unwrap();
+            assert!(vm.jit_has_compiled_function(function_id(&vm, "::t/nest")));
+            vm.set_external_cancel(token);
+            ready_tx.send(()).unwrap();
+            done_tx
+                .send(call(&mut vm, "::t/nest", &args(6, 1000)))
+                .unwrap();
+        })
+        .unwrap();
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = done_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("nested short loops must observe cancellation")
+        .unwrap_err();
+    assert!(error.contains("Execution cancelled"), "{error}");
+    thread.join().unwrap();
+}
+
 const DEPTH_SOURCE: &str = r#"
 ::t ns
 

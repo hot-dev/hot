@@ -207,16 +207,69 @@ pub fn exit(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> 
 
         if exit_code == 0 {
             return HotResult::Ok(Val::Null);
-        } else {
-            return fail(
-                vm,
-                &[
-                    Val::from(format!("Process exited with code {}", exit_code)),
-                    crate::val!({"exit_code": exit_code}),
-                ],
-            );
         }
+        return fail_with_exit_code(vm, exit_code);
     }
 
+    record_exit(vm, exit_code);
     std::process::exit(exit_code);
+}
+
+/// `fail` for an exit with a code other than 0.
+fn fail_with_exit_code(
+    vm: &mut crate::lang::runtime::vm::VirtualMachine,
+    exit_code: i32,
+) -> HotResult<Val> {
+    fail(
+        vm,
+        &[
+            Val::from(format!("Process exited with code {exit_code}")),
+            crate::val!({"exit_code": exit_code}),
+        ],
+    )
+}
+
+/// How long an exit waits for the run's records to be written.
+const EXIT_RECORD_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Record the run's end, and write out what it has emitted and published:
+/// the process is about to end, wherever in the run this was called.
+fn record_exit(vm: &mut crate::lang::runtime::vm::VirtualMachine, exit_code: i32) {
+    use crate::lang::emitter::EngineEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Branches of a `parallel` may exit at once. The first ends the process
+    // when its records are written, which another's exit would cut short.
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if EXITING.swap(true, Ordering::SeqCst) {
+        std::thread::sleep(2 * EXIT_RECORD_BOUND);
+        return;
+    }
+    let failure = (exit_code != 0).then(|| match fail_with_exit_code(vm, exit_code) {
+        HotResult::Ok(failure) | HotResult::Err(failure) => failure,
+    });
+    let emitter = vm.get_emitter().clone();
+    let publisher = vm.get_event_publisher().clone();
+    if let (Some(emitter), Some(context)) = (&emitter, vm.get_execution_context()) {
+        emitter.emit(match failure {
+            Some(failure) => EngineEvent::run_fail(context, failure),
+            None => EngineEvent::run_stop(context, Val::Null),
+        });
+    }
+    if emitter.is_none() && publisher.is_none() {
+        return;
+    }
+    let written = crate::lang::hot::native_io::block_on_release(EXIT_RECORD_BOUND, async {
+        if let Some(emitter) = &emitter {
+            emitter.shutdown().await?;
+        }
+        match &publisher {
+            Some(publisher) => publisher.shutdown().await,
+            None => Ok(()),
+        }
+    });
+    match written {
+        Some(Ok(())) => {}
+        Some(Err(error)) => tracing::error!("Could not record the run's end: {error}"),
+        None => tracing::error!("Could not record the run's end before exiting"),
+    }
 }

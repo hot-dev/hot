@@ -320,52 +320,64 @@ impl FailureState {
 /// an argument count when it has no other (see `Vm::local_dispatch`).
 type LocalDispatch = (Arc<str>, Option<(FunctionId, usize)>);
 
-/// The failure a VM recorded. `failed` says that `failure` holds one, so
-/// both change under `failure`'s lock.
-#[derive(Debug, Default)]
-pub struct VmFailureState {
-    failed: AtomicBool,
-    failure: RwLock<Option<FailureState>>,
+/// A halt a VM recorded: its failure, or its cancellation. `is_recorded` says
+/// that `halt` holds one, so both change under `halt`'s lock.
+#[derive(Debug)]
+pub struct VmHaltState<T> {
+    is_recorded: AtomicBool,
+    halt: RwLock<Option<T>>,
     /// For a branch of a `parallel` flow, the state of the VM that runs the
-    /// flow. A failure there is the branch's too, but not the branch's to
-    /// clear.
-    flow: Option<Arc<VmFailureState>>,
+    /// flow. A halt there is the branch's too, but not the branch's to clear.
+    flow: Option<Arc<VmHaltState<T>>>,
 }
 
-impl VmFailureState {
+pub type VmFailureState = VmHaltState<FailureState>;
+pub type VmCancellationState = VmHaltState<CancellationState>;
+
+impl<T> Default for VmHaltState<T> {
+    fn default() -> Self {
+        Self {
+            is_recorded: AtomicBool::new(false),
+            halt: RwLock::new(None),
+            flow: None,
+        }
+    }
+}
+
+impl<T: Clone> VmHaltState<T> {
     /// The state of one branch of a flow that a VM with the state `flow` runs.
-    fn of_branch(flow: &Arc<VmFailureState>) -> Arc<Self> {
+    fn of_branch(flow: &Arc<Self>) -> Arc<Self> {
         Arc::new(Self {
             flow: Some(Arc::clone(flow)),
             ..Self::default()
         })
     }
 
-    /// Record `failure`, and return true, unless one is recorded: the first
-    /// one wins.
-    pub(crate) fn set(&self, failure: FailureState) -> bool {
-        let mut recorded = self.failure.write().unwrap_or_else(|e| e.into_inner());
+    /// Record `halt`, and return true, unless one is recorded: the first one
+    /// wins.
+    pub(crate) fn set(&self, halt: T) -> bool {
+        let mut recorded = self.halt.write().unwrap_or_else(|e| e.into_inner());
         if recorded.is_some() {
             return false;
         }
-        *recorded = Some(failure);
-        self.failed.store(true, Ordering::Release);
+        *recorded = Some(halt);
+        self.is_recorded.store(true, Ordering::Release);
         true
     }
 
-    /// Clear this state's own failure, and no flow's.
+    /// Clear this state's own halt, and no flow's.
     pub(crate) fn reset(&self) {
-        let mut recorded = self.failure.write().unwrap_or_else(|e| e.into_inner());
-        self.failed.store(false, Ordering::Release);
+        let mut recorded = self.halt.write().unwrap_or_else(|e| e.into_inner());
+        self.is_recorded.store(false, Ordering::Release);
         *recorded = None;
     }
 
-    /// Whether this VM has failed, or a flow it runs a branch of.
+    /// Whether this VM has halted so, or a flow it runs a branch of.
     #[inline]
-    pub(crate) fn has_failed(&self) -> bool {
+    pub(crate) fn is_set(&self) -> bool {
         let mut state = self;
         loop {
-            if state.failed.load(Ordering::Acquire) {
+            if state.is_recorded.load(Ordering::Acquire) {
                 return true;
             }
             match &state.flow {
@@ -375,31 +387,33 @@ impl VmFailureState {
         }
     }
 
-    /// The failure [`Self::has_failed`] tells of, this state's own first.
-    pub(crate) fn get(&self) -> Option<FailureState> {
+    /// Whether a flow this VM runs a branch of has halted so.
+    fn is_set_by_flow(&self) -> bool {
+        self.flow.as_ref().is_some_and(|flow| flow.is_set())
+    }
+
+    /// The halt [`Self::is_set`] tells of, this state's own first.
+    pub(crate) fn get(&self) -> Option<T> {
         let mut state = self;
         loop {
-            if let Some(failure) = state.own() {
-                return Some(failure);
+            if let Some(halt) = state.own() {
+                return Some(halt);
             }
             state = state.flow.as_deref()?;
         }
     }
 
-    fn own(&self) -> Option<FailureState> {
-        if !self.failed.load(Ordering::Acquire) {
+    fn own(&self) -> Option<T> {
+        if !self.is_recorded.load(Ordering::Acquire) {
             return None;
         }
-        self.failure
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.halt.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Make the failure a branch ended with its flow's.
+    /// Make the halt a branch ended with its flow's.
     fn publish(&self) {
-        if let (Some(flow), Some(failure)) = (&self.flow, self.own()) {
-            flow.set(failure);
+        if let (Some(flow), Some(halt)) = (&self.flow, self.own()) {
+            flow.set(halt);
         }
     }
 }
@@ -446,13 +460,6 @@ pub(crate) struct VmHostContext {
     meta_calls_read: Arc<AtomicBool>,
     run_row_memo: Arc<crate::db::run::RunRowMemo>,
     zip_directories: Arc<crate::lang::hot::zip::Directories>,
-}
-
-/// Thread-safe cancellation state holder
-#[derive(Debug)]
-pub struct VmCancellationState {
-    pub cancelled: AtomicBool,
-    pub cancellation: RwLock<Option<CancellationState>>,
 }
 
 /// Virtual machine execution error
@@ -2165,10 +2172,7 @@ impl VirtualMachine {
             stored_locals: std::cell::RefCell::new((0, AHashMap::new())),
             local_dispatch: (0, AHashMap::new()),
             failure_state: Arc::default(),
-            cancellation_state: Arc::new(VmCancellationState {
-                cancelled: AtomicBool::new(false),
-                cancellation: RwLock::new(None),
-            }),
+            cancellation_state: Arc::default(),
             stream_publisher: None,
             task_queue: None,
             task_receiver: None,
@@ -9839,6 +9843,15 @@ impl VirtualMachine {
             {
                 Arc::from(function_ref.name.as_str())
             }
+            // An enum, called to make a value: by its name, as compiled code
+            // calls it.
+            Val::Box(boxed_val)
+                if let Some(type_ref) = boxed_val
+                    .as_any()
+                    .downcast_ref::<crate::lang::refs::TypeRef>() =>
+            {
+                Arc::from(type_ref.name.as_str())
+            }
             _ => {
                 // Not a function: neither a name nor a dispatch function, so
                 // the depth taken above is given back.
@@ -10658,8 +10671,13 @@ impl VirtualMachine {
                     }
                 }
 
-                // 3) Fallback: stringify and attempt resolution (legacy behavior)
-                let function_name = boxed.to_string();
+                // 3) Fallback: an enum by its name; anything else by what it
+                // prints as (legacy behavior)
+                let function_name =
+                    match boxed.as_any().downcast_ref::<crate::lang::refs::TypeRef>() {
+                        Some(type_ref) => type_ref.name.clone(),
+                        None => boxed.to_string(),
+                    };
                 tracing::trace!(
                     "VM: Calling boxed value via stringified reference: {}",
                     function_name
@@ -15432,6 +15450,7 @@ impl VirtualMachine {
             .collect();
 
         let shared_failure_state = Arc::clone(&self.failure_state);
+        let shared_cancellation_state = Arc::clone(&self.cancellation_state);
         let host_context = Arc::new(self.host_context_snapshot());
         // Resource authority lives on the executing thread, not on the VM.
         // Snapshot the effective registry (including an empty bundle registry)
@@ -15588,6 +15607,7 @@ impl VirtualMachine {
                 let results_clone = results_mutex.clone();
                 let error_clone = error_mutex.clone();
                 let failure_state_worker = shared_failure_state.clone();
+                let cancellation_state_worker = shared_cancellation_state.clone();
                 let tokio_handle_clone = tokio_handle.clone();
                 let run_slot = crate::run_slots::current_run_slot();
                 let blocking_pool = crate::lang::hot::native_io::blocking_pool();
@@ -15616,9 +15636,10 @@ impl VirtualMachine {
                     );
 
                     loop {
-                        // Stop claiming new work once any branch has failed so
-                        // the remaining thunks at this level are not started.
-                        if failure_state_worker.has_failed() {
+                        // Stop claiming new work once any branch has failed or
+                        // cancelled, so the remaining thunks at this level are
+                        // not started.
+                        if failure_state_worker.is_set() || cancellation_state_worker.is_set() {
                             break;
                         }
 
@@ -15630,6 +15651,8 @@ impl VirtualMachine {
                         // A halt is this branch's own until the branch ends
                         // with it: what one branch contains, no other sees.
                         let branch_failure_state = VmFailureState::of_branch(&failure_state_worker);
+                        let branch_cancellation_state =
+                            VmCancellationState::of_branch(&cancellation_state_worker);
                         let var_name_for_label = var_name.clone();
                         // Wrap user-code execution in run_user_code so a panic
                         // from user-supplied Hot code becomes a structured
@@ -15649,6 +15672,7 @@ impl VirtualMachine {
                             let mut task_vm = fork.vm();
 
                             task_vm.failure_state = Arc::clone(&branch_failure_state);
+                            task_vm.cancellation_state = Arc::clone(&branch_cancellation_state);
 
                             // Execute the thunk
                             match task_vm.execute_thunk(&thunk) {
@@ -15683,6 +15707,7 @@ impl VirtualMachine {
                         });
 
                         branch_failure_state.publish();
+                        branch_cancellation_state.publish();
 
                         // If user code panicked, surface the structured info as
                         // the branch's error (without re-panicking the thread).
@@ -15751,6 +15776,12 @@ impl VirtualMachine {
                     "Parallel execution failed: {}",
                     failure.msg
                 )));
+            }
+
+            // Then for a cancel() call, which ends the run as one outside a
+            // flow does.
+            if let Some(cancellation) = self.get_cancellation() {
+                return Err(VmError::runtime(cancellation.msg));
             }
 
             // Check for errors
@@ -15965,17 +15996,14 @@ impl VirtualMachine {
 
     /// Check if the VM has failed, or a `parallel` flow it runs a branch of
     pub fn has_failed(&self) -> bool {
-        self.failure_state.has_failed()
+        self.failure_state.is_set()
     }
 
-    /// Whether a `parallel` flow this VM runs a branch of has failed, by
-    /// another branch: a failure that ends this branch too, and that nothing
-    /// in it can contain.
-    pub(crate) fn flow_has_failed(&self) -> bool {
-        self.failure_state
-            .flow
-            .as_ref()
-            .is_some_and(|flow| flow.has_failed())
+    /// Whether a `parallel` flow this VM runs a branch of has failed or was
+    /// cancelled, by another branch: a halt that ends this branch too, and
+    /// that nothing in it can contain.
+    pub(crate) fn flow_has_halted(&self) -> bool {
+        self.failure_state.is_set_by_flow() || self.cancellation_state.is_set_by_flow()
     }
 
     /// How many levels of parallel work this VM is inside: 0 for a run's own
@@ -16095,55 +16123,24 @@ impl VirtualMachine {
     /// Set the VM cancellation state (thread-safe, first cancellation wins)
     /// Returns true if this was the first cancellation, false if already cancelled
     pub fn set_cancellation(&self, msg: String, data: Val) -> bool {
-        // Use compare_exchange to atomically check and set cancelled flag
-        if self
-            .cancellation_state
-            .cancelled
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            // We're the first cancellation - store our cancellation state
-            if let Ok(mut cancellation) = self.cancellation_state.cancellation.write() {
-                *cancellation = Some(CancellationState { msg, data });
-            }
-            tracing::trace!("VM: Cancellation state set (first cancellation)");
-            true
-        } else {
-            // Already cancelled - log but don't override
-            tracing::warn!(
-                "VM: Additional cancellation encountered (first cancellation takes precedence)"
-            );
-            false
-        }
+        let first = self.cancellation_state.set(CancellationState { msg, data });
+        tracing::trace!("VM: Cancellation recorded (first: {})", first);
+        first
     }
 
-    /// Clear the cancellation state (used between test runs to prevent state leakage)
+    /// Clear this VM's own cancellation (used between test runs to prevent state leakage)
     pub fn reset_cancellation_state(&self) {
-        self.cancellation_state
-            .cancelled
-            .store(false, Ordering::SeqCst);
-        if let Ok(mut cancellation) = self.cancellation_state.cancellation.write() {
-            *cancellation = None;
-        }
+        self.cancellation_state.reset();
     }
 
-    /// Check if the VM has been cancelled
+    /// Check if the VM has been cancelled, or a `parallel` flow it runs a branch of
     pub fn has_cancelled(&self) -> bool {
-        self.cancellation_state.cancelled.load(Ordering::SeqCst)
+        self.cancellation_state.is_set()
     }
 
     /// Get the cancellation state if cancelled
     pub fn get_cancellation(&self) -> Option<CancellationState> {
-        if self.has_cancelled() {
-            self.cancellation_state.cancellation.read().ok()?.clone()
-        } else {
-            None
-        }
-    }
-
-    /// Get a clone of the cancellation state Arc (for parallel execution)
-    pub fn get_cancellation_state_arc(&self) -> Arc<VmCancellationState> {
-        self.cancellation_state.clone()
+        self.cancellation_state.get()
     }
 
     /// Reset VM state for clean execution (useful between test runs)
@@ -16195,12 +16192,7 @@ impl VirtualMachine {
         self.failure_state.reset();
 
         // Reset cancellation state
-        self.cancellation_state
-            .cancelled
-            .store(false, Ordering::SeqCst);
-        if let Ok(mut cancellation) = self.cancellation_state.cancellation.write() {
-            *cancellation = None;
-        }
+        self.cancellation_state.reset();
 
         // Re-ensure the default namespace has a ns variable
         let _ = self.ensure_namespace_has_ns_variable("::hot::main");
@@ -17939,7 +17931,7 @@ mod tests {
             assert_eq!(failure.msg, "b halts");
             assert!(failure.plain_vm_error && !failure.consumed);
         }
-        assert!(a.flow_has_failed() && inner.flow_has_failed() && !vm.flow_has_failed());
+        assert!(a.flow_has_halted() && inner.flow_has_halted() && !vm.flow_has_halted());
         a.reset_failure_state();
         inner.reset_failure_state();
         let halt = inner
