@@ -967,7 +967,7 @@ mod tests {
             Ok(()) => "admitted",
             Err(TaskError::AccountLimit(_)) => "waits",
             Err(TaskError::QuotaExhausted(_)) => "exhausted",
-            Err(e) => panic!("{e}"),
+            Err(_) => "failed otherwise",
         };
         for (features, running, expected) in [
             (r#"{"runs_per_month":-1}"#, true, "admitted"),
