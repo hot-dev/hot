@@ -8,6 +8,7 @@
 /// - Ensures graceful shutdown with full data persistence
 use crate::db::{DatabasePool, DatabaseScope, current_database_scope};
 use crate::lang::emitter::postgres_safety::{sanitize_json_for_jsonb, sanitize_text_for_postgres};
+use crate::lang::emitter::record_json::RecordJson;
 use crate::lang::event::ExecutionContext;
 use crate::lang::masking::RecordMask;
 use crate::val::Val;
@@ -368,10 +369,10 @@ pub enum DatabaseWrite {
         static_scope: String,
         runtime_path: String,
         call_depth: i64,
-        args: Option<String>,
-        return_value: Option<String>,
+        args: Option<RecordJson>,
+        return_value: Option<RecordJson>,
         error: Option<String>,
-        flow: Option<String>,
+        flow: Option<RecordJson>,
         file: Option<String>,
         line: Option<i64>,
         column: Option<i64>,
@@ -1488,10 +1489,10 @@ impl DatabaseWriter {
                 "call_id": call_id, "run_id": execution_context.run_id,
                 "parent_call_id": parent_call_id, "function_name": function_name,
                 "static_scope": static_scope, "runtime_path": runtime_path, "call_depth": *call_depth as i32,
-                "args": args.as_deref().map(sanitize_json_for_jsonb),
-                "return_value": return_value.as_deref().map(sanitize_json_for_jsonb),
+                "args": args.as_ref().map(RecordJson::text),
+                "return_value": return_value.as_ref().map(RecordJson::text),
                 "error": error.as_deref().map(sanitize_text_for_postgres),
-                "flow": flow.as_deref().map(sanitize_json_for_jsonb),
+                "flow": flow.as_ref().map(RecordJson::text),
                 "file": file, "line": line, "column": column, "position": position,
                 "start_time": start_time, "stop_time": stop_time, "duration_us": duration_us,
                 "env_id": execution_context.env_id,
@@ -1708,10 +1709,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     static_scope,
                     runtime_path,
                     *call_depth,
-                    args.as_deref(),
-                    return_value.as_deref(),
+                    args.as_ref(),
+                    return_value.as_ref(),
                     error.as_deref(),
-                    flow.as_deref(),
+                    flow.as_ref(),
                     file.as_deref(),
                     *line,
                     *column,
@@ -3061,10 +3062,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         static_scope: &str,
         runtime_path: &str,
         call_depth: i64,
-        args: Option<&str>,
-        return_value: Option<&str>,
+        args: Option<&RecordJson>,
+        return_value: Option<&RecordJson>,
         error: Option<&str>,
-        flow: Option<&str>,
+        flow: Option<&RecordJson>,
         file: Option<&str>,
         line: Option<i64>,
         column: Option<i64>,
@@ -3076,10 +3077,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
     where
         E: sqlx::Executor<'e, Database = Sqlite>,
     {
-        let args_safe = args.map(sanitize_json_for_jsonb);
-        let return_value_safe = return_value.map(sanitize_json_for_jsonb);
+        let args = args.map(RecordJson::text);
+        let return_value = return_value.map(RecordJson::text);
         let error_safe = error.map(sanitize_text_for_postgres);
-        let flow_safe = flow.map(sanitize_json_for_jsonb);
+        let flow = flow.map(RecordJson::text);
 
         let result = sqlx::query(
             "INSERT INTO call (call_id, run_id, parent_call_id, function_name, static_scope, runtime_path, call_depth, args, return_value, error, flow, start_time, stop_time, duration_us, file, line, \"column\", position, size, env_id)
@@ -3120,10 +3121,10 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         .bind(static_scope)
         .bind(runtime_path)
         .bind(call_depth as i32)
-        .bind(args_safe.as_deref())
-        .bind(return_value_safe.as_deref())
+        .bind(args.as_deref())
+        .bind(return_value.as_deref())
         .bind(error_safe.as_deref())
-        .bind(flow_safe.as_deref())
+        .bind(flow.as_deref())
         .bind(start_time)
         .bind(stop_time)
         .bind(duration_us)
@@ -3162,7 +3163,7 @@ mod tests {
             static_scope: "test/trace".into(),
             runtime_path: "test/trace".into(),
             call_depth: 0,
-            args: args.map(str::to_string),
+            args: args.map(RecordJson::from),
             return_value: None,
             error: Some(error.into()),
             flow: None,

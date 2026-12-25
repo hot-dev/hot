@@ -213,5 +213,13 @@ meta {
     """
 }
 fn (value: Any, coll: Vec): Bool {
+    call-lib(::hot::cmp/in, [value, coll])
+}
+
+
+// The native `in` calls this where it meets a Result, which `eq` consumes.
+in-results
+meta {no-doc: true}
+fn (value: Result, coll: Vec): Bool {
     some(coll, eq(%, value))
 }

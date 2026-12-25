@@ -744,7 +744,7 @@ impl BlobStore {
                     *val = blob_ref;
                 }
                 Val::Str(s) if s.len() >= threshold => {
-                    let text: Arc<str> = std::mem::replace(s, Arc::from(""));
+                    let text = std::mem::replace(s, "".into());
                     let blob_ref = self
                         .spill_leaf(
                             text.as_bytes(),

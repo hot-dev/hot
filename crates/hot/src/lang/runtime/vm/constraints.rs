@@ -925,7 +925,7 @@ impl VirtualMachine {
         record: &str,
     ) -> VmResult<Result<Val, Val>> {
         // The usual value passes as it is: no path or boundary is built.
-        if passes_check_as_is(value, check) {
+        if self.passes_field_check(value, check) {
             return Ok(Ok(value.clone()));
         }
         self.check_constructed(
@@ -936,6 +936,18 @@ impl VirtualMachine {
         )
     }
 
+    /// Whether a value passes a field's entry in a record's `$checks`, or a
+    /// type's `$base`, as it is. One that reads the value's items is
+    /// remembered with it.
+    pub(super) fn passes_field_check(&mut self, value: &Val, check: &Val) -> bool {
+        let reads_items = matches!(check, Val::Vec(check)
+            if !matches!(check.as_slice(), [_, Val::Int(0), Val::Int(0), _]));
+        if reads_items {
+            return self.built_cache.holds(value, check, passes_check_as_is);
+        }
+        passes_check_as_is(value, check)
+    }
+
     /// Check what a type over a built-in one is given against its `$base`, an
     /// entry of the same shape as a field's.
     pub(crate) fn check_declared_base(
@@ -944,7 +956,7 @@ impl VirtualMachine {
         check: &Val,
         type_name: &str,
     ) -> VmResult<Result<Val, Val>> {
-        if passes_check_as_is(value, check) {
+        if self.passes_field_check(value, check) {
             return Ok(Ok(value.clone()));
         }
         self.check_constructed(value, check, Vec::new(), &Boundary::constructor(type_name))
@@ -1254,6 +1266,9 @@ impl VirtualMachine {
         let table = &self.program.constraint_types;
         let key = (table.as_ptr() as usize, table.len());
         if self.constraint_spec_cache.key != key {
+            self.constraint_spec_cache = self.dispatch_tables.constraint_specs.read().clone();
+        }
+        if self.constraint_spec_cache.key != key {
             let mut specs = AHashMap::new();
             for (type_name, constant) in table {
                 if let Some(crate::lang::bytecode::Constant::Val(spec)) =
@@ -1262,7 +1277,9 @@ impl VirtualMachine {
                     specs.insert(type_name.clone(), spec.clone());
                 }
             }
-            self.constraint_spec_cache = ConstraintSpecCache::new(key, specs);
+            self.constraint_spec_cache = std::sync::Arc::new(ConstraintSpecCache::new(key, specs));
+            *self.dispatch_tables.constraint_specs.write() =
+                std::sync::Arc::clone(&self.constraint_spec_cache);
         }
         &self.constraint_spec_cache
     }

@@ -42,6 +42,13 @@
 //!   Between the load and the store nothing runs that could look the name
 //!   up, and an error there ends the body, so the binding's value can be
 //!   taken for the write (see `held_until_stored`).
+//! - `f(a.items) .. a.count` reads one part of a record and later only
+//!   others. A variable whose last read could take it whole can as well be
+//!   left with a hole where the part was, when each read that can follow is
+//!   of another constant part, which the hole can't change (see `part_read`),
+//!   or is there to write that part (see `part_written`, `part_replaced`).
+//!   The access takes the part only from an object the variable alone holds,
+//!   so nothing outside the frame sees the hole either.
 
 use crate::lang::bytecode::{
     Constant, ConstantId, FlowType, FunctionId, FunctionInfo, Instruction, LambdaInfo, RegisterId,
@@ -73,6 +80,13 @@ pub mod flag {
     /// it, so the load may take the value out of it. Unlike `VAR`, the name
     /// is read later.
     pub const REBOUND: u8 = 1 << 6;
+    /// On a `LoadVar` and the `DotAccess` right after it, the register's
+    /// only reader: nothing reads this part of the binding's value again
+    /// (`a.items`, then `a.count`), so the access may take it out of the
+    /// binding, which keeps the rest. On the loads that can follow, with no
+    /// mark on the instruction after them for it: what they load may lack a
+    /// part so taken. Any other read of the variable then is an error.
+    pub const FIELD: u8 = 1 << 7;
 }
 
 /// The registers one instruction touches.
@@ -1007,6 +1021,8 @@ fn plan_variables<'a>(
         covers_reads: bool,
     }
     let mut bindings: AHashMap<&str, Binding> = AHashMap::new();
+    // Where each name is bound, in order.
+    let mut stores: AHashMap<&str, Vec<usize>> = AHashMap::new();
     // Names read before the body binds them: they are its captures, or its
     // caller's or namespace's variables.
     let mut read_unbound: AHashSet<&str> = AHashSet::new();
@@ -1045,6 +1061,7 @@ fn plan_variables<'a>(
             let Some(name) = constant_name(constants, id) else {
                 return;
             };
+            stores.entry(name).or_default().push(index);
             if !read_unbound.contains(name) {
                 // A name bound in a scope or a branch is gone, or was never
                 // bound, outside it.
@@ -1099,13 +1116,30 @@ fn plan_variables<'a>(
         let Some(name) = constant_name(constants, *var_name) else {
             continue;
         };
-        if is_own(name)
-            && !nested.names.contains(name)
-            && named_at
-                .get(name)
-                .is_some_and(|named| nothing_follows(regions, named, index))
-        {
+        if !is_own(name) || nested.names.contains(name) {
+            continue;
+        }
+        let Some(named) = named_at.get(name) else {
+            continue;
+        };
+        let stores = stores.get(name).map(Vec::as_slice).unwrap_or_default();
+        let Some(later) = later_reads(regions, named, stores, index) else {
+            continue;
+        };
+        if later.is_empty() {
             flags[index] |= flag::VAR;
+        } else if let Some(part) = part_read(instructions, constants, flags, index)
+            && later.iter().all(|&at| {
+                part_read(instructions, constants, flags, at).is_some_and(|other| other != part)
+                    || part_written(instructions, constants, at) == Some(part)
+                    || part_replaced(instructions, constants, flags, at, part)
+            })
+        {
+            flags[index] |= flag::FIELD;
+            flags[index + 1] |= flag::FIELD;
+            for at in later {
+                flags[at] |= flag::FIELD;
+            }
         }
     }
     let mut stored: AHashSet<(usize, &str)> = parameters
@@ -1268,16 +1302,158 @@ fn plan_parts(
     }
 }
 
-/// How many later mentions of a name [`nothing_follows`] will rule out one
-/// by one. A read with more after it than this is not a last read.
+/// How many later mentions of a name [`later_reads`] will rule out one by
+/// one. A read with more after it than this is not a last read.
 const LATER_MENTIONS: usize = 32;
 
-/// Whether none of the instructions `named` (those that name a string, in
-/// order) can run after the one at `index`: the ones after it in the body
-/// are all in branches that don't run once this one has.
-fn nothing_follows(regions: &Regions, named: &[usize], index: usize) -> bool {
+/// A part of a value that a constant property names.
+#[derive(Clone, Copy, PartialEq)]
+enum Part<'a> {
+    Name(&'a str),
+    /// A position in a Vec, or a Map's Int key. A name that reads as a
+    /// position (`"0"`) counts as one: it finds the same item of a Vec.
+    At(i64),
+}
+
+impl<'a> Part<'a> {
+    /// The part `property` names. `None` for a name of a value's own
+    /// representation (`$type`, `$val`), which says how its other parts are
+    /// read.
+    fn of(constants: &'a [Constant], property: ConstantId) -> Option<Self> {
+        let name: &str = match constants.get(property as usize)? {
+            Constant::Val(Val::Int(position)) => return Some(Part::At(*position)),
+            Constant::Val(Val::Str(name)) => name,
+            Constant::StringRef(name) => name,
+            _ => return None,
+        };
+        if name.starts_with('$') {
+            return None;
+        }
+        Some(name.parse::<i64>().map_or(Part::Name(name), Part::At))
+    }
+}
+
+/// The part that the `LoadVar` at `index` is loaded for: the instruction
+/// after it reads a constant property of the register, and nothing else reads
+/// the register. `None` when it is loaded for anything more.
+fn part_read<'a>(
+    instructions: &[Instruction],
+    constants: &'a [Constant],
+    flags: &[u8],
+    index: usize,
+) -> Option<Part<'a>> {
+    match (&instructions[index], instructions.get(index + 1)?) {
+        (
+            Instruction::LoadVar { dest, .. },
+            Instruction::DotAccess {
+                object, property, ..
+            },
+        ) if object == dest && flags[index + 1] & flag::FIRST != 0 => {
+            Part::of(constants, *property)
+        }
+        _ => None,
+    }
+}
+
+/// The part that the load of a variable at `index` is loaded to replace
+/// (`a.items v`): the instruction after it writes it.
+fn part_written<'a>(
+    instructions: &[Instruction],
+    constants: &'a [Constant],
+    index: usize,
+) -> Option<Part<'a>> {
+    match (&instructions[index], instructions.get(index + 1)?) {
+        (
+            Instruction::LoadVar { dest, .. } | Instruction::LoadVarOrDefault { dest, .. },
+            Instruction::DotSet {
+                object, property, ..
+            },
+        ) if object == dest => Part::of(constants, *property),
+        _ => None,
+    }
+}
+
+/// Whether the variable loaded at `index` is spread into a map in which
+/// `part` is then set before anything can read it: the spread's source is
+/// gone by then, and the map has the new part (`{...a, items: x}`, as
+/// `Compiler::compile_replacing_spread` lays it out).
+fn part_replaced(
+    instructions: &[Instruction],
+    constants: &[Constant],
+    flags: &[u8],
+    index: usize,
+    part: Part<'_>,
+) -> bool {
+    use Instruction as I;
+    let (
+        // A position is not always the key that a literal sets.
+        Part::Name(_),
+        Some(
+            [
+                I::LoadVar { dest: loaded, .. },
+                I::MergeMaps { dest: map, source },
+                entries @ ..,
+            ],
+        ),
+    ) = (part, instructions.get(index..))
+    else {
+        return false;
+    };
+    if source != loaded || map == source || flags[index + 1] & flag::FIRST == 0 {
+        return false;
+    }
+    let mut entries = entries.iter();
+    while let (
+        Some(I::LoadConst {
+            dest: key,
+            constant,
+        }),
+        Some(I::SetElement {
+            collection,
+            index: set,
+            value,
+        }),
+    ) = (entries.next(), entries.next())
+        && collection == map
+        && set == key
+        && key != map
+        && value != map
+    {
+        if Part::of(constants, *constant) == Some(part) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The instructions of `named` (those that name a variable, in order) that
+/// can still read the value the one at `index` does: not those in branches
+/// that don't run once it has, nor those after one of `stores` has bound the
+/// variable again. `None` when there are too many to tell.
+fn later_reads(
+    regions: &Regions,
+    named: &[usize],
+    stores: &[usize],
+    index: usize,
+) -> Option<Vec<usize>> {
     let later = &named[named.partition_point(|at| *at <= index)..];
-    later.len() <= LATER_MENTIONS && later.iter().all(|at| !regions.may_follow(index, *at))
+    // A read that follows a store in the store's block finds what it bound.
+    let bound_again = |at: usize| {
+        stores
+            .iter()
+            .filter(|store| (index..at).contains(*store))
+            .any(|store| {
+                let block = regions.of[*store];
+                regions.in_order[block] && regions.encloses(block, regions.of[at])
+            })
+    };
+    (later.len() <= LATER_MENTIONS && stores.len() <= LATER_MENTIONS).then(|| {
+        later
+            .iter()
+            .copied()
+            .filter(|at| regions.may_follow(index, *at) && !bound_again(*at))
+            .collect()
+    })
 }
 
 /// Whether none of the instructions `named` that are outside the block of the
@@ -1419,7 +1595,11 @@ mod tests {
             write_back(1),
             store(0),
         ]);
-        assert_eq!(plan[1], flag::REBOUND, "m is stored before it is read");
+        assert_eq!(
+            plan[1] & flag::REBOUND,
+            flag::REBOUND,
+            "m is stored before it is read"
+        );
         assert_eq!(plan[2] & flag::PART, flag::PART, "m.items is written back");
         // Written back under another name, or read in between.
         let plan = body(vec![
@@ -1437,7 +1617,7 @@ mod tests {
             store(0),
         ]);
         assert_eq!(plan[2] & flag::PART, 0);
-        // Stored under another name, or a call that could look m up.
+        // Stored under another name, or a call in between.
         let plan = body(vec![
             or_default(3, 2, 1),
             append.clone(),
@@ -1452,7 +1632,7 @@ mod tests {
             write_back(1),
             store(0),
         ]);
-        assert_eq!(plan[1], 0);
+        assert_eq!(plan[1], flag::VAR, "the last read of what m held");
     }
 
     #[test]
@@ -1508,7 +1688,7 @@ mod tests {
             body.extend(after);
             plan_of(&body, &["m", "x"], &constants)
         };
-        assert_eq!(body(None)[3], flag::REBOUND);
+        assert_eq!(body(None)[3] & flag::REBOUND, flag::REBOUND);
         assert_eq!(body(Some(load(4, 0)))[3], 0, "read after the flow");
     }
 
@@ -1862,7 +2042,6 @@ mod tests {
     #[test]
     fn a_local_is_taken_only_when_its_binding_covers_every_read() {
         let constants = strings(&["t", "u"]);
-        let store = |var_name, value| Instruction::StoreVar { var_name, value };
         // `t` is read before the body binds it, so the body may be reading
         // a capture; `u` is bound first.
         let body = [load(1, 0), store(0, 1), store(1, 1), load(2, 0), load(3, 1)];
@@ -1959,6 +2138,250 @@ mod tests {
             Constant::Val(Val::Int(1)),
         ];
         assert_eq!(plan_of(&body, &[], &constants)[2] & flag::VAR, flag::VAR);
+    }
+
+    fn part(dest: RegisterId, object: RegisterId, property: ConstantId) -> Instruction {
+        Instruction::DotAccess {
+            dest,
+            object,
+            property,
+        }
+    }
+    fn store(var_name: ConstantId, value: RegisterId) -> Instruction {
+        Instruction::StoreVar { var_name, value }
+    }
+
+    /// Whether the plan of `body` lets the `LoadVar` at `index`, and the
+    /// access after it, take a part out of the variable.
+    fn takes_part(body: &[Instruction], constants: &[Constant], index: usize) -> bool {
+        let plan = plan_of(body, &["a", "x"], constants);
+        let marked = [plan[index], plan[index + 1]].map(|entry| entry & flag::FIELD != 0);
+        assert_eq!(marked[0], marked[1], "both or neither: {plan:?}");
+        marked[0]
+    }
+
+    #[test]
+    fn a_part_nothing_reads_again_is_taken() {
+        // a.items, then a.count
+        let constants = strings(&["a", "x", "items", "count", "$type"]);
+        let body = [load(1, 0), part(2, 1, 2), load(3, 0), part(4, 3, 3)];
+        assert!(takes_part(&body, &constants, 0));
+        // The last read takes the whole variable, or what there is of it.
+        let plan = plan_of(&body, &["a", "x"], &constants);
+        assert_eq!(plan[2], flag::VAR | flag::FIELD);
+        assert_eq!(plan[3] & flag::FIELD, 0);
+
+        // The same part again, or a part that says how the value is read.
+        for again in [2, 4] {
+            let body = [load(1, 0), part(2, 1, 2), load(3, 0), part(4, 3, again)];
+            assert!(!takes_part(&body, &constants, 0));
+        }
+        let body = [load(1, 0), part(2, 1, 4), load(3, 0), part(4, 3, 3)];
+        assert!(!takes_part(&body, &constants, 0));
+
+        // The whole variable, read directly or through the register.
+        let body = [load(1, 0), part(2, 1, 2), load(3, 0), mov(4, 3)];
+        assert!(!takes_part(&body, &constants, 0));
+        let body = [
+            load(1, 0),
+            part(2, 1, 2),
+            load(3, 0),
+            part(4, 3, 3),
+            mov(5, 3),
+        ];
+        assert!(!takes_part(&body, &constants, 0));
+        let body = [
+            load(1, 0),
+            part(2, 1, 2),
+            mov(5, 1),
+            load(3, 0),
+            part(4, 3, 3),
+        ];
+        assert!(!takes_part(&body, &constants, 0));
+
+        // A call through the name.
+        let body = [
+            load(1, 0),
+            part(2, 1, 2),
+            constant(9, 0),
+            call(3, 9, 2, 1),
+            load(3, 0),
+            part(4, 3, 3),
+        ];
+        assert!(!takes_part(&body, &constants, 0));
+    }
+
+    #[test]
+    fn a_position_and_its_name_are_the_same_part() {
+        let mut constants = strings(&["a", "x", "0", "1"]);
+        constants.extend([Constant::Val(Val::Int(0)), Constant::Val(Val::Int(1))]);
+        let reads = |first, second| {
+            let body = [
+                load(1, 0),
+                part(2, 1, first),
+                load(3, 0),
+                part(4, 3, second),
+            ];
+            takes_part(&body, &constants, 0)
+        };
+        assert!(reads(4, 5));
+        assert!(reads(4, 3));
+        assert!(!reads(4, 2));
+        assert!(!reads(2, 4));
+        assert!(!reads(4, 4));
+    }
+
+    #[test]
+    fn a_part_is_taken_in_a_branch_the_other_reads_do_not_follow() {
+        // if(x, {.. a.items .. a.count ..}, a), and a read after the flow.
+        let constants = strings(&["a", "x", "items", "count", "branch"]);
+        let branch = |condition| Instruction::CondBranchStart {
+            branch_name: 4,
+            condition,
+            skip_target: 0,
+        };
+        let branch_end = |result| Instruction::CondBranchEnd {
+            branch_name: 4,
+            result,
+        };
+        let body = |after: &[Instruction]| {
+            let mut body = vec![
+                load(1, 1),
+                cond_flow(),
+                branch(1),
+                load(2, 0),
+                part(3, 2, 2),
+                load(4, 0),
+                part(5, 4, 3),
+                branch_end(3),
+                constant(6, 4),
+                branch(6),
+                load(7, 0),
+                branch_end(7),
+                Instruction::EndFlow { dest: 8 },
+            ];
+            body.extend_from_slice(after);
+            takes_part(&body, &constants, 3)
+        };
+        assert!(body(&[]));
+        assert!(body(&[load(9, 0), part(10, 9, 3)]));
+        assert!(!body(&[load(9, 0), part(10, 9, 2)]));
+        assert!(!body(&[load(9, 0)]));
+
+        // Bound again in a branch: a read there finds the new value, and one
+        // after the flow what the first read did.
+        let body = [
+            load(1, 1),
+            load(2, 0),
+            part(3, 2, 2),
+            cond_flow(),
+            branch(1),
+            store(0, 3),
+            load(4, 0),
+            branch_end(4),
+            Instruction::EndFlow { dest: 5 },
+            load(6, 0),
+        ];
+        let first = |body: &[Instruction]| plan_of(body, &["a", "x"], &constants)[1];
+        assert_eq!(first(&body), 0);
+        assert_eq!(first(&body[..9]), flag::VAR);
+    }
+
+    #[test]
+    fn a_read_after_the_variable_is_bound_again_does_not_count() {
+        // a {items: f(a.items), count: a.count}  a
+        let constants = strings(&["a", "x", "items", "count"]);
+        let body = [
+            load(1, 0),
+            part(2, 1, 2),
+            load(3, 0),
+            part(4, 3, 3),
+            store(0, 4),
+            load(5, 0),
+        ];
+        assert!(takes_part(&body, &constants, 0));
+        // And the last read before the store takes the whole value.
+        let last = plan_of(&body, &["a", "x"], &constants)[2];
+        assert_eq!(last & flag::VAR, flag::VAR);
+    }
+
+    #[test]
+    fn a_part_the_map_it_is_spread_into_replaces_is_taken() {
+        // {...a, items: f(a.items), count: 1}
+        let constants = strings(&["a", "x", "items", "count", "0"]);
+        let set = |collection, index, value| Instruction::SetElement {
+            collection,
+            index,
+            value,
+        };
+        let merge = |dest, source| Instruction::MergeMaps { dest, source };
+        let body = |read| {
+            vec![
+                load(1, 0),
+                part(2, 1, read),
+                constant(9, 1),
+                load(3, 0),
+                merge(9, 3),
+                constant(4, 3),
+                set(9, 4, 5),
+                constant(6, 2),
+                set(9, 6, 2),
+                mov(7, 9),
+            ]
+        };
+        assert!(takes_part(&body(2), &constants, 0));
+        assert!(takes_part(&body(3), &constants, 0));
+        // The load of the whole may find the part gone.
+        let plan = plan_of(&body(2), &["a", "x"], &constants);
+        assert_eq!(plan[3], flag::VAR | flag::FIELD);
+
+        // A part the literal doesn't set, or one a position may name.
+        assert!(!takes_part(&body(1), &constants, 0));
+        let mut positions = body(4);
+        positions[7] = constant(6, 4);
+        assert!(!takes_part(&positions, &constants, 0));
+        // The map, or the source, read before the part is set.
+        for (at, reads) in [(5, mov(8, 9)), (5, mov(8, 3)), (9, mov(8, 3))] {
+            let mut read = body(2);
+            read.insert(at, reads.clone());
+            assert!(!takes_part(&read, &constants, 0), "{reads:?} at {at}");
+        }
+        // Set in another map.
+        let mut other = body(2);
+        other[8] = set(8, 6, 2);
+        assert!(!takes_part(&other, &constants, 0));
+    }
+
+    #[test]
+    fn a_part_about_to_be_written_is_taken() {
+        // a.items f(a.items)  a
+        let constants = strings(&["a", "x", "items", "count", "default"]);
+        let body = |written, object| {
+            [
+                load(1, 0),
+                part(2, 1, 2),
+                Instruction::LoadVarOrDefault {
+                    dest: 3,
+                    var_name: 0,
+                    default_value: 4,
+                },
+                Instruction::DotSet {
+                    object,
+                    property: written,
+                    value: 2,
+                    back: false,
+                },
+                store(0, 3),
+                load(4, 0),
+            ]
+        };
+        assert!(takes_part(&body(2, 3), &constants, 0));
+        assert!(!takes_part(&body(3, 3), &constants, 0));
+        assert!(!takes_part(&body(2, 5), &constants, 0));
+        // Not stored under the name: the variable keeps the hole.
+        let mut lost = body(2, 3).to_vec();
+        lost[4] = store(1, 3);
+        assert!(!takes_part(&lost, &constants, 0));
     }
 
     #[test]

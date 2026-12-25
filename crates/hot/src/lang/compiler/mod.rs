@@ -8153,6 +8153,13 @@ impl Compiler {
             constant: empty_map_constant,
         });
 
+        if let [(0, source)] = spread_entries
+            && self.replaces_what_it_reads(source, base_entries)
+        {
+            self.compile_replacing_spread(dest_reg, empty_map_constant, source, base_entries)?;
+            return Ok(dest_reg);
+        }
+
         // Build a combined sequence of operations ordered by insertion index.
         // spread_entries carry their original insertion index; base_entries are
         // interleaved at the positions *not* occupied by spreads.
@@ -8221,6 +8228,90 @@ impl Compiler {
         }
 
         Ok(dest_reg)
+    }
+
+    /// Whether an entry of `{...source, entries}` is computed from the one it
+    /// replaces (`{...a, items: concat(a.items, [x])}`), where `source` is a
+    /// variable that is the same value after the entries as before them.
+    fn replaces_what_it_reads(&self, source: &Value, entries: &ValIndexMap) -> bool {
+        use crate::lang::ast::DeepPath;
+        let Value::Ref(Ref::Var(source)) = source else {
+            return false;
+        };
+        let name = source.var.sym.name();
+        if source.var.deep_path.is_some()
+            || source.var.deep_set.is_some()
+            || !self.is_local_name(name)
+        {
+            return false;
+        }
+        let mut replaces = false;
+        let mut rebinds = false;
+        for (key, value) in entries.iter() {
+            constraint_checks::walk_val(value, &mut |value| {
+                local_names::bindings(value, &mut |target, _| {
+                    rebinds |= target.var.sym.name() == name;
+                });
+                let Value::Ref(Ref::Var(read)) = value else {
+                    return;
+                };
+                let mut path = read.var.deep_path.as_ref();
+                while let Some(DeepPath::Chain(first, _)) = path {
+                    path = Some(first);
+                }
+                replaces |= read.var.sym.name() == name
+                    && matches!((path, key),
+                        (Some(DeepPath::Key(read)), Val::Str(key)) if **read == **key);
+            });
+        }
+        replaces && !rebinds
+    }
+
+    /// Build `{...source, entries}` in `dest_reg`, which holds the empty map
+    /// `empty_map_constant`, with the entries computed before the spread. The
+    /// map would otherwise hold the source's `items` while the new one is
+    /// made from it, and so have it copied (`replaces_what_it_reads`).
+    fn compile_replacing_spread(
+        &mut self,
+        dest_reg: RegisterId,
+        empty_map_constant: ConstantId,
+        source: &Value,
+        entries: &ValIndexMap,
+    ) -> Result<(), String> {
+        // A source that can't be spread fails before the entries run.
+        let checked_reg = self.compile_value(source)?;
+        self.emit_instruction(Instruction::MergeMaps {
+            dest: dest_reg,
+            source: checked_reg,
+        });
+        self.emit_instruction(Instruction::LoadConst {
+            dest: dest_reg,
+            constant: empty_map_constant,
+        });
+        let mut value_regs = Vec::with_capacity(entries.len());
+        for value in entries.values() {
+            value_regs.push(self.compile_map_entry_value(value)?);
+        }
+        // `moves::part_replaced` relies on the order from here on.
+        let source_reg = self.compile_value(source)?;
+        self.emit_instruction(Instruction::MergeMaps {
+            dest: dest_reg,
+            source: source_reg,
+        });
+        for (key, value_reg) in entries.keys().zip(value_regs) {
+            let key_reg = self.allocate_register();
+            let key_constant = self.program.add_constant(Constant::Val(key.clone()));
+            self.emit_instruction(Instruction::LoadConst {
+                dest: key_reg,
+                constant: key_constant,
+            });
+            self.emit_instruction(Instruction::SetElement {
+                collection: dest_reg,
+                index: key_reg,
+                value: value_reg,
+            });
+        }
+        Ok(())
     }
 
     /// Compile a template literal like `"Hello ${name}"`

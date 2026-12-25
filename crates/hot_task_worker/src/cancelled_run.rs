@@ -1,6 +1,6 @@
 //! How the run of a cancelled code task ends.
 
-use hot::lang::emitter::{EngineEvent, EngineEventEmitter};
+use hot::lang::emitter::{CallCap, EngineEvent, EngineEventEmitter};
 use hot::val;
 use hot::val::Val;
 use std::pin::Pin;
@@ -54,6 +54,10 @@ impl EngineEventEmitter for CancelledRunEmitter {
         self.inner.wait_run_start_published()
     }
 
+    fn call_cap(&self, run_id: Uuid) -> Option<Arc<CallCap>> {
+        self.inner.call_cap(run_id)
+    }
+
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         self.inner.shutdown()
     }
@@ -72,6 +76,9 @@ mod tests {
             fn emit(&self, event: EngineEvent) {
                 self.0.lock().unwrap().push(event.event_type);
             }
+            fn call_cap(&self, _run_id: Uuid) -> Option<Arc<CallCap>> {
+                Some(Arc::default())
+            }
         }
         let context = |run_id| {
             let task = hot::db::run::RunType::Task.as_id();
@@ -85,6 +92,7 @@ mod tests {
             run_id: own.run_id,
             cancelled: Arc::clone(&cancelled),
         };
+        assert!(emitter.call_cap(own.run_id).is_some());
         let failure = || Val::from("Execution cancelled");
         emitter.emit(EngineEvent::run_fail(&own, failure()));
         cancelled.store(true, Ordering::Release);

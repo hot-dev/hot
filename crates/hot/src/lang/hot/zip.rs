@@ -1,12 +1,13 @@
 // Zip archives for Hot language
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use ::zip::read::ZipReadOptions;
+use ::zip::read::{ZipArchiveMetadata, ZipReadOptions};
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 use flate2::read::DeflateDecoder;
+use parking_lot::Mutex;
 
 use crate::lang::hot::file::{self, SeekableFile};
 use crate::lang::hot::gzip::{
@@ -44,8 +45,63 @@ fn open_source(vm: &mut VirtualMachine, source: &Val) -> Result<Box<dyn Seekable
     }
 }
 
-fn open_archive(source: Box<dyn SeekableFile>) -> Result<Archive, String> {
+fn parse_archive(source: Box<dyn SeekableFile>) -> Result<Archive, String> {
     guarded(|| ZipArchive::new(source).map_err(|e| format!("not a valid zip archive: {e}")))
+}
+
+/// An archive's storage, and the central directory parsed from it.
+type Directory = (Weak<Vec<u8>>, Arc<ZipArchiveMetadata>);
+
+/// The central directories of the archives a run read last, for the archives
+/// that are Bytes: parsing one reads every entry's header, and reading the
+/// entries one by one would do that again for each.
+///
+/// An archive is known by its storage. The `Weak` keeps the storage's address
+/// from being used again, and storage it points to can't be written: a write
+/// (`Arc::make_mut`, `Arc::get_mut`) needs to be its only holder, `Weak`s
+/// included. It doesn't keep the bytes.
+#[derive(Default)]
+pub(crate) struct Directories(Mutex<Vec<Directory>>);
+
+/// Whether `storage` is that of `bytes`.
+fn is(storage: &Weak<Vec<u8>>, bytes: &Arc<Vec<u8>>) -> bool {
+    std::ptr::eq(storage.as_ptr(), Arc::as_ptr(bytes))
+}
+
+impl Directories {
+    /// Enough to read one archive while going through another.
+    const KEPT: usize = 2;
+
+    fn get(&self, bytes: &Arc<Vec<u8>>) -> Option<Arc<ZipArchiveMetadata>> {
+        let mut kept = self.0.lock();
+        let index = kept.iter().position(|(storage, _)| is(storage, bytes))?;
+        kept[..=index].rotate_right(1);
+        Some(Arc::clone(&kept[0].1))
+    }
+
+    fn put(&self, bytes: &Arc<Vec<u8>>, directory: Arc<ZipArchiveMetadata>) {
+        let mut kept = self.0.lock();
+        kept.retain(|(storage, _)| storage.strong_count() > 0 && !is(storage, bytes));
+        kept.truncate(Self::KEPT - 1);
+        kept.insert(0, (Arc::downgrade(bytes), directory));
+    }
+}
+
+/// A file can change between two reads, so only Bytes keep their directory.
+fn open_archive(vm: &mut VirtualMachine, source: &Val) -> Result<Archive, String> {
+    let reader = open_source(vm, source)?;
+    let Val::Bytes(bytes) = source else {
+        return parse_archive(reader);
+    };
+    let directories = Arc::clone(vm.zip_directories());
+    if let Some(directory) = directories.get(bytes) {
+        // SAFETY: the directory was parsed from this storage, which hasn't
+        // been written since (see `Directories`).
+        return Ok(unsafe { ZipArchive::unsafe_new_with_metadata(reader, directory) });
+    }
+    let archive = parse_archive(reader)?;
+    directories.put(bytes, archive.metadata());
+    Ok(archive)
 }
 
 /// The relative path `name` stands for, or null when writing it out could land
@@ -253,9 +309,7 @@ fn fail(op: &str, message: String) -> HotResult<Val> {
 pub fn entries(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     const OP: &str = "::hot::zip/entries";
     validate_args!(OP, args, 1);
-    let listed = open_source(vm, &args[0])
-        .and_then(open_archive)
-        .and_then(|archive| guarded(|| list_entries(&archive)));
+    let listed = open_archive(vm, &args[0]).and_then(|archive| guarded(|| list_entries(&archive)));
     match listed {
         Ok(list) => HotResult::Ok(list),
         Err(error) => fail(OP, error),
@@ -276,7 +330,7 @@ pub fn read_entry(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
     let read = (|| {
         let name = entry_name(args)?;
         let limit = max_bytes_option(args.get(2))?.map_or(ceiling, |n| n.min(ceiling));
-        let archive = open_archive(open_source(vm, &args[0])?)?;
+        let archive = open_archive(vm, &args[0])?;
         guarded(|| read_entry_limited(archive, name, limit))
     })();
     match read {
@@ -291,7 +345,7 @@ pub fn read_entry_stream(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val
     let opened = (|| {
         let name = entry_name(args)?;
         let limit = max_bytes_option(args.get(2))?;
-        let archive = open_archive(open_source(vm, &args[0])?)?;
+        let archive = open_archive(vm, &args[0])?;
         let reader = guarded(|| open_entry_stream(archive, name, limit))?;
         Ok::<_, String>(DecodedChunks::new(OP, reader, limit))
     })();
@@ -369,7 +423,7 @@ mod tests {
     }
 
     fn archive(bytes: Vec<u8>) -> Result<Archive, String> {
-        open_archive(open_bytes(&Arc::new(bytes)))
+        parse_archive(open_bytes(&Arc::new(bytes)))
     }
 
     fn read(bytes: Vec<u8>, name: &str, limit: usize) -> Result<Vec<u8>, String> {
@@ -690,6 +744,107 @@ mod tests {
             read_entry(&mut limited, &raised),
             HotResult::Err(_)
         ));
+    }
+
+    fn read_all(vm: &mut VirtualMachine, bytes: &Arc<Vec<u8>>) -> Vec<(String, Vec<u8>)> {
+        let source = Val::Bytes(Arc::clone(bytes));
+        let HotResult::Ok(Val::Vec(listed)) = entries(vm, std::slice::from_ref(&source)) else {
+            panic!("entries failed");
+        };
+        let name = |entry: &Val| match entry {
+            Val::Map(entry) => entry[&Val::from("name")].clone(),
+            _ => panic!("expected a Map"),
+        };
+        listed
+            .iter()
+            .map(|entry| {
+                let args = [source.clone(), name(entry)];
+                let HotResult::Ok(Val::Bytes(data)) = read_entry(vm, &args) else {
+                    panic!("read-entry failed");
+                };
+                assert!(matches!(read_entry_stream(vm, &args), HotResult::Ok(_)));
+                let Val::Str(name) = &args[1] else {
+                    panic!("expected a Str");
+                };
+                (name.to_string(), data.to_vec())
+            })
+            .collect()
+    }
+
+    /// Reading an archive's entries parses its directory once, and changed
+    /// or other bytes are never read by the directory of the ones before.
+    #[test]
+    fn an_archive_in_memory_is_parsed_once() {
+        let mut vm = vm_with(None);
+        let directories = Arc::clone(vm.zip_directories());
+        let mut bytes = Arc::new(sample(&[("a.txt", b"one"), ("b.txt", b"two")]));
+        assert!(directories.get(&bytes).is_none());
+        let expected = [
+            ("a.txt".to_string(), b"one".to_vec()),
+            ("b.txt".to_string(), b"two".to_vec()),
+        ];
+        assert_eq!(read_all(&mut vm, &bytes), expected);
+        let parsed = directories.get(&bytes).unwrap();
+        assert_eq!(read_all(&mut vm, &bytes), expected);
+        assert!(Arc::ptr_eq(&parsed, &directories.get(&bytes).unwrap()));
+
+        // An equal archive is another one, and both stay parsed.
+        let copy = Arc::new(bytes.to_vec());
+        assert!(directories.get(&copy).is_none());
+        assert_eq!(read_all(&mut vm, &copy), expected);
+        assert!(Arc::ptr_eq(&parsed, &directories.get(&bytes).unwrap()));
+
+        // Bytes written by their only holder are parsed again.
+        assert_eq!(Arc::strong_count(&bytes), 1);
+        assert!(Arc::get_mut(&mut bytes).is_none());
+        *Arc::make_mut(&mut bytes) = sample(&[("c.txt", b"three")]);
+        assert!(directories.get(&bytes).is_none());
+        assert_eq!(
+            read_all(&mut vm, &bytes),
+            [("c.txt".to_string(), b"three".to_vec())]
+        );
+    }
+
+    #[test]
+    fn few_directories_are_kept_and_no_bytes() {
+        let mut vm = vm_with(None);
+        let directories = Arc::clone(vm.zip_directories());
+        let archives: Vec<_> = (0..4u8)
+            .map(|index| Arc::new(sample(&[("a.txt", &[index])])))
+            .collect();
+        // The first archive stays while it is read between the others.
+        for (index, bytes) in archives.iter().enumerate() {
+            assert_eq!(read_all(&mut vm, bytes)[0].1, [index as u8]);
+            assert_eq!(read_all(&mut vm, &archives[0])[0].1, [0u8]);
+            assert_eq!(Arc::strong_count(bytes), 1);
+        }
+        let kept = |bytes: &Arc<Vec<u8>>| directories.get(bytes).is_some();
+        assert_eq!(
+            archives.iter().map(kept).collect::<Vec<_>>(),
+            [true, false, false, true]
+        );
+        // The storage of dropped archives may be used again for others.
+        drop(archives);
+        for index in 0..50u8 {
+            let bytes = Arc::new(sample(&[("a.txt", &[index])]));
+            assert_eq!(read_all(&mut vm, &bytes)[0].1, [index]);
+        }
+        assert!(directories.0.lock().len() <= Directories::KEPT);
+    }
+
+    #[test]
+    fn a_file_is_read_as_it_is_now() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.zip");
+        let args = [Val::from(path.to_str().unwrap()), Val::from("a.txt")];
+        let mut vm = vm_with(None);
+        for data in [b"one", b"two"] {
+            std::fs::write(&path, sample(&[("a.txt", data)])).unwrap();
+            let HotResult::Ok(Val::Bytes(bytes)) = read_entry(&mut vm, &args) else {
+                panic!("read-entry failed");
+            };
+            assert_eq!(bytes.as_slice(), data);
+        }
     }
 
     #[test]

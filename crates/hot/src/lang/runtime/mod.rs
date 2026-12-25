@@ -2,6 +2,7 @@
 //!
 //! * [`vm`]            — the register-based bytecode interpreter.
 //! * [`jit`]           — Cranelift-backed JIT for hot functions.
+//! * [`branch_threads`] — the threads `parallel` branches and `pmap` workers run on.
 //! * [`error`]         — runtime error type raised by the VM/JIT.
 //! * [`limits`]        — VM resource limits (call depth, allocation, etc.).
 //! * [`native_core`]   — where bare calls to natively run core functions reach
@@ -11,6 +12,7 @@
 //! * [`resolution`]    — runtime name resolution (vs. `crate::lang::compiler::resolver`,
 //!   which is the compile-time resolver).
 
+pub(crate) mod branch_threads;
 pub mod error;
 pub mod function_ref;
 pub mod jit;

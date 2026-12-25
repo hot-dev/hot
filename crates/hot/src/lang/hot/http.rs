@@ -617,6 +617,9 @@ pub struct HttpStreamIterator {
     /// of a raw chunk's split character. A chunk can end inside a character, so
     /// text decodes only once it's whole.
     sse_buffer: Vec<u8>,
+    /// How far `sse_buffer` has been read without finding its first event's or
+    /// line's end, so each chunk is read once however long that event is.
+    scan: BufferScan,
     /// Complete SSE events parsed from the last chunk but not yet yielded
     pending_sse_events: VecDeque<Val>,
     /// Whether the stream is exhausted
@@ -698,30 +701,45 @@ impl HotIterator for HttpStreamIterator {
     }
 }
 
-/// Split off the first SSE event, as `(event, rest)`, once its blank line has
-/// arrived. A line ends in LF, CR or CRLF.
+/// Where reading a buffer stopped: no event or line ends before `at`.
+#[derive(Debug, Clone, Copy, Default)]
+struct BufferScan {
+    /// The next byte to look at.
+    at: usize,
+    /// Where the line holding `at` starts. Only SSE needs it.
+    line_start: usize,
+}
+
+/// The first SSE event in `buffer`, as `(its length, where the next one
+/// starts)`, once its blank line has arrived. A line ends in LF, CR or CRLF.
+///
+/// Reads on from `scan`, which goes back to the start for the next event once
+/// this one ends.
 ///
 /// A CR at the end of `buffer` may be half of a CRLF. Taking it as a whole line
-/// ending is safe: when it ends a blank line, the LF that follows reads as one
+/// ending is safe when it ends a blank line: the LF that follows reads as one
 /// more blank line, an empty event. When it ends any other line, the event isn't
-/// over, so the buffer waits for the LF.
-fn split_sse_event(buffer: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut line_start = 0;
-    let mut at = 0;
-    while at < buffer.len() {
-        let line_ending = match buffer[at] {
-            b'\r' if buffer.get(at + 1) == Some(&b'\n') => 2,
+/// over, so the scan stops before it and waits for the LF.
+fn find_sse_event(buffer: &[u8], scan: &mut BufferScan) -> Option<(usize, usize)> {
+    while scan.at < buffer.len() {
+        let line_ending = match buffer[scan.at] {
+            b'\r' if buffer.get(scan.at + 1) == Some(&b'\n') => 2,
             b'\r' | b'\n' => 1,
             _ => {
-                at += 1;
+                scan.at += 1;
                 continue;
             }
         };
-        if at == line_start {
-            return Some((&buffer[..at], &buffer[at + line_ending..]));
+        if scan.at == scan.line_start {
+            let event_len = scan.at;
+            *scan = BufferScan::default();
+            return Some((event_len, event_len + line_ending));
         }
-        at += line_ending;
-        line_start = at;
+        if buffer[scan.at] == b'\r' && scan.at + 1 == buffer.len() {
+            break;
+        }
+        scan.at += line_ending;
+        scan.line_start = scan.at;
     }
     None
 }
@@ -744,14 +762,25 @@ impl HttpStreamIterator {
     fn parse_sse_chunk(&mut self, bytes: &Bytes) {
         self.sse_buffer.extend_from_slice(bytes);
 
-        let buffer = std::mem::take(&mut self.sse_buffer);
-        let mut rest = buffer.as_slice();
-        while let Some((event, after)) = split_sse_event(rest) {
+        let mut start = 0;
+        while let Some((event_len, next)) =
+            find_sse_event(&self.sse_buffer[start..], &mut self.scan)
+        {
+            let event = &self.sse_buffer[start..start + event_len];
             self.pending_sse_events
                 .extend(Self::parse_sse_event(&String::from_utf8_lossy(event)));
-            rest = after;
+            start += next;
         }
-        self.sse_buffer = rest.to_vec();
+        self.drop_parsed(start);
+    }
+
+    /// Drop the first `len` bytes of the buffer, whose events are all queued.
+    /// What stays moves to a buffer of its own size, so one large event's
+    /// memory isn't held for the rest of the stream.
+    fn drop_parsed(&mut self, len: usize) {
+        if len > 0 {
+            self.sse_buffer = self.sse_buffer.split_off(len);
+        }
     }
 
     /// Parse a single SSE event string into a Val
@@ -802,11 +831,19 @@ impl HttpStreamIterator {
     fn parse_ndjson_chunk(&mut self, bytes: &Bytes) {
         self.sse_buffer.extend_from_slice(bytes);
 
-        while let Some(pos) = self.sse_buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.sse_buffer.drain(..=pos).collect();
+        let mut start = 0;
+        while let Some(len) = self.sse_buffer[self.scan.at..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            let end = self.scan.at + len + 1;
             self.pending_sse_events
-                .extend(Self::parse_ndjson_line(&line));
+                .extend(Self::parse_ndjson_line(&self.sse_buffer[start..end]));
+            start = end;
+            self.scan.at = end;
         }
+        self.drop_parsed(start);
+        self.scan.at = self.sse_buffer.len();
     }
 
     /// A line of NDJSON as its value, or as its text when it isn't JSON. None
@@ -1128,6 +1165,7 @@ async fn make_streaming_request(
         headers: response_headers.clone(),
         format: format.to_string(),
         sse_buffer: Vec::new(),
+        scan: BufferScan::default(),
         pending_sse_events: VecDeque::new(),
         done: false,
     };
@@ -1188,6 +1226,7 @@ mod tests {
             headers: ValIndexMap::default(),
             format: format.to_string(),
             sse_buffer: Vec::new(),
+            scan: BufferScan::default(),
             pending_sse_events: VecDeque::new(),
             done: false,
         }
@@ -1801,6 +1840,7 @@ mod tests {
             headers: ValIndexMap::default(),
             format: "sse".to_string(),
             sse_buffer: Vec::new(),
+            scan: BufferScan::default(),
             pending_sse_events: VecDeque::new(),
             done: false,
         };
@@ -2067,6 +2107,188 @@ mod tests {
             drain(iterator_over("ndjson", &[b"oops\n1\nlast"])),
             [Val::from("oops"), Val::Int(1), Val::from("last")]
         );
+    }
+
+    /// How chunks were read before the buffer remembered its place: from the
+    /// start each time. Slow on a long event, and the measure of what a stream
+    /// reads as.
+    struct Rescan {
+        sse: bool,
+        buffer: Vec<u8>,
+        queued: VecDeque<Val>,
+    }
+
+    impl Rescan {
+        fn push(&mut self, chunk: &[u8]) {
+            self.buffer.extend_from_slice(chunk);
+            while let Some((len, next)) = self.first_end() {
+                let whole: Vec<u8> = self.buffer.drain(..next).collect();
+                self.queued.extend(if self.sse {
+                    HttpStreamIterator::parse_sse_event(&String::from_utf8_lossy(&whole[..len]))
+                } else {
+                    HttpStreamIterator::parse_ndjson_line(&whole)
+                });
+            }
+        }
+
+        /// Where the first event or line ends, and where the next one starts.
+        fn first_end(&self) -> Option<(usize, usize)> {
+            let buffer = &self.buffer;
+            if !self.sse {
+                let len = buffer.iter().position(|byte| *byte == b'\n')?;
+                return Some((len, len + 1));
+            }
+            let mut line_start = 0;
+            let mut at = 0;
+            while at < buffer.len() {
+                let line_ending = match buffer[at] {
+                    b'\r' if buffer.get(at + 1) == Some(&b'\n') => 2,
+                    b'\r' | b'\n' => 1,
+                    _ => {
+                        at += 1;
+                        continue;
+                    }
+                };
+                if at == line_start {
+                    return Some((at, at + line_ending));
+                }
+                at += line_ending;
+                line_start = at;
+            }
+            None
+        }
+    }
+
+    /// Each chunk queues the same values, and leaves the same bytes waiting, as
+    /// reading the whole buffer again does. No byte that can't end anything is
+    /// read twice, so a long event costs its length and not its square.
+    fn assert_reads_like_a_rescan(format: &str, chunks: &[&[u8]]) {
+        let mut stream = iterator_over(format, &[]);
+        let mut rescan = Rescan {
+            sse: format == "sse",
+            buffer: Vec::new(),
+            queued: VecDeque::new(),
+        };
+        for chunk in chunks {
+            rescan.push(chunk);
+            let bytes = Bytes::copy_from_slice(chunk);
+            match format {
+                "sse" => stream.parse_sse_chunk(&bytes),
+                _ => stream.parse_ndjson_chunk(&bytes),
+            }
+            assert_eq!(
+                stream.pending_sse_events, rescan.queued,
+                "{format}: {chunks:?}"
+            );
+            assert_eq!(stream.sse_buffer, rescan.buffer, "{format}: {chunks:?}");
+            let unread = &stream.sse_buffer[stream.scan.at..];
+            assert!(
+                unread.is_empty() || (format == "sse" && unread == b"\r"),
+                "{format}: {unread:?} left to read again in {chunks:?}"
+            );
+        }
+    }
+
+    /// Every order of line endings and text, however the chunks fall.
+    #[test]
+    fn line_endings_read_the_same_however_they_were_chunked() {
+        const PARTS: [&[u8]; 3] = [b"data:1", b"\r", b"\n"];
+        for count in 1..=6u32 {
+            for order in 0..3usize.pow(count) {
+                let parts: Vec<&[u8]> = (0..count)
+                    .map(|i| PARTS[order / 3usize.pow(i) % 3])
+                    .collect();
+                for cuts in 0..1u32 << (count - 1) {
+                    let mut chunks: Vec<Vec<u8>> = vec![Vec::new()];
+                    for (i, part) in parts.iter().enumerate() {
+                        chunks.last_mut().unwrap().extend_from_slice(part);
+                        if cuts >> i & 1 == 1 {
+                            chunks.push(Vec::new());
+                        }
+                    }
+                    let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                    assert_reads_like_a_rescan("sse", &chunks);
+                    assert_reads_like_a_rescan("ndjson", &chunks);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_stream_reads_the_same_however_it_was_chunked() {
+        const PARTS: [&[u8]; 24] = [
+            b"\n",
+            b"\n",
+            b"\r\n",
+            b"\r",
+            b"\n\n",
+            b"\r\n\r\n",
+            b"\r\r",
+            b"data:",
+            b"data: ",
+            b"data: {\"n\":1}",
+            b"data: [DONE]",
+            b"event: delta",
+            b"event:",
+            b"id: 7",
+            b": keep-alive",
+            b"retry: 10",
+            b"{\"text\":\"a\\nb\"}",
+            b"null",
+            b" ",
+            "\u{feff}".as_bytes(),
+            "caf\u{e9} \u{20ac} \u{1f600}".as_bytes(),
+            b"\xff",
+            b"\xf0\x9f",
+            b"\0",
+        ];
+        // xorshift64: the same streams on every run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let mut stream = Vec::new();
+            for _ in 0..below(24) {
+                stream.extend_from_slice(PARTS[below(PARTS.len())]);
+            }
+            // Zero-length chunks come up too.
+            let longest = 1 + below(12);
+            let mut chunks = Vec::new();
+            let mut rest = stream.as_slice();
+            while !rest.is_empty() {
+                let (chunk, after) = rest.split_at(below(longest + 1).min(rest.len()));
+                chunks.push(chunk);
+                rest = after;
+            }
+            assert_reads_like_a_rescan("sse", &chunks);
+            assert_reads_like_a_rescan("ndjson", &chunks);
+        }
+    }
+
+    /// The end of a stream flushes what waits, though the scan is past it.
+    #[test]
+    fn a_long_event_in_small_chunks_arrives_whole() {
+        let text = "0123456789abcdef".repeat(4096);
+        for (format, head, tail) in [
+            ("sse", "data: ", "\r\n\r\n"),
+            ("sse", "data: ", ""),
+            ("ndjson", "", "\n"),
+            ("ndjson", "", ""),
+        ] {
+            let stream = format!("{head}\"{text}\"{tail}");
+            let chunks: Vec<&[u8]> = stream.as_bytes().chunks(100).collect();
+            let values = drain(iterator_over(format, &chunks));
+            assert_eq!(values.len(), 1, "{format}");
+            let value = match format {
+                "sse" => values[0].get("data").unwrap(),
+                _ => values[0].clone(),
+            };
+            assert_eq!(value, Val::from(text.as_str()), "{format}");
+        }
     }
 
     /// Characters of two, three and four bytes.

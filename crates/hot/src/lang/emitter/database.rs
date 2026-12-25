@@ -1,8 +1,9 @@
 use super::database_writer::{DatabaseWrite, DatabaseWriter};
 use super::postgres_safety::{sanitize_json_for_jsonb, sanitize_text_for_postgres};
-use super::{EngineEvent, EngineEventEmitter};
+use super::{CallCap, EngineEvent, EngineEventEmitter};
 use crate::blob::{BlobScope, BlobStore, MAX_INLINE_HARD_LIMIT_BYTES, SpillSource, omitted_val};
 use crate::db::DatabasePool;
+use crate::lang::emitter::record_json::{self, LARGE_LEAF_BYTES, RecordJson};
 use crate::lang::event::ExecutionContext;
 use crate::lang::masking::RecordMask;
 use crate::val::{ShapeIdentity, Val};
@@ -26,7 +27,7 @@ use uuid::Uuid;
 /// - Graceful shutdown with full data persistence
 #[derive(Clone)]
 struct EmitterShard {
-    event_sender: mpsc::UnboundedSender<EngineEvent>,
+    event_sender: mpsc::UnboundedSender<QueuedEvent>,
     flush_sender: mpsc::UnboundedSender<ProcessorFlushRequest>,
     shutdown_sender: mpsc::UnboundedSender<oneshot::Sender<()>>,
 }
@@ -72,13 +73,15 @@ enum CallDecision {
     Truncate,
 }
 
-/// The calls a run has recorded, and those it no longer records.
+/// The calls a run has recorded, and those it no longer records: the ones
+/// whose events still came here, and the ones its VMs counted (see [`CallCap`]).
 #[derive(Default)]
 struct RunCallBudget {
     recorded: usize,
     /// Calls recorded whose `call:stop` hasn't come yet.
     open: AHashSet<Uuid>,
     unrecorded: usize,
+    cap: Arc<CallCap>,
     last_seen: Option<Instant>,
     finished: bool,
 }
@@ -100,6 +103,15 @@ struct DatabaseEngineEventEmitterProcessor {
     max_calls_per_run: Arc<AtomicUsize>,
     call_budgets: CallBudgets,
     last_budget_prune: Instant,
+}
+
+/// An event on its way to the processor.
+struct QueuedEvent {
+    event: EngineEvent,
+    /// A call's args or return value, unless the event still has it.
+    value: Option<RecordJson>,
+    /// A call's flow, likewise.
+    flow: Option<RecordJson>,
 }
 
 struct ProcessorFlushRequest {
@@ -154,7 +166,7 @@ struct CallEngineEventBatch {
 /// A call's args, return value or flow, waiting to be masked and written.
 #[derive(Debug, Clone)]
 enum CallPayload {
-    Json(String),
+    Json(RecordJson),
     /// A value with a large leaf stays a value. The run already holds it, so
     /// this costs nothing, where JSON would write Bytes out at four times their
     /// size on every call they pass through, and blob storage takes the leaf as
@@ -163,7 +175,7 @@ enum CallPayload {
 }
 
 /// The size of leaf that keeps a call's payload a [`CallPayload::Large`].
-const LARGE_PAYLOAD_LEAF_BYTES: usize = 64 * 1024;
+const LARGE_PAYLOAD_LEAF_BYTES: usize = LARGE_LEAF_BYTES;
 
 const BATCH_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_REMASK_INTERVAL: Duration = Duration::from_secs(30);
@@ -195,7 +207,7 @@ impl DatabaseEngineEventEmitter {
         // run_id, so masking, blob spills, and per-run flushes run in parallel
         // without blocking sibling runs or flushing unrelated runs' call batches.
         for _ in 0..shard_count {
-            let (event_sender, mut event_receiver) = mpsc::unbounded_channel::<EngineEvent>();
+            let (event_sender, mut event_receiver) = mpsc::unbounded_channel::<QueuedEvent>();
             let (flush_sender, mut flush_receiver) =
                 mpsc::unbounded_channel::<ProcessorFlushRequest>();
             let (shutdown_sender, mut shutdown_receiver) =
@@ -286,7 +298,7 @@ impl DatabaseEngineEventEmitter {
         let writer = DatabaseWriter::new(Arc::clone(&db));
 
         // Create event processing channel
-        let (event_sender, mut event_receiver) = mpsc::unbounded_channel::<EngineEvent>();
+        let (event_sender, mut event_receiver) = mpsc::unbounded_channel::<QueuedEvent>();
         let (flush_sender, mut flush_receiver) = mpsc::unbounded_channel::<ProcessorFlushRequest>();
 
         // Create shutdown channel
@@ -517,10 +529,11 @@ impl DatabaseEngineEventEmitterProcessor {
         let Some(budget) = budgets.get_mut(&run_id) else {
             return;
         };
-        if !budget.finished && budget.unrecorded > 0 {
+        let unrecorded = budget.unrecorded as u64 + budget.cap.counted();
+        if !budget.finished && unrecorded > 0 {
             self.writer.write(DatabaseWrite::RunInfo {
                 run_id,
-                info: serde_json::json!({ "untraced_calls": budget.unrecorded }),
+                info: serde_json::json!({ "untraced_calls": unrecorded }),
             });
         }
         budget.finished = true;
@@ -541,27 +554,27 @@ impl DatabaseEngineEventEmitterProcessor {
             } else {
                 IDLE_CALL_BUDGET_TTL
             };
-            budget.last_seen.is_some_and(|seen| seen.elapsed() < ttl)
+            // A VM that only counts its calls doesn't say when it makes one.
+            let counting = !budget.finished && Arc::strong_count(&budget.cap) > 1;
+            counting || budget.last_seen.is_some_and(|seen| seen.elapsed() < ttl)
         });
     }
 
     /// Process a single event - sends critical events immediately, batches others
-    async fn process_event(&mut self, event: EngineEvent) {
-        if event.event_type == CALLS_TRUNCATED_EVENT {
-            self.record_truncation(&event);
-            return;
+    async fn process_event(&mut self, queued: QueuedEvent) {
+        let QueuedEvent { event, value, flow } = queued;
+        match event.event_type.as_str() {
+            CALLS_TRUNCATED_EVENT => self.record_truncation(&event),
+            "call:start" => self.handle_call_start_batch(&event, value, flow),
+            "call:stop" => self.handle_call_stop_batch(&event, value),
+            "run:stop" | "run:fail" | "run:cancel" => {
+                // After the run's own write, which the match below sends.
+                let run_id = event.execution_context.run_id;
+                self.process_run_event(event).await;
+                self.finish_call_budget(run_id);
+            }
+            _ => self.process_run_event(event).await,
         }
-        if matches!(
-            event.event_type.as_str(),
-            "run:stop" | "run:fail" | "run:cancel"
-        ) {
-            // After the run's own write, which the match below sends.
-            let run_id = event.execution_context.run_id;
-            self.process_run_event(event).await;
-            self.finish_call_budget(run_id);
-            return;
-        }
-        self.process_run_event(event).await;
     }
 
     async fn process_run_event(&mut self, event: EngineEvent) {
@@ -632,12 +645,6 @@ impl DatabaseEngineEventEmitterProcessor {
                     event_time: event.event_time,
                     cancellation,
                 });
-            }
-            "call:start" => {
-                self.handle_call_start_batch(&event);
-            }
-            "call:stop" => {
-                self.handle_call_stop_batch(&event);
             }
             // Note: "stream:data" events are no longer persisted to the database.
             // They are delivered in real-time via Redis Streams and are ephemeral.
@@ -721,16 +728,53 @@ impl DatabaseEngineEventEmitterProcessor {
         ctx: &ExecutionContext,
         source: SpillSource,
         source_id: &str,
-    ) -> Option<String> {
-        match payload? {
+    ) -> Option<RecordJson> {
+        let json = match payload? {
             CallPayload::Json(json) => {
-                let masked = Self::mask_call_payload(Some(json), ctx)?;
+                let mask = RecordMask::new(&ctx.secret_values, &ctx.secret_value_hashes);
+                let masked = match json.masked(&mask) {
+                    Some(masked) => {
+                        if let Some(inline) = Self::inline_payload(blob_store, &masked, ctx) {
+                            return Some(inline);
+                        }
+                        masked.text().into_owned()
+                    }
+                    None => Self::mask_call_payload(Some(json.text().into_owned()), ctx)?,
+                };
                 Self::finalize_masked_json(blob_store, masked, ctx, source, source_id).await
             }
             CallPayload::Large(value) => {
                 Self::finalize_large_payload(blob_store, value, ctx, source, source_id).await
             }
-        }
+        };
+        json.map(RecordJson::from)
+    }
+
+    /// What [`Self::finalize_masked_json`] makes of `masked` when all of it
+    /// stays inline, without writing out what it shares with other calls.
+    /// `None` when some of it may not.
+    fn inline_payload(
+        blob_store: &Option<Arc<BlobStore>>,
+        masked: &RecordJson,
+        ctx: &ExecutionContext,
+    ) -> Option<RecordJson> {
+        let inline = match blob_store.as_ref().filter(|s| s.config().enabled()) {
+            Some(store)
+                if ctx.org_id.is_some()
+                    && masked.size() >= store.config().spill_threshold_bytes =>
+            {
+                if masked.size() > store.config().max_inline_bytes {
+                    return None;
+                }
+                let (reread, largest_leaf) = masked.reread()?;
+                if largest_leaf >= store.config().spill_threshold_bytes {
+                    return None;
+                }
+                reread
+            }
+            _ => masked.clone(),
+        };
+        (inline.size() <= MAX_INLINE_HARD_LIMIT_BYTES).then_some(inline)
     }
 
     /// As [`Self::finalize_call_payload`], without writing a value's large
@@ -1077,13 +1121,23 @@ impl DatabaseEngineEventEmitterProcessor {
         Self::prepared_call_payload(&v.to_record_repr())
     }
 
+    /// A call's payload: its `json` if it was queued as that, or else what the
+    /// event has.
+    fn queued_payload(json: Option<RecordJson>, value: Option<&Val>) -> Option<CallPayload> {
+        json.map(CallPayload::Json).or_else(|| {
+            value
+                .filter(|value| !matches!(value, Val::Null))
+                .map(Self::prepared_call_payload)
+        })
+    }
+
     fn prepared_call_payload(v: &Val) -> CallPayload {
         let storage_val = v.clone();
         if crate::blob::count_large_leaves(&storage_val, LARGE_PAYLOAD_LEAF_BYTES) > 0 {
             return CallPayload::Large(storage_val);
         }
         let raw = serde_json::to_string(&storage_val).unwrap_or_default();
-        CallPayload::Json(sanitize_json_for_jsonb(&raw).into_owned())
+        CallPayload::Json(raw.into())
     }
 
     /// Mask a serialized call payload. See [`crate::lang::masking`].
@@ -1108,7 +1162,12 @@ impl DatabaseEngineEventEmitterProcessor {
         RecordMask::new(&ctx.secret_values, &ctx.secret_value_hashes).mask_val(val.clone())
     }
 
-    fn handle_call_start_batch(&mut self, event: &EngineEvent) {
+    fn handle_call_start_batch(
+        &mut self,
+        event: &EngineEvent,
+        args: Option<RecordJson>,
+        flow: Option<RecordJson>,
+    ) {
         if let Val::Map(data) = &event.event_data {
             let run_id = event.execution_context.run_id;
             let call_id = data.get(&Val::from("call_id")).and_then(|v| {
@@ -1166,13 +1225,7 @@ impl DatabaseEngineEventEmitterProcessor {
                     .and_then(|v| if let Val::Int(i) = v { Some(*i) } else { None })
                     .unwrap_or(0);
 
-                let args = data.get(&Val::from("args")).and_then(|v| {
-                    if matches!(v, Val::Null) {
-                        None
-                    } else {
-                        Some(Self::prepared_call_payload(v))
-                    }
-                });
+                let args = Self::queued_payload(args, data.get(&Val::from("args")));
 
                 let file = data.get(&Val::from("file")).and_then(|v| {
                     if let Val::Str(s) = v {
@@ -1193,13 +1246,7 @@ impl DatabaseEngineEventEmitterProcessor {
                     .and_then(|v| if let Val::Int(i) = v { Some(*i) } else { None });
 
                 // Extract flow context if present (for parallel, cond, cond_all, pipe flows)
-                let flow = data.get(&Val::from("flow")).and_then(|v| {
-                    if matches!(v, Val::Null) {
-                        None
-                    } else {
-                        Some(Self::prepared_call_payload(v))
-                    }
-                });
+                let flow = Self::queued_payload(flow, data.get(&Val::from("flow")));
 
                 let key = (run_id, call_id);
 
@@ -1243,7 +1290,7 @@ impl DatabaseEngineEventEmitterProcessor {
         }
     }
 
-    fn handle_call_stop_batch(&mut self, event: &EngineEvent) {
+    fn handle_call_stop_batch(&mut self, event: &EngineEvent, return_value: Option<RecordJson>) {
         if let Val::Map(data) = &event.event_data {
             let run_id = event.execution_context.run_id;
             let call_id = data.get(&Val::from("call_id")).and_then(|v| {
@@ -1255,13 +1302,8 @@ impl DatabaseEngineEventEmitterProcessor {
             });
 
             if let Some(call_id) = call_id {
-                let return_value = data.get(&Val::from("return_value")).and_then(|v| {
-                    if matches!(v, Val::Null) {
-                        None
-                    } else {
-                        Some(Self::prepared_call_payload(v))
-                    }
-                });
+                let return_value =
+                    Self::queued_payload(return_value, data.get(&Val::from("return_value")));
 
                 // `error` is bound as plain `text` (not jsonb), but Postgres
                 // text columns also reject raw NUL bytes. Sanitize so a
@@ -1368,6 +1410,7 @@ impl DatabaseEngineEventEmitter {
         }
         budget.unrecorded += 1;
         if budget.unrecorded == 1 {
+            budget.cap.pass();
             CallDecision::Truncate
         } else {
             CallDecision::Skip
@@ -1404,10 +1447,60 @@ fn prepare_record_value(run: Uuid, value: &Val) -> Val {
         prepared
     })
 }
-fn prepare_record_event(mut event: EngineEvent) -> EngineEvent {
+
+/// Let go of the values this thread keeps to record them again.
+fn forget_thread_records() {
+    record_json::forget();
+    // The thread may be ending.
+    let _ = RECORD_CACHE.try_with(std::cell::RefCell::take);
+}
+
+/// Every VM has one, so when a run's code on a thread is done, by returning,
+/// halting or panicking, the thread lets go of the values it recorded. They
+/// aren't masked, and a pooled thread can wait long for its next run.
+#[derive(Default)]
+pub(crate) struct ThreadRecords(());
+
+impl Drop for ThreadRecords {
+    fn drop(&mut self) {
+        forget_thread_records();
+    }
+}
+
+/// The parts of what `event` is queued with, for a test to see whether a
+/// thread still has them.
+#[cfg(test)]
+pub(crate) fn watch_recorded(
+    event: EngineEvent,
+) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+    let queued = prepare_record_event(event);
+    let json = queued.value.iter().chain(&queued.flow);
+    json.flat_map(RecordJson::watch_parts).collect()
+}
+
+fn prepare_record_event(mut event: EngineEvent) -> QueuedEvent {
+    let run = event.execution_context.run_id;
+    let mut call_json = |field: &str| {
+        let Val::Map(data) = &mut event.event_data else {
+            return None;
+        };
+        let value = Arc::make_mut(data).get_mut(&Val::from(field))?;
+        if matches!(value, Val::Null) {
+            return None;
+        }
+        let json = record_json::record_json(run, value, field == "args");
+        *value = match json {
+            Some(_) => Val::Null,
+            None => prepare_record_value(run, value),
+        };
+        json
+    };
+    let (value, flow) = match event.event_type.as_str() {
+        "call:start" => (call_json("args"), call_json("flow")),
+        "call:stop" => (call_json("return_value"), None),
+        _ => (None, None),
+    };
     let fields: &[&str] = match event.event_type.as_str() {
-        "call:start" => &["args", "flow"],
-        "call:stop" => &["return_value", "flow"],
         "run:stop" => &["result"],
         "run:fail" => &["failure", "err", "origin"],
         "run:cancel" => &["cancellation", "data", "origin"],
@@ -1416,11 +1509,15 @@ fn prepare_record_event(mut event: EngineEvent) -> EngineEvent {
     if let Val::Map(data) = &mut event.event_data {
         for field in fields {
             if let Some(value) = Arc::make_mut(data).get_mut(&Val::from(*field)) {
-                *value = prepare_record_value(event.execution_context.run_id, value);
+                *value = prepare_record_value(run, value);
             }
         }
     }
-    event
+    if !fields.is_empty() {
+        // Another thread than the run's can say that it ended.
+        forget_thread_records();
+    }
+    QueuedEvent { event, value, flow }
 }
 
 impl EngineEventEmitter for DatabaseEngineEventEmitter {
@@ -1478,6 +1575,16 @@ impl EngineEventEmitter for DatabaseEngineEventEmitter {
         Box::pin(async move { self.flush_processor(Some(run_id)).await })
     }
 
+    fn call_cap(&self, run_id: Uuid) -> Option<Arc<CallCap>> {
+        if self.max_calls_per_run.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut budgets = lock_call_budgets(&self.call_budgets);
+        let budget = budgets.entry(run_id).or_default();
+        budget.last_seen = Some(Instant::now());
+        Some(Arc::clone(&budget.cap))
+    }
+
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async move { self.shutdown_impl().await })
     }
@@ -1500,6 +1607,7 @@ impl Clone for DatabaseEngineEventEmitter {
 mod tests {
     use super::*;
     use crate::lang::bytecode::LambdaInfo;
+    use crate::lang::emitter::CallCounter;
     use crate::lang::runtime::function_ref::FunctionRef;
     use crate::val;
     use sqlx::Row;
@@ -1538,6 +1646,149 @@ mod tests {
         assert_eq!(prepare_record_value(Uuid::now_v7(), &value), value);
         drop(value);
         assert!(weak.upgrade().is_none());
+    }
+
+    /// A lazy argument that was passed `value`, as a call gets it.
+    fn lazy(value: Val) -> Val {
+        use crate::lang::bytecode::{Instruction, LambdaParts};
+        Val::Box(Box::new(LambdaInfo::from(LambdaParts {
+            parameters: vec![],
+            instructions: vec![
+                Instruction::LoadVar {
+                    dest: 0,
+                    var_name: 0,
+                },
+                Instruction::Return { value: 0 },
+            ],
+            register_count: 1,
+            moves: Vec::new(),
+            capture_vars: vec!["value".to_string()],
+            closure_env: [("value".to_string(), value)].into_iter().collect(),
+            defining_namespace: "::hot::test".to_string(),
+            is_lazy_param: true,
+            structural_hash_cache: Default::default(),
+            defining_frame: None,
+            result_params: Vec::new(),
+            overloads: None,
+        })))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lazy_null_is_stored_as_no_value() {
+        let db = crate::db::test_db().await;
+        let execution_context = persisted_execution_context(&db).await;
+        let emitter = DatabaseEngineEventEmitter::new_with_pool(db.clone());
+        emitter.emit(EngineEvent::run_start(&execution_context));
+        let mut calls = Vec::new();
+        for value in [Val::Null, Val::from("text")] {
+            let call = Uuid::now_v7();
+            calls.push(call);
+            emitter.emit(EngineEvent::call_start(
+                &execution_context,
+                call,
+                None,
+                "::hot::test/call".to_string(),
+                "::hot::test/call".to_string(),
+                "run/test".to_string(),
+                0,
+                vec![lazy(value.clone())],
+                None,
+                chrono::Utc::now(),
+                Some(lazy(value.clone())),
+            ));
+            emitter.emit(EngineEvent::call_stop(
+                &execution_context,
+                call,
+                Some(lazy(value)),
+                None,
+                chrono::Utc::now(),
+                1,
+            ));
+        }
+        emitter.shutdown().await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        type Stored = (Option<String>, Option<String>, Option<String>);
+        let mut stored = Vec::new();
+        for call in calls {
+            let row: Stored =
+                sqlx::query_as("SELECT args, return_value, flow FROM call WHERE call_id = ?")
+                    .bind(call)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            stored.push(row);
+        }
+        let text = |json: &str| Some(json.to_string());
+        assert_eq!(stored[0], (text("[null]"), None, None));
+        let all = (text(r#"["text"]"#), text(r#""text""#), text(r#""text""#));
+        assert_eq!(stored[1], all);
+    }
+
+    /// Returning, halting and panicking all end with the VM being dropped.
+    #[test]
+    fn a_thread_keeps_nothing_it_recorded_once_its_vm_is_gone() {
+        use crate::lang::bytecode::BytecodeProgram;
+        use crate::lang::runtime::vm::VirtualMachine;
+        let context = ExecutionContext::new(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            crate::db::run::RunType::Run.as_id(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let vm = || {
+            VirtualMachine::new(
+                Arc::new(BytecodeProgram::new()),
+                None,
+                Arc::new(IndexMap::new()),
+                Arc::new(IndexMap::new()),
+                Arc::new(IndexMap::new()),
+                Arc::new(Default::default()),
+                None,
+            )
+        };
+        let keeps = || {
+            let whole_values = RECORD_CACHE.with_borrow(|cache| cache.1.len());
+            (record_json::keeps_any(), whole_values > 0)
+        };
+        let record = || {
+            for length in [2_000, LARGE_LEAF_BYTES] {
+                let value = Val::vec(vec![Val::from("a".repeat(length))]);
+                prepare_record_event(EngineEvent::call_stop(
+                    &context,
+                    Uuid::now_v7(),
+                    Some(value),
+                    None,
+                    chrono::Utc::now(),
+                    1,
+                ));
+            }
+            assert_eq!(keeps(), (true, true));
+        };
+
+        let running = vm();
+        record();
+        drop(running);
+        assert_eq!(keeps(), (false, false));
+
+        let panicked: std::thread::Result<()> =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _running = vm();
+                record();
+                panic!("in the run's code");
+            }));
+        assert!(panicked.is_err());
+        assert_eq!(keeps(), (false, false));
+
+        // The end of the run, which a thread without a VM can record too.
+        record();
+        let failure = Val::vec(vec![Val::from("why")]);
+        prepare_record_event(EngineEvent::run_fail(&context, failure));
+        assert_eq!(keeps(), (false, false));
     }
 
     #[test]
@@ -1579,6 +1830,7 @@ mod tests {
         else {
             panic!("a small value is recorded as JSON");
         };
+        let json = json.text();
 
         assert!(!json.contains("\"$box\""));
         assert!(!json.contains("instructions"));
@@ -1768,11 +2020,22 @@ mod tests {
             )
         };
         emitter.emit(call(root, None));
-        for _ in 0..5 {
+        let cap = emitter.call_cap(execution_context.run_id).unwrap();
+        for made in 2..=6 {
             let child = Uuid::now_v7();
             emitter.emit(call(child, Some(root)));
             emitter.emit(stop(child));
+            assert_eq!(cap.is_passed(), made > 3, "{made} calls");
         }
+        // The calls the run's VMs only counted, in one that is gone and one
+        // that still runs.
+        let count = |calls: usize| {
+            let counter = CallCounter::new(emitter.call_cap(execution_context.run_id).unwrap());
+            (0..calls).for_each(|_| counter.add_one());
+            counter
+        };
+        drop(count(4));
+        let running = count(2);
         emitter.emit(stop(root));
         emitter.emit(EngineEvent::run_stop(&execution_context, Val::Null));
         emitter.shutdown().await.unwrap();
@@ -1796,7 +2059,12 @@ mod tests {
         let info: serde_json::Value = serde_json::from_str(&info).unwrap();
         assert_eq!(info["call_tracing"], "truncated");
         assert_eq!(info["traced_calls_limit"], 3);
-        assert_eq!(info["untraced_calls"], 3);
+        assert_eq!(info["untraced_calls"], 3 + 4 + 2);
+        drop(running);
+
+        let uncapped = DatabaseEngineEventEmitter::new_with_pool(crate::db::test_db().await)
+            .with_max_calls_per_run(0);
+        assert!(uncapped.call_cap(execution_context.run_id).is_none());
     }
 
     #[tokio::test]
@@ -2923,6 +3191,253 @@ mod tests {
             .unwrap()
             .get("result");
         assert!(!result.contains(LATE_SECRET), "{result}");
+    }
+
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+        fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
+            &from[self.below(from.len())]
+        }
+    }
+
+    /// Values for a run to build others from.
+    fn leaves(random: &mut Random) -> Vec<Val> {
+        let long = "The quick brown fox jumps over the lazy dog. ";
+        let mut leaves: Vec<Val> = [
+            "",
+            "plain",
+            "quotes \" and \\ and \n lines \u{1}",
+            "\0 null, \\u0000 as text, \\ud800 alone",
+            "naïve ключ 键 🔥",
+            "https://user:hunter2-hunter2@example.com/path",
+            "https://example.com",
+            "someone@example.com",
+            "password=hunter2-hunter2&page=2",
+            r#"{"api_key": "sk-live-0123456789", "n": 1}"#,
+            "a body: Bytes([112, 97, 115, 115, 119, 111, 114, 100, 61, 120, 121])",
+            "sk-live-abcdef0123456789",
+        ]
+        .map(Val::from)
+        .to_vec();
+        leaves.extend(
+            [
+                "1.50",
+                "-0.000001",
+                "1e30",
+                "123456789012345678901234567890",
+            ]
+            .map(|number| serde_json::from_str::<Val>(number).unwrap()),
+        );
+        leaves.extend([
+            Val::Null,
+            Val::Bool(true),
+            Val::Int(7),
+            Val::Int(i64::MIN),
+            Val::Byte(9),
+            Val::bytes(b"password=hunter2-hunter2".to_vec()),
+            Val::bytes(vec![1, 2, 3]),
+            Val::Box(Box::new(FunctionRef::new("::hot::math/add".to_string()))),
+            lazy(Val::Null),
+            lazy(Val::from("captured")),
+        ]);
+        for length in [200, 400, 900, 1500] {
+            leaves.push(Val::from(
+                long.repeat(1 + random.below(length) / long.len()),
+            ));
+        }
+        leaves
+    }
+
+    fn some_map(random: &mut Random, pool: &[Val]) -> Val {
+        const KEYS: &[&str] = &[
+            "id",
+            "text",
+            "messages",
+            "state",
+            "password",
+            "x-api-key",
+            "$type",
+            "$val",
+            "$box",
+            "a \"key\"",
+            "ключ",
+            "1",
+            "\0",
+            "\u{fffd}",
+            "$serde_json::private::Number",
+        ];
+        const TYPES: &[&str] = &[
+            "::app/State",
+            "::app/State",
+            "::hot::type/Bytes",
+            "::hot::type/Byte",
+            "::hot::blob/BlobRef",
+        ];
+        let mut map = crate::val::ValIndexMap::default();
+        for _ in 0..1 + random.below(6) {
+            let key = match random.below(12) {
+                0 => Val::Int(1),
+                1 => Val::Bool(true),
+                2 => random.pick(pool).clone(),
+                _ => Val::from(*random.pick(KEYS)),
+            };
+            let value = match &key {
+                Val::Str(key) if &**key == "$type" && random.below(4) > 0 => {
+                    Val::from(*random.pick(TYPES))
+                }
+                _ => random.pick(pool).clone(),
+            };
+            map.insert(key, value);
+        }
+        Val::map(map)
+    }
+
+    /// The payload that writing out, masking and storing `value` by itself gives.
+    async fn stored_alone(
+        blob_store: &Option<Arc<BlobStore>>,
+        value: &Val,
+        ctx: &ExecutionContext,
+    ) -> String {
+        type Processor = DatabaseEngineEventEmitterProcessor;
+        const SOURCE: SpillSource = SpillSource::CallArgs;
+        let repr = value.to_record_repr();
+        let stored = if crate::blob::count_large_leaves(&repr, LARGE_PAYLOAD_LEAF_BYTES) > 0 {
+            Processor::finalize_large_payload(blob_store, repr, ctx, SOURCE, "call").await
+        } else {
+            let json = serde_json::to_string(&repr).unwrap();
+            let json = sanitize_json_for_jsonb(&json).into_owned();
+            let masked = Processor::mask_call_payload(Some(json), ctx).unwrap();
+            Processor::finalize_masked_json(blob_store, masked, ctx, SOURCE, "call").await
+        };
+        sanitize_json_for_jsonb(&stored.unwrap()).into_owned()
+    }
+
+    /// The payload a call passed `args` stores.
+    async fn stored_payload(
+        blob_store: &Option<Arc<BlobStore>>,
+        args: Vec<Val>,
+        ctx: &ExecutionContext,
+    ) -> (String, bool) {
+        let name = || "::hot::test/call".to_string();
+        let queued = prepare_record_event(EngineEvent::call_start(
+            ctx,
+            Uuid::now_v7(),
+            None,
+            name(),
+            name(),
+            name(),
+            0,
+            args,
+            None,
+            chrono::Utc::now(),
+            None,
+        ));
+        let shares = queued.value.as_ref().is_some_and(RecordJson::has_parts);
+        let stored = DatabaseEngineEventEmitterProcessor::finalize_call_payload(
+            blob_store,
+            DatabaseEngineEventEmitterProcessor::queued_payload(
+                queued.value,
+                queued.event.event_data.get("args").as_ref(),
+            ),
+            ctx,
+            SpillSource::CallArgs,
+            "call",
+        )
+        .await;
+        (stored.unwrap().text().into_owned(), shares)
+    }
+
+    /// Calls that share parts of their args, some changed in place in between,
+    /// some registered as secrets, store what each would alone.
+    #[tokio::test]
+    async fn calls_that_share_values_store_what_each_would_alone() {
+        let db = crate::db::test_db().await;
+        let (blob_store, _tmp) = test_blob_store(&db);
+        let run = persisted_execution_context(&db).await;
+        let reference_ids =
+            regex::Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                .unwrap();
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut shared, mut masked, mut spilled) = (0, 0, 0);
+        for round in 0..80 {
+            let blob_store = (round % 2 == 1).then(|| blob_store.clone());
+            let mut ctx = run.clone();
+            ctx.secret_values = Default::default();
+            let mut pool = leaves(&mut random);
+            for _ in 0..80 {
+                let at = random.below(pool.len());
+                match random.below(20) {
+                    0..=4 => {
+                        let map = some_map(&mut random, &pool);
+                        pool.push(map);
+                    }
+                    5..=6 => {
+                        let items = (0..1 + random.below(70))
+                            .map(|_| random.pick(&pool).clone())
+                            .collect();
+                        pool.push(Val::vec(items));
+                    }
+                    7 => {
+                        let text = random.pick(&pool[..12]).clone();
+                        pool.push(many_small_rows(30 + random.below(80), &text.to_string()));
+                    }
+                    // Taken out, so that the write is in place if nothing else
+                    // holds the value.
+                    8..=11 => {
+                        let mut value = std::mem::replace(&mut pool[at], Val::Null);
+                        let item = random.pick(&pool).clone();
+                        match &mut value {
+                            Val::Vec(items) => Arc::make_mut(items).push(item),
+                            Val::Map(entries) => {
+                                Arc::make_mut(entries).insert(Val::from("text"), item);
+                            }
+                            _ => {}
+                        }
+                        pool[at] = value;
+                    }
+                    12 if round % 4 >= 2 => match random.below(5) {
+                        0 => ctx.secret_values.register(&pool[at]),
+                        1 => ctx.secret_values.register_exact(&pool[at]),
+                        2 => ctx.secret_values.register_minted(&pool[at]),
+                        3 => ctx.secret_values.register_key(&pool[at]),
+                        _ => crate::lang::hot::ctx::hash_secret_value_recursive(
+                            &pool[at],
+                            &mut ctx.secret_value_hashes,
+                        ),
+                    },
+                    _ => {
+                        let args = vec![pool[at].clone(), random.pick(&pool).clone()];
+                        let alone = Val::vec(args.clone());
+                        let alone = stored_alone(&blob_store, &alone, &ctx).await;
+                        let (stored, shares) = stored_payload(&blob_store, args, &ctx).await;
+                        shared += usize::from(shares);
+                        masked += usize::from(shares && alone.contains("<secret>"));
+                        if blob_store.is_some() && alone.contains("::hot::blob/BlobRef") {
+                            spilled += 1;
+                            let without_ids =
+                                |json: &str| reference_ids.replace_all(json, "id").into_owned();
+                            assert_eq!(without_ids(&stored), without_ids(&alone));
+                        } else {
+                            assert_eq!(stored, alone);
+                        }
+                    }
+                }
+                for value in [at, pool.len() - 1] {
+                    if crate::blob::estimate_val_size(&pool[value]) > 50_000 {
+                        pool[value] = Val::Null;
+                    }
+                }
+            }
+        }
+        assert!(shared > 50, "{shared} payloads shared parts");
+        assert!(masked > 5, "{masked} of them were masked");
+        assert!(spilled > 5, "{spilled} were spilled");
     }
 
     /// Without any secret registered, credential fields go and the rest of a

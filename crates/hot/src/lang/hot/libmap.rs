@@ -378,6 +378,10 @@ pub fn get_hotlib_map() -> &'static HotLibMap {
             HotLibFn::LibFn(coll::assoc_in),
         );
         map.insert(
+            "::hot::coll/update".to_string(),
+            HotLibFn::vm_callback(coll::update),
+        );
+        map.insert(
             "::hot::coll/update-in".to_string(),
             HotLibFn::vm_callback(coll::update_in),
         );
@@ -1657,6 +1661,10 @@ pub fn get_hotlib_map() -> &'static HotLibMap {
         // Comparison functions
         map.insert("::hot::cmp/eq".to_string(), HotLibFn::LibFn(cmp::eq));
         map.insert("::hot::cmp/ne".to_string(), HotLibFn::LibFn(cmp::ne));
+        map.insert(
+            "::hot::cmp/in".to_string(),
+            HotLibFn::vm_callback(cmp::is_in),
+        );
         map.insert("::hot::cmp/gt".to_string(), HotLibFn::LibFn(cmp::gt));
         map.insert("::hot::cmp/lt".to_string(), HotLibFn::LibFn(cmp::lt));
         map.insert("::hot::cmp/gte".to_string(), HotLibFn::LibFn(cmp::gte));

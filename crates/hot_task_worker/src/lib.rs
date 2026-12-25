@@ -9203,7 +9203,7 @@ async fn load_bytecode(
         // Only an authorized local live build may inherit this host's resources.
         hot::lang::hot::resource::set_build_registry(
             *build_id,
-            Arc::new(hot::lang::hot::resource::get_registry()),
+            hot::lang::hot::resource::get_registry(),
         );
 
         // Live builds reuse one mutable `build_id` across edits, so cache

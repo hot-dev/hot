@@ -56,10 +56,10 @@ pub struct ResourceRegistry {
     pub roots: Vec<PathBuf>,
 }
 
-static REGISTRY: OnceLock<RwLock<ResourceRegistry>> = OnceLock::new();
+static REGISTRY: OnceLock<RwLock<Arc<ResourceRegistry>>> = OnceLock::new();
 
-fn registry_lock() -> &'static RwLock<ResourceRegistry> {
-    REGISTRY.get_or_init(|| RwLock::new(ResourceRegistry::default()))
+fn registry_lock() -> &'static RwLock<Arc<ResourceRegistry>> {
+    REGISTRY.get_or_init(RwLock::default)
 }
 
 /// Per-build registry cache. Workers populate this once per bundle build
@@ -85,16 +85,16 @@ thread_local! {
 /// Replace the project-global registry. Called by the engine during
 /// startup, by `hot dev` after a watcher refresh, and by tests.
 pub fn set_registry(registry: ResourceRegistry) {
-    *registry_lock().write() = registry;
+    *registry_lock().write() = Arc::new(registry);
 }
 
 /// Read-only snapshot of the current registry. Honors the thread-local
 /// override (set by the task worker during task execution) before falling
 /// back to the process-global registry.
-pub fn get_registry() -> ResourceRegistry {
+pub fn get_registry() -> Arc<ResourceRegistry> {
     let thread_local = THREAD_REGISTRY.with(|r| r.borrow().clone());
     if let Some(reg) = thread_local {
-        return (*reg).clone();
+        return reg;
     }
     registry_lock().read().clone()
 }
@@ -148,7 +148,7 @@ pub fn remove_build_registry(build_id: &Uuid) -> Option<Arc<ResourceRegistry>> {
 
 /// Clear the registry (for tests).
 pub fn clear_registry() {
-    *registry_lock().write() = ResourceRegistry::default();
+    *registry_lock().write() = Arc::default();
     build_registries_lock().write().clear();
     THREAD_REGISTRY.with(|r| *r.borrow_mut() = None);
 }

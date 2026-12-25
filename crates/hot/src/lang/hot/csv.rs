@@ -8,8 +8,7 @@
 use crate::lang::hot::iter::{HotIterator, IteratorBox, VecIterator};
 use crate::lang::hot::r#type::{HotResult, untype_recursive};
 use crate::lang::runtime::limits;
-use crate::val::ValIndexMap;
-use crate::val::{Val, tagged_type_name};
+use crate::val::{Val, ValIndexMap, ValStr, tagged_type_name};
 use crate::validate_args_range;
 use ahash::AHashSet;
 use fastnum::D256;
@@ -75,7 +74,7 @@ fn char_option(name: &str, value: &Val) -> Result<u8, String> {
     }
 }
 
-fn columns_option(value: &Val) -> Result<Vec<Arc<str>>, String> {
+fn columns_option(value: &Val) -> Result<Vec<ValStr>, String> {
     let Val::Vec(items) = value else {
         return Err("option \"columns\" must be a Vec of Str".to_string());
     };
@@ -84,7 +83,7 @@ fn columns_option(value: &Val) -> Result<Vec<Arc<str>>, String> {
         let Val::Str(name) = item else {
             return Err("option \"columns\" must be a Vec of Str".to_string());
         };
-        names.push(Arc::clone(name));
+        names.push(name.clone());
     }
     check_names(names.iter().map(|name| &**name))?;
     if names.is_empty() {
@@ -161,7 +160,7 @@ impl CellType {
     }
 }
 
-fn types_option(value: &Val) -> Result<Vec<(Arc<str>, CellType)>, String> {
+fn types_option(value: &Val) -> Result<Vec<(ValStr, CellType)>, String> {
     let Val::Map(map) = value else {
         return Err("option \"types\" must be a Map of column name to type".to_string());
     };
@@ -180,7 +179,7 @@ fn types_option(value: &Val) -> Result<Vec<(Arc<str>, CellType)>, String> {
                 ));
             }
         };
-        types.push((Arc::clone(column), cell_type));
+        types.push((column.clone(), cell_type));
     }
     Ok(types)
 }
@@ -195,8 +194,8 @@ struct ReadOpts {
     skip_empty: bool,
     strict: bool,
     has_header: bool,
-    columns: Option<Vec<Arc<str>>>,
-    types: Vec<(Arc<str>, CellType)>,
+    columns: Option<Vec<ValStr>>,
+    types: Vec<(ValStr, CellType)>,
 }
 
 impl ReadOpts {
@@ -463,10 +462,10 @@ enum RowShape {
     Plain { width: Option<usize> },
 }
 
-fn row_shape(names: &[Arc<str>], types: &[(Arc<str>, CellType)]) -> Result<RowShape, String> {
+fn row_shape(names: &[ValStr], types: &[(ValStr, CellType)]) -> Result<RowShape, String> {
     let template = names
         .iter()
-        .map(|name| (Val::Str(Arc::clone(name)), Val::Null))
+        .map(|name| (Val::Str(name.clone()), Val::Null))
         .collect();
     let mut column_types = vec![None; names.len()];
     for (column, cell_type) in types {
@@ -491,7 +490,7 @@ struct RowReader<R> {
     skip_header: bool,
     strict: bool,
     skip_empty: bool,
-    types: Vec<(Arc<str>, CellType)>,
+    types: Vec<(ValStr, CellType)>,
     /// The line the current record starts on.
     line: u64,
     row: u64,
@@ -586,7 +585,7 @@ impl<R: Read> RowReader<R> {
                 continue;
             }
             if let RowShape::FromHeader = self.shape {
-                let names: Vec<Arc<str>> = self.record.iter().map(Arc::from).collect();
+                let names: Vec<ValStr> = self.record.iter().map(ValStr::from).collect();
                 check_names(names.iter().map(|name| &**name))
                     .map_err(|error| format!("line {}: {error}", self.line))?;
                 self.shape = row_shape(&names, &self.types)?;
@@ -852,7 +851,7 @@ pub fn iter_tsv(args: &[Val]) -> HotResult<Val> {
 struct WriteOpts {
     delimiter: u8,
     quote: u8,
-    columns: Option<Vec<Arc<str>>>,
+    columns: Option<Vec<ValStr>>,
     header: bool,
     crlf: bool,
     escape_formulas: bool,
@@ -944,8 +943,8 @@ fn plain_row<'a>(row: &'a Val, number: usize) -> Result<Cow<'a, Val>, String> {
 }
 
 /// The columns of Map rows, in the order they first appear.
-fn columns_from_rows(rows: &[Val]) -> Result<Vec<Arc<str>>, String> {
-    let mut names: IndexSet<Arc<str>> = IndexSet::new();
+fn columns_from_rows(rows: &[Val]) -> Result<Vec<ValStr>, String> {
+    let mut names: IndexSet<ValStr> = IndexSet::new();
     for (index, row) in rows.iter().enumerate() {
         let row = plain_row(row, index + 1)?;
         if let Val::Map(map) = &*row {
@@ -954,12 +953,12 @@ fn columns_from_rows(rows: &[Val]) -> Result<Vec<Arc<str>>, String> {
                     return Err(format!("row {}: column names must be Str", index + 1));
                 };
                 if !names.contains(name) {
-                    names.insert(Arc::clone(name));
+                    names.insert(name.clone());
                 }
             }
         }
     }
-    let names: Vec<Arc<str>> = names.into_iter().collect();
+    let names: Vec<ValStr> = names.into_iter().collect();
     check_names(names.iter().map(|name| &**name))?;
     Ok(names)
 }
@@ -981,7 +980,7 @@ fn write_all(op: &str, args: &[Val], default_delimiter: u8) -> Result<String, St
     let keys: Vec<Val> = columns
         .iter()
         .flatten()
-        .map(|name| Val::Str(Arc::clone(name)))
+        .map(|name| Val::Str(name.clone()))
         .collect();
 
     let mut writer = csv::WriterBuilder::new()

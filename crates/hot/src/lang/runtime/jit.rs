@@ -25,7 +25,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -71,6 +71,9 @@ thread_local! {
     /// the core function (see `ShareFacts`).
     static COMPILE_UNBOUND_NAMES: std::cell::RefCell<Vec<(String, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether the compile in progress made code that depends on how the VM
+    /// traces calls (see `ShareFacts`).
+    static COMPILE_READ_TRACING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// An owned-value handle to `val` for the code being compiled to hold as a
@@ -835,6 +838,7 @@ fn needs_vm_scope(
 /// A fused run compiled code has tried, while the pipeline's own stages (the
 /// path for a de-opt) are being emitted.
 struct OpenFusedRun {
+    first_ip: usize,
     /// The instruction after the last stage, where both paths meet.
     resume_ip: usize,
     result_reg: u32,
@@ -934,8 +938,9 @@ thread_local! {
 /// program and the argument types. Another VM running the same program can
 /// run the code when these hold for it too.
 struct ShareFacts {
-    /// See [`CallNames::traced`].
-    traced: bool,
+    /// See [`CallNames::tracing`]. `None` when the code makes no calls or
+    /// flows of its own to trace, and runs alike whether calls are traced.
+    tracing: Option<CallTracing>,
     /// See [`CallNames::fusing`].
     fusing: bool,
     /// See [`CallNames::param_arrows`].
@@ -946,8 +951,12 @@ struct ShareFacts {
 }
 
 impl ShareFacts {
+    fn suits_tracing(&self, tracing: CallTracing) -> bool {
+        self.tracing.is_none_or(|own| own == tracing)
+    }
+
     fn hold_for(&self, names: &CallNames<'_>) -> bool {
-        self.traced == names.traced
+        self.suits_tracing(names.tracing)
             && self.fusing == names.fusing
             && *self.param_arrows == *names.param_arrows
             && !self.unbound.iter().any(|(namespace, name)| {
@@ -984,6 +993,8 @@ pub struct JitCompiledFunction {
     /// The code opens flow contexts in the VM for the inline flows it
     /// traces; a call closes any an early return left open.
     traces_flows: bool,
+    /// The code takes the VM's call counter (see [`CallFrame::counter`]).
+    counts_calls: bool,
     /// Argument ABI layout, computed once at compile time. Rebuilding it per
     /// call allocated two Vecs on every VM->JIT boundary crossing.
     arg_layout: AbiLayout,
@@ -1081,15 +1092,33 @@ impl JitCompiledFunction {
             &mut heap_result
         };
         let fn_ptr = self.entry as *const u8;
-        let jit_fn: unsafe extern "C" fn(*const u8, *mut u8, i64, i64) -> i64 =
-            unsafe { mem::transmute(fn_ptr) };
-        let ret = unsafe {
-            jit_fn(
-                raw_args.as_ptr().cast::<u8>(),
-                raw_result.as_mut_ptr().cast::<u8>(),
-                depth,
-                jit_stack_limit() as i64,
-            )
+        let args = raw_args.as_ptr().cast::<u8>();
+        let result = raw_result.as_mut_ptr().cast::<u8>();
+        let stack_limit = jit_stack_limit() as i64;
+        let ret = if self.counts_calls {
+            // Held here, so it outlasts the code whatever the VM does.
+            let counter = (!vm_ptr.is_null())
+                .then(|| unsafe { &*vm_ptr }.call_counter())
+                .flatten();
+            let unread = AtomicU64::new(0);
+            let counter = counter.as_deref().unwrap_or(&unread);
+            let counted = counter.load(Ordering::Relaxed);
+            let jit_fn: unsafe extern "C" fn(*const u8, *mut u8, i64, i64, *mut u64) -> i64 =
+                unsafe { mem::transmute(fn_ptr) };
+            let ret = unsafe { jit_fn(args, result, depth, stack_limit, counter.as_ptr()) };
+            // The code counted its call of itself that was refused, which
+            // never started.
+            if matches!(ret, JIT_STACK_EXHAUSTED | JIT_RECURSION_LIMIT) {
+                let count = counter.load(Ordering::Relaxed);
+                if count > counted {
+                    counter.store(count - 1, Ordering::Relaxed);
+                }
+            }
+            ret
+        } else {
+            let jit_fn: unsafe extern "C" fn(*const u8, *mut u8, i64, i64) -> i64 =
+                unsafe { mem::transmute(fn_ptr) };
+            unsafe { jit_fn(args, result, depth, stack_limit) }
         };
         let result = match ret {
             0 => self.result_kind.decode_result(raw_result),
@@ -1244,10 +1273,54 @@ impl JitFunctionProfile {
 /// freed with it.
 #[derive(Default)]
 pub struct SharedJitCode {
+    functions: Mutex<SharedFunctions>,
+    lambdas: Mutex<SharedLambdas>,
+}
+
+type CodeByFunction = AHashMap<FunctionId, Vec<Arc<JitCompiledFunction>>>;
+
+/// The code of `function_id` in `functions`, for a VM's own candidates.
+fn shared_code_of(
+    functions: &CodeByFunction,
+    function_id: FunctionId,
+) -> Vec<Arc<JitCompiledFunction>> {
+    functions.get(&function_id).cloned().unwrap_or_default()
+}
+
+#[derive(Default)]
+struct SharedFunctions {
     /// Each function's code, in the order it was published. A VM reads on
     /// from where it last stopped.
-    functions: Mutex<Vec<(FunctionId, Arc<JitCompiledFunction>)>>,
-    lambdas: Mutex<AHashMap<LambdaJitKey, Vec<Arc<JitCompiledFunction>>>>,
+    published: Vec<(FunctionId, Arc<JitCompiledFunction>)>,
+    /// The first `.0` of `published`, by function: what the VMs that start
+    /// read, so that one costs the same however much code there is.
+    by_function: (usize, Arc<CodeByFunction>),
+}
+
+impl SharedFunctions {
+    /// All that is published, by function. Brought up to date here, not as
+    /// each function is published: a VM may hold the last one.
+    fn by_function(&mut self) -> Arc<CodeByFunction> {
+        let (indexed, by_function) = &mut self.by_function;
+        if *indexed < self.published.len() {
+            let by_function = Arc::make_mut(by_function);
+            for (function_id, code) in &self.published[*indexed..] {
+                by_function
+                    .entry(*function_id)
+                    .or_default()
+                    .push(Arc::clone(code));
+            }
+            *indexed = self.published.len();
+        }
+        Arc::clone(by_function)
+    }
+}
+
+#[derive(Default)]
+struct SharedLambdas {
+    code: AHashMap<LambdaJitKey, Vec<Arc<JitCompiledFunction>>>,
+    /// The structural hashes of the lambdas in `code`.
+    hashes: Arc<AHashSet<u64>>,
 }
 
 /// How many functions, and how many lambdas, a program's shared code holds.
@@ -1265,19 +1338,20 @@ impl SharedJitCode {
 
     fn publish_function(&self, function_id: FunctionId, code: &Arc<JitCompiledFunction>) {
         let mut functions = self.functions.lock().unwrap_or_else(|e| e.into_inner());
-        if functions.len() < MAX_SHARED_CODE {
-            functions.push((function_id, Arc::clone(code)));
+        if functions.published.len() < MAX_SHARED_CODE {
+            functions.published.push((function_id, Arc::clone(code)));
         }
     }
 
     fn publish_lambda(&self, key: &LambdaJitKey, code: &Arc<JitCompiledFunction>) {
         let mut lambdas = self.lambdas.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(versions) = lambdas.get_mut(key) {
+        if let Some(versions) = lambdas.code.get_mut(key) {
             if versions.len() < MAX_SHARED_LAMBDA_VERSIONS {
                 versions.push(Arc::clone(code));
             }
-        } else if lambdas.len() < MAX_SHARED_CODE {
-            lambdas.insert(key.clone(), vec![Arc::clone(code)]);
+        } else if lambdas.code.len() < MAX_SHARED_CODE {
+            lambdas.code.insert(key.clone(), vec![Arc::clone(code)]);
+            Arc::make_mut(&mut lambdas.hashes).insert(key.structural_hash);
         }
     }
 
@@ -1288,6 +1362,7 @@ impl SharedJitCode {
     ) -> Option<Arc<JitCompiledFunction>> {
         let lambdas = self.lambdas.lock().unwrap_or_else(|e| e.into_inner());
         lambdas
+            .code
             .get(key)?
             .iter()
             .find(|code| code.share.hold_for(names))
@@ -1295,9 +1370,9 @@ impl SharedJitCode {
     }
 
     /// The structural hashes of the lambdas with code here.
-    fn lambda_hashes(&self) -> AHashSet<u64> {
+    fn lambda_hashes(&self) -> Arc<AHashSet<u64>> {
         let lambdas = self.lambdas.lock().unwrap_or_else(|e| e.into_inner());
-        lambdas.keys().map(|key| key.structural_hash).collect()
+        Arc::clone(&lambdas.hashes)
     }
 }
 
@@ -1305,6 +1380,8 @@ pub struct JitRuntimeState {
     pub config: JitConfig,
     pub code_memory_status: CodeMemoryStatus,
     function_count: usize,
+    /// How the VM traces its calls, once one has run.
+    tracing: Option<CallTracing>,
     /// Per-function profiling state, allocated sparsely only for functions
     /// actually called in this VM (avoids allocating thousands of empty
     /// profiles for hot-std/package functions on every VM startup).
@@ -1327,12 +1404,17 @@ pub struct JitRuntimeState {
     lambda_calls: AHashMap<u64, LambdaCallCount>,
     /// The program's shared code, once attached (see `attach_shared`).
     shared: Option<Arc<SharedJitCode>>,
-    /// How much of `SharedJitCode::functions` this VM has read.
+    /// How much of the published functions' code this VM has read.
     shared_seen: usize,
-    /// Published code this VM hasn't looked at yet, by function.
-    shared_candidates: AHashMap<FunctionId, Vec<Arc<JitCompiledFunction>>>,
+    /// What it read from the start, for `shared_candidates` to take from.
+    shared_functions: Arc<CodeByFunction>,
+    /// Published code this VM hasn't looked at yet, by function: for one of
+    /// `shared_functions`, from the function's first call on.
+    shared_candidates: CodeByFunction,
+    /// How many functions have such code.
+    shared_unread: usize,
     /// Lambdas that had shared code when this VM attached.
-    shared_lambda_hashes: AHashSet<u64>,
+    shared_lambda_hashes: Arc<AHashSet<u64>>,
     /// Functions and lambdas this VM runs on code another VM compiled.
     shared_taken: usize,
 }
@@ -1349,10 +1431,23 @@ const MAX_OBSERVED_SIGNATURES: usize = 8;
 
 impl JitRuntimeState {
     pub fn new(function_count: usize, conf: &Val) -> Self {
-        Self {
-            config: JitConfig::from_conf(conf),
-            code_memory_status: CodeMemoryStatus::detect(),
+        Self::with_config(
             function_count,
+            JitConfig::from_conf(conf),
+            CodeMemoryStatus::detect(),
+        )
+    }
+
+    pub(crate) fn with_config(
+        function_count: usize,
+        config: JitConfig,
+        code_memory_status: CodeMemoryStatus,
+    ) -> Self {
+        Self {
+            config,
+            code_memory_status,
+            function_count,
+            tracing: None,
             function_profiles: AHashMap::new(),
             compiled_functions: AHashMap::new(),
             lambda_profiles: AHashMap::new(),
@@ -1360,8 +1455,10 @@ impl JitRuntimeState {
             lambda_calls: AHashMap::new(),
             shared: None,
             shared_seen: 0,
+            shared_functions: Arc::default(),
             shared_candidates: AHashMap::new(),
-            shared_lambda_hashes: AHashSet::new(),
+            shared_unread: 0,
+            shared_lambda_hashes: Arc::default(),
             shared_taken: 0,
         }
     }
@@ -1392,17 +1489,45 @@ impl JitRuntimeState {
         self.read_published();
     }
 
+    /// The VM traces its calls this way from now on. Code it compiled or took
+    /// while it traced them another way goes, unless it suits this one too.
+    pub fn trace_calls(&mut self, tracing: CallTracing) {
+        if self
+            .tracing
+            .replace(tracing)
+            .is_none_or(|last| last == tracing)
+        {
+            return;
+        }
+        for entries in self.compiled_functions.values_mut() {
+            entries.retain(|code| code.share.suits_tracing(tracing));
+        }
+        // What didn't compile that way may this way.
+        for profile in self.function_profiles.values_mut() {
+            profile.failed_signatures.clear();
+        }
+        self.shared_candidates.clear();
+        self.shared_seen = 0;
+        self.read_published();
+    }
+
     /// Note the code published since this VM last looked, for
     /// [`Self::adopt_shared`] to check when its function is called.
     fn read_published(&mut self) {
         let Some(shared) = &self.shared else {
             return;
         };
-        let published = shared.functions.lock().unwrap_or_else(|e| e.into_inner());
-        if published.len() == self.shared_seen {
+        let mut functions = shared.functions.lock().unwrap_or_else(|e| e.into_inner());
+        if functions.published.len() == self.shared_seen {
             return;
         }
-        for (function_id, code) in &published[self.shared_seen..] {
+        if self.shared_seen == 0 {
+            self.shared_functions = functions.by_function();
+            self.shared_unread = self.shared_functions.len();
+            self.shared_seen = functions.published.len();
+            return;
+        }
+        for (function_id, code) in &functions.published[self.shared_seen..] {
             if (*function_id as usize) >= self.function_count {
                 continue;
             }
@@ -1411,32 +1536,40 @@ impl JitRuntimeState {
                 .get(function_id)
                 .is_some_and(|entries| entries.iter().any(|entry| Arc::ptr_eq(entry, code)));
             if !own {
-                self.shared_candidates
+                let candidates = self
+                    .shared_candidates
                     .entry(*function_id)
-                    .or_default()
-                    .push(Arc::clone(code));
+                    .or_insert_with(|| shared_code_of(&self.shared_functions, *function_id));
+                if candidates.is_empty() {
+                    self.shared_unread += 1;
+                }
+                candidates.push(Arc::clone(code));
             }
         }
-        self.shared_seen = published.len();
+        self.shared_seen = functions.published.len();
     }
 
     /// Whether other VMs published code for `function_id` that this one
     /// hasn't looked at.
     #[inline]
-    pub fn has_shared_candidates(&self, function_id: FunctionId) -> bool {
-        !self.shared_candidates.is_empty()
-            && self
+    pub fn has_shared_candidates(&mut self, function_id: FunctionId) -> bool {
+        self.shared_unread > 0
+            && !self
                 .shared_candidates
-                .get(&function_id)
-                .is_some_and(|candidates| !candidates.is_empty())
+                .entry(function_id)
+                .or_insert_with(|| shared_code_of(&self.shared_functions, function_id))
+                .is_empty()
     }
 
     /// Take the code other VMs published for `function_id`, where what it
     /// was compiled on holds in this VM too.
     pub fn adopt_shared(&mut self, function_id: FunctionId, names: CallNames<'_>) {
-        let Some(candidates) = self.shared_candidates.remove(&function_id) else {
-            return;
+        // The entry stays, empty: this VM has looked at the function's code.
+        let candidates = match self.shared_candidates.get_mut(&function_id) {
+            Some(candidates) if !candidates.is_empty() => mem::take(candidates),
+            _ => return,
         };
+        self.shared_unread -= 1;
         if (function_id as usize) >= self.function_count {
             return;
         }
@@ -2419,10 +2552,9 @@ fn lambda_reads_definer_frame(
                             }
                             // A call through a bare name calls a binding of
                             // that name before any function.
-                            Some(Constant::Val(Val::Str(name)))
-                            | Some(Constant::StringRef(name))
-                            | Some(Constant::FunctionRef(name))
-                                if !bound.contains(&&**name) && definer_binds(name).is_some() =>
+                            _ if constant_string(program, *constant).is_ok_and(|name| {
+                                !bound.contains(&name) && definer_binds(name).is_some()
+                            }) =>
                             {
                                 reads_frame = true;
                             }
@@ -2513,10 +2645,7 @@ fn named_outside_scope(
                         .as_any()
                         .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
                         .is_some_and(|lambda| lambda.capture_vars.iter().any(|c| c == name)),
-                    Some(Constant::Val(Val::Str(text)))
-                    | Some(Constant::StringRef(text))
-                    | Some(Constant::FunctionRef(text)) => holds_name(text),
-                    _ => false,
+                    _ => constant_string(program, *constant).is_ok_and(holds_name),
                 }
             }
             _ => false,
@@ -2902,6 +3031,7 @@ fn compile_supported_function(
     names: CallNames<'_>,
 ) -> Result<JitCompiledFunction, String> {
     COMPILE_UNBOUND_NAMES.with(|unbound| unbound.borrow_mut().clear());
+    COMPILE_READ_TRACING.set(false);
     let scope = names.scope_of(program, function_id, function_info);
     if function_info.instructions.len() > MAX_JIT_FUNCTION_INSTRUCTIONS {
         return Err(format!(
@@ -3242,6 +3372,10 @@ fn compile_with_prediction(
     sig.params.push(AbiParam::new(types::I64));
     // The thread's stack limit (see `CallFrame`).
     sig.params.push(AbiParam::new(types::I64));
+    if scope.counts_calls() {
+        // The VM's call counter (see `CallFrame`).
+        sig.params.push(AbiParam::new(ptr_ty));
+    }
     sig.returns.push(AbiParam::new(ptr_ty));
 
     let name = format!(
@@ -3328,7 +3462,7 @@ fn compile_with_prediction(
         _module: module,
         entry,
         share: ShareFacts {
-            traced: scope.names.traced,
+            tracing: COMPILE_READ_TRACING.get().then_some(scope.names.tracing),
             fusing: scope.names.fusing,
             param_arrows: scope.names.param_arrows.into(),
             unbound: unbound
@@ -3338,6 +3472,7 @@ fn compile_with_prediction(
         },
         _dec_constants: dec_constants,
         traces_flows: !flow_traces.is_empty(),
+        counts_calls: scope.counts_calls(),
         _flow_traces: flow_traces,
         _fused_plans: fused_plans,
         _baked_vals: baked_vals,
@@ -3752,7 +3887,7 @@ unsafe extern "C" fn hot_jit_flow_branch(name_ptr: i64) {
             let branch = match name_ptr {
                 0 => None,
                 ptr => match unsafe { &*(ptr as *const Val) } {
-                    Val::Str(name) => Some(Arc::clone(name)),
+                    Val::Str(name) => Some(name.to_arc()),
                     _ => None,
                 },
             };
@@ -4541,25 +4676,31 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
     }
 
     let error_capture = vm.error_capture_active;
-    // A core writer, by the direct path that hands it what the code gave up.
-    let args = match vm.owned_core_call_from_compiled(function_id as u32, args) {
-        Ok(result) => {
-            vm.pending_proven = None;
-            return match result {
-                Ok(result) => new_owned_val(result),
-                Err(err) => vm_error_to_owned_val(err, error_capture),
-            };
-        }
-        Err(args) => args,
-    };
-    // A core function, by the interpreter's direct path for these
-    // arguments when it has one.
-    if let Some(result) = vm.core_call_from_compiled(function_id as u32, &args) {
+    let finish = |vm: &mut VirtualMachine, result: crate::lang::runtime::vm::VmResult<Val>| {
         vm.pending_proven = None;
-        return match result {
+        match result {
             Ok(result) => new_owned_val(result),
             Err(err) => vm_error_to_owned_val(err, error_capture),
+        }
+    };
+    use crate::lang::runtime::vm::native_wrapper::DirectPath;
+    let path = vm.direct_path(function_id as u32);
+    if path == DirectPath::Core {
+        // A core writer, by the path that hands it what the code gave up, or
+        // any core function, by the interpreter's path for these arguments.
+        args = match vm.owned_core_call_from_compiled(function_id as u32, args) {
+            Ok(result) => return finish(vm, result),
+            Err(args) => args,
         };
+        if let Some(result) = vm.core_call_from_compiled(function_id as u32, &args) {
+            return finish(vm, result);
+        }
+    }
+    // A function that wraps a native, by the native.
+    if path != DirectPath::None
+        && let Some(result) = vm.call_wrapped_native_from_compiled(function_id as u32, &args)
+    {
+        return finish(vm, result);
     }
     // Same runtime overload dispatch and implicit coercion as the
     // interpreter's CallUserFunction, with the arguments prepared for the
@@ -4595,6 +4736,25 @@ unsafe fn hot_jit_call_vm_body(function_id: i64, args_ptr: *const i64, args_coun
         Ok(result) => new_owned_val(result),
         Err(err) => vm_error_to_owned_val(err, error_capture),
     }
+}
+
+/// A call of `function_id` as compiled code makes it: its answer, or `None`
+/// when it halts the code.
+#[cfg(test)]
+pub(crate) fn call_as_compiled_code(
+    vm: &mut VirtualMachine,
+    function_id: FunctionId,
+    by_name: bool,
+    args: &[Val],
+) -> Option<Val> {
+    let words: Vec<i64> = args
+        .iter()
+        .flat_map(|arg| [HELPER_VAL_KIND_OWNED_TAKE, new_owned_val(arg.clone())])
+        .collect();
+    let target = i64::from(function_id) | if by_name { CALLED_BY_NAME } else { 0 };
+    let _guard = enter_jit_vm_ptr(vm);
+    let answer = unsafe { hot_jit_call_vm_body(target, words.as_ptr(), args.len() as i64) };
+    (answer != HALT_SENTINEL).then(|| unsafe { take_owned_val(answer) })
 }
 
 /// Set in the function id of a VM callback for a call by name (see
@@ -4698,6 +4858,7 @@ unsafe fn hot_jit_tail_call_vm_body(
 struct CallDepth {
     vm: *mut VirtualMachine,
     entered: usize,
+    own_calls: usize,
 }
 
 impl CallDepth {
@@ -4706,16 +4867,22 @@ impl CallDepth {
     unsafe fn at(depth: i64) -> Self {
         let vm = get_jit_vm_ptr();
         let mut entered = 0;
+        let mut own_calls = 0;
         if !vm.is_null() {
             let vm = unsafe { &mut *vm };
             entered = vm.user_function_depth();
             // Its first call has the depth `jit_entry_call_depth` gave it.
-            let own_calls = usize::try_from(depth)
+            own_calls = usize::try_from(depth)
                 .unwrap_or(0)
                 .saturating_sub(entered.max(1));
             vm.inherit_parallel_depths(vm.parallel_depth(), entered + own_calls);
+            vm.enter_native_calls(own_calls);
         }
-        Self { vm, entered }
+        Self {
+            vm,
+            entered,
+            own_calls,
+        }
     }
 }
 
@@ -4724,6 +4891,7 @@ impl Drop for CallDepth {
         if !self.vm.is_null() {
             let vm = unsafe { &mut *self.vm };
             vm.inherit_parallel_depths(vm.parallel_depth(), self.entered);
+            vm.leave_native_calls(self.own_calls);
         }
     }
 }
@@ -5019,12 +5187,14 @@ unsafe extern "C" fn hot_jit_dot_access_or_default(
 
 /// JIT helper: merge source map into target map, as the VM's `MergeMaps`
 /// does: a constructed source contributes its fields.
+/// `target` is a handle this takes, so a map nothing else holds is written in
+/// place. An empty target becomes the source's own storage.
 /// Returns an OwnedVal handle to the merged map, or `HALT_SENTINEL` with the
 /// interpreter's halt when either isn't a map.
-unsafe extern "C" fn hot_jit_merge_maps(target_ptr: i64, source_ptr: i64) -> i64 {
-    let target = unsafe { &*(target_ptr as *const Val) };
-    let source = unsafe { &*(source_ptr as *const Val) };
-    match crate::lang::runtime::vm::merge_map_spread(target.clone(), source) {
+unsafe extern "C" fn hot_jit_merge_maps(target: i64, source_ptr: i64) -> i64 {
+    let target = unsafe { take_owned_val(target) };
+    let source = unsafe { &*(source_ptr as *const Val) }.clone();
+    match crate::lang::runtime::vm::merge_map_spread_owned(target, source) {
         Ok(merged) => new_owned_val(merged),
         Err(err) => vm_error_to_halt(err),
     }
@@ -5050,7 +5220,7 @@ unsafe fn hot_jit_template_interpolate_body(parts_ptr: *const i64, parts_count: 
         return new_owned_val(Val::Str(result.into()));
     }
     let vm = unsafe { &mut *vm_ptr };
-    match vm.interpolate_template(&parts) {
+    match vm.interpolate_template(parts) {
         Ok(value) => new_owned_val(value),
         Err(error) => vm_runtime_error_to_halt(vm, error),
     }
@@ -5127,34 +5297,29 @@ unsafe fn hot_jit_consume_subject_body(val_ptr: i64) -> i64 {
 }
 
 /// JIT helper: set an element in a collection (map or vec).
-/// `collection_ptr` - OwnedVal pointer to a Val::Map or Val::Vec
+/// `collection` - OwnedVal handle to a Val::Map or Val::Vec, which this takes:
+/// a collection nothing else holds is written in place
 /// `index_ptr` - OwnedVal pointer to the key/index
 /// `value_ptr` - OwnedVal pointer to the value to set
 /// Returns an OwnedVal handle to the updated collection.
-unsafe extern "C" fn hot_jit_set_element(
-    collection_ptr: i64,
-    index_ptr: i64,
-    value_ptr: i64,
-) -> i64 {
-    let collection_val = unsafe { &*(collection_ptr as *const Val) };
+unsafe extern "C" fn hot_jit_set_element(collection: i64, index_ptr: i64, value_ptr: i64) -> i64 {
+    let collection_val = unsafe { take_owned_val(collection) };
     let index_val = unsafe { &*(index_ptr as *const Val) };
     let value_val = unsafe { &*(value_ptr as *const Val) };
     if let Err(error) = index_val.check_shape("map key") {
         return new_owned_val(Val::err(Val::from(error)));
     }
     match collection_val {
-        Val::Map(map) => {
-            let mut new_map = (**map).clone();
-            new_map.insert(index_val.clone(), value_val.clone());
-            new_owned_val(Val::map(new_map.into_inner()))
+        Val::Map(mut map) => {
+            crate::val::make_mut(&mut map).insert(index_val.clone(), value_val.clone());
+            new_owned_val(Val::Map(map))
         }
-        Val::Vec(vec) => {
+        Val::Vec(mut vec) => {
             if let Val::Int(idx) = index_val {
                 let idx = *idx;
                 if idx >= 0 && (idx as usize) < vec.len() {
-                    let mut new_vec = vec.to_vec();
-                    new_vec[idx as usize] = value_val.clone();
-                    new_owned_val(Val::vec(new_vec))
+                    crate::val::make_mut(&mut vec)[idx as usize] = value_val.clone();
+                    new_owned_val(Val::Vec(vec))
                 } else {
                     new_owned_val(Val::err(Val::Str(
                         format!("Vector index {} out of bounds (length: {})", idx, vec.len())
@@ -5258,18 +5423,18 @@ unsafe extern "C" fn hot_jit_set_pending_proven(function_id: i64, mask: i64) {
     vm.pending_proven = Some((function_id as FunctionId, mask as u64));
 }
 
-/// JIT helper: append an element to a Vec, returning a new OwnedVal Vec.
-/// `vec_ptr` - OwnedVal pointer to a Val::Vec
+/// JIT helper: append an element to a Vec.
+/// `vec` - OwnedVal handle to a Val::Vec, which this takes: a Vec nothing else
+/// holds is written in place
 /// `elem_ptr` - OwnedVal pointer to the value to append
 /// Returns an OwnedVal handle to the new Vec.
-unsafe extern "C" fn hot_jit_vec_push(vec_ptr: i64, elem_ptr: i64) -> i64 {
-    let vec_val = unsafe { &*(vec_ptr as *const Val) };
+unsafe extern "C" fn hot_jit_vec_push(vec: i64, elem_ptr: i64) -> i64 {
+    let vec_val = unsafe { take_owned_val(vec) };
     let elem_val = unsafe { &*(elem_ptr as *const Val) };
     match vec_val {
-        Val::Vec(vec) => {
-            let mut new_vec = vec.to_vec();
-            new_vec.push(elem_val.clone());
-            new_owned_val(Val::vec(new_vec))
+        Val::Vec(mut vec) => {
+            crate::val::make_mut(&mut vec).push(elem_val.clone());
+            new_owned_val(Val::Vec(vec))
         }
         _ => {
             let new_vec = vec![elem_val.clone()];
@@ -5567,7 +5732,7 @@ unsafe extern "C" fn hot_jit_make_vec_with_spread(
 ) -> i64 {
     let count = args_count as usize;
     let mask = spread_mask as u64;
-    let mut elements = Vec::new();
+    let mut elements = crate::val::ValVec::from(Vec::new());
     let mut too_large = None;
     for i in 0..count {
         let kind = unsafe { *args_ptr.add(i * 2) };
@@ -5580,7 +5745,7 @@ unsafe extern "C" fn hot_jit_make_vec_with_spread(
                 // code gave its register up (`HELPER_VAL_KIND_OWNED_TAKE`).
                 Val::Vec(inner) if elements.is_empty() => {
                     crate::val::note_write(&inner);
-                    elements = Arc::unwrap_or_clone(inner).into_inner();
+                    elements = Arc::unwrap_or_clone(inner);
                 }
                 Val::Vec(inner) => {
                     match crate::lang::runtime::vm::check_spread_size(elements.len(), inner.len()) {
@@ -5600,7 +5765,7 @@ unsafe extern "C" fn hot_jit_make_vec_with_spread(
         }
     }
     match too_large {
-        None => new_owned_val(Val::vec(elements)),
+        None => new_owned_val(Val::Vec(Arc::new(elements))),
         Some(err) => vm_error_to_halt(err),
     }
 }
@@ -5657,8 +5822,8 @@ unsafe fn hot_jit_call_native_body(function_id: i64, args_ptr: *const i64, args_
     let func_info = match vm.program.functions.get(function_id as usize) {
         Some(info) => info,
         None => {
-            let msg: Arc<str> = format!("Invalid function ID: {}", function_id).into();
-            return new_owned_val(Val::err(Val::Str(msg)));
+            let msg = format!("Invalid function ID: {}", function_id);
+            return new_owned_val(Val::err(Val::from(msg)));
         }
     };
     let function_name = format!("{}/{}", func_info.namespace, func_info.name);
@@ -6864,9 +7029,14 @@ fn new_owned_val(val: Val) -> i64 {
     r
 }
 
+/// What the `take` argument of the access helpers says to take the part for
+/// (`moves::flag::PART`, `moves::flag::FIELD`).
+const TAKE_PART: i64 = 1;
+const TAKE_FIELD: i64 = 2;
+
 /// Take the part at `key` out of the object behind the handle `object`, when
 /// `take` is nonzero and nothing else holds the object
-/// (`vm::take_part_of`). Gives a handle to the part.
+/// (`vm::take_part_of`, `vm::take_field_of`). Gives a handle to the part.
 ///
 /// # Safety
 /// Both are live handles, and the code owns `object` if `take` is nonzero.
@@ -6877,7 +7047,13 @@ unsafe fn take_part_of_handle(object: i64, key: i64, take: i64) -> Option<i64> {
     // Borrowed: the register keeps its handle.
     let mut object = mem::ManuallyDrop::new(unsafe { Arc::from_raw(object as *const Val) });
     let key = unsafe { &*(key as *const Val) };
-    crate::lang::runtime::vm::take_part_of(Arc::get_mut(&mut object)?, key).map(new_owned_val)
+    let object = Arc::get_mut(&mut object)?;
+    let part = if take == TAKE_FIELD {
+        crate::lang::runtime::vm::take_field_of(object, key).map(|(part, _)| part)
+    } else {
+        crate::lang::runtime::vm::take_part_of(object, key)
+    };
+    part.map(new_owned_val)
 }
 
 unsafe fn take_owned_val(raw: i64) -> Val {
@@ -6997,9 +7173,9 @@ fn emit_empty_accumulator(
 }
 
 /// Add `item`, an owned value, to a collecting flow's accumulator: appended
-/// for `All<Vec>`, under `key` for `All<Map>`. The helpers borrow both and
-/// return a new collection, so this releases `item` and the accumulator it
-/// replaces.
+/// for `All<Vec>`, under `key` for `All<Map>`. The helpers take the
+/// accumulator, give back its replacement, and borrow `item`, which this
+/// releases.
 fn emit_accumulate(
     builder: &mut FunctionBuilder<'_>,
     helper_refs: &JitHelperRefs,
@@ -7023,7 +7199,6 @@ fn emit_accumulate(
         }
     };
     let new_acc = builder.inst_results(call)[0];
-    drop_owned_raw(builder, helper_refs, acc);
     drop_owned_raw(builder, helper_refs, item);
     acc_var.set(builder, new_acc);
     Ok(())
@@ -7958,6 +8133,20 @@ fn prescan_thunk_return_kind(
 struct CallFrame {
     depth: cranelift_codegen::ir::Value,
     stack_limit: cranelift_codegen::ir::Value,
+    /// Where the code counts its calls of itself and its inline flows, when
+    /// the VM counts calls.
+    counter: Option<cranelift_codegen::ir::Value>,
+}
+
+impl CallFrame {
+    fn count_call(&self, builder: &mut FunctionBuilder<'_>) {
+        if let Some(counter) = self.counter {
+            let flags = MemFlagsData::trusted();
+            let count = builder.ins().load(types::I64, flags, counter, 0);
+            let count = builder.ins().iadd_imm_s(count, 1);
+            builder.ins().store(flags, count, counter, 0);
+        }
+    }
 }
 
 /// Where a register, a binding or an accumulator of compiled code lives.
@@ -8240,6 +8429,11 @@ struct EmitCtx<'a> {
     /// instruction is the last to read, which the code then gives up
     /// instead of copying, as the interpreter does.
     moves: &'a [u8],
+    /// The instructions `moves` is for, or empty for none.
+    planned: &'a [Instruction],
+    /// The registers the instruction being emitted has emptied, their handles
+    /// handed on.
+    emptied: Vec<usize>,
 }
 
 enum EmitResult {
@@ -8260,10 +8454,13 @@ impl<'a> EmitCtx<'a> {
     /// Whether the code holds `reg`'s value as its own, to give up: an
     /// `OwnedVal` handle, and not one baked into the code as a constant.
     fn owns_register(&self, reg: u32) -> bool {
-        self.remap_reg(reg).is_ok_and(|idx| {
-            self.register_kinds[idx] == Some(RawKind::OwnedVal)
-                && !self.compile_time_owned.contains(&idx)
-        })
+        self.remap_reg(reg).is_ok_and(|idx| self.owns_index(idx))
+    }
+
+    /// [`Self::owns_register`] for the register at `idx`.
+    fn owns_index(&self, idx: usize) -> bool {
+        self.register_kinds[idx] == Some(RawKind::OwnedVal)
+            && !self.compile_time_owned.contains(&idx)
     }
 
     /// The value of `reg` as a handle for a helper that takes it and returns
@@ -8293,17 +8490,103 @@ impl<'a> EmitCtx<'a> {
         ip: usize,
         object: u32,
     ) -> cranelift_codegen::ir::Value {
-        let take =
-            self.move_flags(ip) & crate::lang::moves::flag::PART != 0 && self.owns_register(object);
-        builder.ins().iconst(types::I64, i64::from(take))
+        use crate::lang::moves::flag;
+        let take = match self.move_flags(ip) {
+            moves if moves & flag::PART != 0 => TAKE_PART,
+            moves if moves & flag::FIELD != 0 => TAKE_FIELD,
+            _ => 0,
+        };
+        let take = if self.owns_register(object) { take } else { 0 };
+        builder.ins().iconst(types::I64, take)
+    }
+
+    /// Give the binding whose handle the `LoadVar` before the access at `ip`
+    /// moved to register `object` (`moves::flag::FIELD`) that handle back,
+    /// with what the access left of the object.
+    fn hand_back(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        ip: usize,
+        object: u32,
+        instructions: &[Instruction],
+    ) -> Result<(), String> {
+        if self.move_flags(ip) & crate::lang::moves::flag::FIELD == 0 {
+            return Ok(());
+        }
+        let Some(Instruction::LoadVar { var_name, .. }) = instructions.get(ip.wrapping_sub(1))
+        else {
+            return Err("JIT field move without its load".to_string());
+        };
+        let name = constant_string(self.program, *var_name)?;
+        if let Some(&(var, RawKind::OwnedVal)) = self.locals.get(name) {
+            let handle = self.reg_value(builder, object)?;
+            var.set(builder, handle);
+            self.clear_register(builder, object)?;
+        }
+        Ok(())
     }
 
     /// Empty `reg` once its handle has been handed on: it holds nothing to
     /// release, and nothing reads it again.
-    fn clear_register(&self, builder: &mut FunctionBuilder<'_>, reg: u32) -> Result<(), String> {
+    fn clear_register(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        reg: u32,
+    ) -> Result<(), String> {
         let zero = builder.ins().iconst(types::I64, 0);
-        self.registers[self.remap_reg(reg)?].set(builder, zero);
+        let idx = self.remap_reg(reg)?;
+        self.registers[idx].set(builder, zero);
+        self.emptied.push(idx);
         Ok(())
+    }
+
+    /// The registers the instruction at `ip` is the last to read, by its plan
+    /// entry.
+    fn dead_registers(&self, ip: usize) -> Vec<usize> {
+        use crate::lang::moves::flag;
+        let moves = self.move_flags(ip);
+        if moves & (flag::FIRST | flag::SECOND | flag::THIRD | flag::RANGE) == 0 {
+            return Vec::new();
+        }
+        let Some(operands) = self.planned.get(ip).and_then(crate::lang::moves::operands) else {
+            return Vec::new();
+        };
+        let single = operands
+            .reads
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| moves & (1 << position) != 0)
+            .filter_map(|(_, &reg)| reg);
+        let range = operands
+            .range
+            .filter(|_| moves & flag::RANGE != 0)
+            .into_iter()
+            .flat_map(|(start, count)| start..start + count);
+        single
+            .chain(range)
+            .filter_map(|reg| self.remap_reg(reg).ok())
+            .collect()
+    }
+
+    /// Release the values the instruction at `ip` was the last to read, as
+    /// the interpreter does after running it (`release_operands`), except
+    /// those it handed on. What an instruction makes shares the storage of
+    /// what it read (a field, a merged map, a constructed value's fields), so
+    /// a register that kept its handle would have the next write to it copy
+    /// the collection.
+    fn release_dead_operands(&self, builder: &mut FunctionBuilder<'_>, ip: usize) {
+        for idx in self.dead_registers(ip) {
+            if self.owns_index(idx) && !self.emptied.contains(&idx) {
+                self.release_index(builder, idx);
+            }
+        }
+    }
+
+    /// Release what the register at `idx` owns, and leave it empty.
+    fn release_index(&self, builder: &mut FunctionBuilder<'_>, idx: usize) {
+        drop_owned_var(builder, &self.helper_refs, self.registers[idx]);
+        let empty = builder.ins().iconst(types::I64, 0);
+        self.registers[idx].set(builder, empty);
     }
 
     fn remap_reg(&self, reg: u32) -> Result<usize, String> {
@@ -8356,7 +8639,10 @@ impl<'a> EmitCtx<'a> {
         Ok(())
     }
 
+    /// End the instruction at `ip`: release what it was the last to read, and
+    /// go on to the next one.
     fn jump_to_next(&self, builder: &mut FunctionBuilder<'_>, ip: usize) -> Result<(), String> {
+        self.release_dead_operands(builder, ip);
         let next = self
             .blocks
             .get(ip + 1)
@@ -8726,6 +9012,7 @@ impl<'a> EmitCtx<'a> {
         builder.switch_to_block(stages);
         builder.seal_block(stages);
         Ok(Some(OpenFusedRun {
+            first_ip: plan.first_stage_ip,
             resume_ip: plan.last_stage_ip + 1,
             result_reg: plan.result_reg,
             produced,
@@ -8739,7 +9026,8 @@ impl<'a> EmitCtx<'a> {
     /// stages are emitted, and join it to theirs. From here on the code treats
     /// the registers as the stages left them, so this path has to leave the same
     /// ownership: nothing after the pipeline reads what the stages wrote except
-    /// the result, but it does release what they own.
+    /// the result, but it does release what they own. What the stages were the
+    /// last to read, such as the source, is released here as they release it.
     fn finish_fused_run(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -8749,15 +9037,19 @@ impl<'a> EmitCtx<'a> {
         builder.seal_block(run.produced);
         let result_idx = self.remap_reg(run.result_reg)?;
         let empty = builder.ins().iconst(types::I64, 0);
+        let last_read: AHashSet<usize> = (run.first_ip..run.resume_ip)
+            .flat_map(|ip| self.dead_registers(ip))
+            .collect();
         for idx in 0..self.registers.len() {
             let owned_before = run.kinds_before[idx] == Some(RawKind::OwnedVal)
                 && !run.compile_time_owned_before.contains(&idx);
-            let owned_after = self.register_kinds[idx] == Some(RawKind::OwnedVal)
-                && !self.compile_time_owned.contains(&idx);
+            let owned_after = self.owns_index(idx);
             // The stages replaced what this register owned; here it is still
             // there. Releasing an empty register does nothing.
             if owned_before && (!owned_after || idx == result_idx) {
                 drop_owned_var(builder, &self.helper_refs, self.registers[idx]);
+            } else if owned_before && last_read.contains(&idx) {
+                self.release_index(builder, idx);
             }
             if !owned_before && owned_after {
                 self.registers[idx].set(builder, empty);
@@ -9369,6 +9661,13 @@ impl<'a> EmitCtx<'a> {
         };
         self.emit_self_call_cancel_poll(builder);
         let (prepared, through_vm) = self.prepare_self_call_args(builder, args_start, &fits)?;
+        // The call has references of its own to its owned arguments. The
+        // registers give theirs up before it runs, or its first write to a
+        // collection among them would copy it at every level.
+        self.release_dead_operands(builder, ip);
+        for idx in 0..u32::from(args_count) {
+            self.emptied.push(self.remap_reg(args_start + idx)?);
+        }
         let (raw, error_block, error_val) =
             self.emit_native_self_call(builder, args_start, &prepared, ret_kind)?;
         let done = if owned_result {
@@ -9492,10 +9791,10 @@ impl<'a> EmitCtx<'a> {
         ));
         let result_ptr = builder.ins().stack_addr(self.ptr_ty, result_slot, 0);
         let next_depth = builder.ins().iadd_imm_s(self.call_frame.depth, 1);
-        let call = builder.ins().call(
-            self.self_func_ref,
-            &[arg_ptr, result_ptr, next_depth, self.call_frame.stack_limit],
-        );
+        self.call_frame.count_call(builder);
+        let mut args = vec![arg_ptr, result_ptr, next_depth, self.call_frame.stack_limit];
+        args.extend(self.call_frame.counter);
+        let call = builder.ins().call(self.self_func_ref, &args);
         let status = builder.inst_results(call)[0];
         let error_block = builder.create_block();
         let ok_block = builder.create_block();
@@ -9860,6 +10159,7 @@ impl<'a> EmitCtx<'a> {
         instruction: &Instruction,
         instructions: &[Instruction],
     ) -> Result<EmitResult, String> {
+        self.emptied.clear();
         match instruction {
             Instruction::LoadConst { dest, constant } => {
                 // A closure made here is a new value each time, which the
@@ -9927,9 +10227,10 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             (
                                 RawKind::OwnedVal,
-                                builder
-                                    .ins()
-                                    .iconst(types::I64, baked_owned_val(Val::Str(s.clone()))),
+                                builder.ins().iconst(
+                                    types::I64,
+                                    baked_owned_val(Val::Str(s.clone().into())),
+                                ),
                             )
                         }
                     }
@@ -10090,10 +10391,14 @@ impl<'a> EmitCtx<'a> {
                     let mut value = var.get(builder);
                     if kind == RawKind::OwnedVal {
                         use crate::lang::moves::flag;
-                        if self.move_flags(ip) & (flag::VAR | flag::REBOUND) != 0 {
+                        let takes_field =
+                            self.move_flags(ip) & self.move_flags(ip + 1) & flag::FIELD != 0;
+                        if self.move_flags(ip) & (flag::VAR | flag::REBOUND) != 0 || takes_field {
                             // The binding's last read, or the last before it
                             // is stored again: the register takes its handle,
-                            // and the binding holds nothing after.
+                            // and the binding holds nothing after. Or the
+                            // read of a part the next instruction takes out,
+                            // which hands the rest back (`hand_back`).
                             let zero = builder.ins().iconst(types::I64, 0);
                             var.set(builder, zero);
                         } else {
@@ -10675,19 +10980,20 @@ impl<'a> EmitCtx<'a> {
                 let result = builder.inst_results(call)[0];
                 let halt_block = emit_halt_check(builder, result);
                 self.drop_owned_temps(builder, &[obj_temp]);
+                self.hand_back(builder, ip, *object, instructions)?;
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
                 self.emit_halt_return(builder, halt_block);
                 Ok(EmitResult::Handled)
             }
             Instruction::MergeMaps { dest, source } => {
-                let (dest_val, dest_temp) = self.owned_operand(builder, *dest)?;
                 let (src_val, src_temp) = self.owned_operand(builder, *source)?;
+                let target = self.give_operand(builder, *dest)?;
                 let call = builder
                     .ins()
-                    .call(self.helper_refs.merge_maps, &[dest_val, src_val]);
+                    .call(self.helper_refs.merge_maps, &[target, src_val]);
                 let result = builder.inst_results(call)[0];
-                self.drop_owned_temps(builder, &[dest_temp, src_temp]);
+                self.drop_owned_temps(builder, &[src_temp]);
                 self.emit_halt_exit_before_redefining(builder, result);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
@@ -10704,15 +11010,23 @@ impl<'a> EmitCtx<'a> {
                     (count * 2 * 8) as u32,
                     3,
                 ));
+                // Parts nothing reads again are given up, so that a long text
+                // the template starts with is appended to where it is.
+                let range_dead = self.move_flags(ip) & crate::lang::moves::flag::RANGE != 0;
+                let mut taken = Vec::new();
                 for i in 0..count {
                     let reg = parts_start + i as u32;
-                    let (tag, raw) = encode_helper_val_operand(
+                    let (mut tag, raw) = encode_helper_val_operand(
                         builder,
                         &self.remap,
                         &self.registers,
                         &self.register_kinds,
                         reg,
                     )?;
+                    if range_dead && self.owns_register(reg) {
+                        tag = builder.ins().iconst(types::I64, HELPER_VAL_KIND_OWNED_TAKE);
+                        taken.push(reg);
+                    }
                     builder
                         .ins()
                         .stack_store(types::I64, tag, slot, (i * 2 * 8) as i32);
@@ -10727,6 +11041,9 @@ impl<'a> EmitCtx<'a> {
                     &[parts_ptr, count_val],
                 );
                 let result = builder.inst_results(call)[0];
+                for reg in taken {
+                    self.clear_register(builder, reg)?;
+                }
                 // An Err part halts, as in the interpreter.
                 let halt_block = emit_halt_check(builder, result);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
@@ -10784,15 +11101,14 @@ impl<'a> EmitCtx<'a> {
                 index,
                 value,
             } => {
-                let (coll_val, coll_temp) = self.owned_operand(builder, *collection)?;
                 let (idx_val, idx_temp) = self.owned_operand(builder, *index)?;
                 let (val_owned, val_temp) = self.owned_operand(builder, *value)?;
-                let call = builder.ins().call(
-                    self.helper_refs.set_element,
-                    &[coll_val, idx_val, val_owned],
-                );
+                let target = self.give_operand(builder, *collection)?;
+                let call = builder
+                    .ins()
+                    .call(self.helper_refs.set_element, &[target, idx_val, val_owned]);
                 let result = builder.inst_results(call)[0];
-                self.drop_owned_temps(builder, &[coll_temp, idx_temp, val_temp]);
+                self.drop_owned_temps(builder, &[idx_temp, val_temp]);
                 self.define_register(builder, *collection, RawKind::OwnedVal, result)?;
                 self.jump_to_next(builder, ip)?;
                 Ok(EmitResult::Handled)
@@ -10882,7 +11198,7 @@ impl<'a> EmitCtx<'a> {
                     Some(Constant::VariantTypeRef(type_ref)) => {
                         baked_owned_val(Val::Box(Box::new(type_ref.clone())))
                     }
-                    Some(Constant::TypeRef(name)) => baked_owned_val(Val::Str(name.clone())),
+                    Some(Constant::TypeRef(name)) => baked_owned_val(Val::from(name.clone())),
                     _ => baked_owned_val(Val::Null),
                 };
                 let value = builder.ins().iconst(types::I64, val);
@@ -10973,6 +11289,7 @@ impl<'a> EmitCtx<'a> {
                 let key_ptr = builder.ins().iconst(types::I64, ok_key);
                 let empty_map = baked_owned_val(Val::map(ValIndexMap::default()));
                 let map_ptr = builder.ins().iconst(types::I64, empty_map);
+                let map_ptr = clone_owned_raw(builder, &self.helper_refs, map_ptr);
                 let call = builder
                     .ins()
                     .call(self.helper_refs.set_element, &[map_ptr, key_ptr, src_ptr]);
@@ -10996,21 +11313,38 @@ impl<'a> EmitCtx<'a> {
                     (count * 2 * 8) as u32,
                     3,
                 ));
+                // Arguments nothing reads after the call go to the callee as
+                // they are (see `emit_vm_callback_with`).
+                let range_dead = self.move_flags(ip) & crate::lang::moves::flag::RANGE != 0;
+                let mut taken = Vec::new();
                 for i in 0..count {
                     let reg = *args_start + i as u32;
                     let kind = self.register_kind(reg)?;
                     let raw = self.reg_value(builder, reg)?;
                     let (eff_kind, eff_raw) = normalize_for_trampoline(builder, kind, raw);
-                    let kind_val = builder
-                        .ins()
-                        .iconst(types::I64, helper_value_kind(eff_kind));
+                    let give = range_dead
+                        && kind == RawKind::OwnedVal
+                        && eff_kind == RawKind::OwnedVal
+                        && self.owns_register(reg);
+                    if give {
+                        taken.push(reg);
+                    }
+                    let kind_val = builder.ins().iconst(
+                        types::I64,
+                        if give {
+                            HELPER_VAL_KIND_OWNED_TAKE
+                        } else {
+                            helper_value_kind(eff_kind)
+                        },
+                    );
                     builder
                         .ins()
                         .stack_store(types::I64, kind_val, pairs_slot, (i * 2 * 8) as i32);
-                    // Borrow convention: the trampoline clones what it needs
-                    // and the source register keeps the value alive across the
-                    // call, so no extra refcount is taken here (cloning leaked
-                    // one count per call).
+                    // Borrow convention, for the arguments not given up: the
+                    // trampoline clones what it needs and the source register
+                    // keeps the value alive across the call, so no extra
+                    // refcount is taken here (cloning leaked one count per
+                    // call).
                     builder.ins().stack_store(
                         types::I64,
                         eff_raw,
@@ -11026,6 +11360,9 @@ impl<'a> EmitCtx<'a> {
                     &[fn_ptr, args_buf, count_val, mask_val],
                 );
                 let result = builder.inst_results(call)[0];
+                for reg in taken {
+                    self.clear_register(builder, reg)?;
+                }
                 self.drop_owned_temps(builder, &[fn_temp]);
                 let halt_block = emit_halt_check(builder, result);
                 self.define_register(builder, *dest, RawKind::OwnedVal, result)?;
@@ -11538,6 +11875,9 @@ fn build_supported_body(
     let call_frame = CallFrame {
         depth: builder.block_params(entry_block)[2],
         stack_limit: builder.block_params(entry_block)[3],
+        counter: call_scope
+            .counts_calls()
+            .then(|| builder.block_params(entry_block)[4]),
     };
     let arg_layout = AbiLayout::for_args(&signature.args)?;
     let mut locals: AHashMap<String, (Place, RawKind)> = AHashMap::new();
@@ -11620,6 +11960,8 @@ fn build_supported_body(
         } else {
             &[]
         },
+        planned: instructions,
+        emptied: Vec::new(),
     };
 
     // Guards, as the interpreter's call entry has: the call's depth against
@@ -11901,7 +12243,7 @@ fn build_supported_body(
                 });
                 // A traced inline flow is a call record of its own, and the
                 // flow of the calls made in it, as in the interpreter.
-                if ctx.call_scope.traces_flows() && flow_type != FlowType::Serial {
+                if flow_type != FlowType::Serial && ctx.call_scope.traces_flows() {
                     let origin = (*origin_name)
                         .map(|id| constant_string(program, id).map(str::to_string))
                         .transpose()?;
@@ -11912,6 +12254,8 @@ fn build_supported_body(
                     });
                     let trace = builder.ins().iconst(types::I64, trace as i64);
                     builder.ins().call(ctx.helper_refs.flow_begin, &[trace]);
+                } else if flow_type != FlowType::Serial {
+                    ctx.call_frame.count_call(builder);
                 }
                 ctx.jump_to_next(builder, ip)?;
             }
@@ -11947,7 +12291,7 @@ fn build_supported_body(
                     &ctx.register_kinds,
                     *condition,
                 )?;
-                if ctx.call_scope.traces_flows() && flow.flow_type != FlowType::Serial {
+                if flow.flow_type != FlowType::Serial && ctx.call_scope.traces_flows() {
                     // The calls a taken branch makes report it as theirs.
                     let enter_block = builder.create_block();
                     builder.ins().brif(cond, enter_block, &[], skip_block, &[]);
@@ -11970,7 +12314,7 @@ fn build_supported_body(
                 let Some(flow) = active_flows.last_mut() else {
                     return Err("JIT CondBranchEnd without active flow".to_string());
                 };
-                if ctx.call_scope.traces_flows() && flow.flow_type != FlowType::Serial {
+                if flow.flow_type != FlowType::Serial && ctx.call_scope.traces_flows() {
                     let none = builder.ins().iconst(types::I64, 0);
                     builder.ins().call(ctx.helper_refs.flow_branch, &[none]);
                 }
@@ -12177,7 +12521,7 @@ fn build_supported_body(
                         ctx.define_register(builder, *dest, kind, raw)?;
                     }
                 }
-                if ctx.call_scope.traces_flows() && flow.flow_type != FlowType::Serial {
+                if flow.flow_type != FlowType::Serial && ctx.call_scope.traces_flows() {
                     let (kind, raw) = match ctx.register_kinds[ctx.remap_reg(*dest)?] {
                         Some(kind) => (helper_value_kind(kind), ctx.reg_value(builder, *dest)?),
                         None => (HELPER_VAL_KIND_NULL, builder.ins().iconst(types::I64, 0)),
@@ -12267,15 +12611,13 @@ fn build_supported_body(
                         *new_val = param_slot;
                     }
                 }
-                if ctx.call_scope.traces_flows() {
-                    let open = active_flows
-                        .iter()
-                        .filter(|flow| flow.flow_type != FlowType::Serial)
-                        .count();
-                    if open > 0 {
-                        let open = builder.ins().iconst(types::I64, open as i64);
-                        builder.ins().call(ctx.helper_refs.flow_unwind, &[open]);
-                    }
+                let open = active_flows
+                    .iter()
+                    .filter(|flow| flow.flow_type != FlowType::Serial)
+                    .count();
+                if open > 0 && ctx.call_scope.traces_flows() {
+                    let open = builder.ins().iconst(types::I64, open as i64);
+                    builder.ins().call(ctx.helper_refs.flow_unwind, &[open]);
                 }
                 if share_exits {
                     for (&(_, _, new_val), next) in new_values.iter().zip(&next_params) {
@@ -14710,6 +15052,8 @@ fn compile_thunk_inline(
         call_frame: parent.call_frame,
         // An inlined thunk's instructions aren't the body's the plan is for.
         moves: &[],
+        planned: &[],
+        emptied: Vec::new(),
     };
 
     let mut return_kind: Option<RawKind> = None;
@@ -14869,6 +15213,19 @@ pub enum ParamArrows {
     FromAny,
 }
 
+/// How the VM traces its calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallTracing {
+    #[default]
+    Off,
+    /// Each call makes a record, so compiled code leaves even its calls of
+    /// itself to the VM, and tells it of the inline flows it enters.
+    Recording,
+    /// The run records no more calls and only counts them (see
+    /// [`crate::lang::emitter::CallCap`]). Compiled code counts its own.
+    Counting,
+}
+
 /// What the VM knows of the names a call can reach beyond the caller's own
 /// frame: the namespaces' bindings and the core functions. Compiled code
 /// resolves a call name through them as the interpreter does (see
@@ -14882,8 +15239,8 @@ pub struct CallNames<'a> {
     namespace_variables: Option<&'a crate::lang::runtime::vm::NamespaceVars>,
     core_functions: Option<&'a indexmap::IndexMap<String, FunctionId>>,
     native_shadows: Option<&'a crate::lang::runtime::native_core::NativeCoreShadows>,
-    /// The VM traces its calls (see [`CallNames::traced`]).
-    traced: bool,
+    /// See [`CallNames::tracing`].
+    tracing: CallTracing,
     /// Pipeline fusion is on (see [`CallNames::fusing`]).
     fusing: bool,
 }
@@ -14899,7 +15256,7 @@ impl<'a> CallNames<'a> {
             namespace_variables: Some(namespace_variables),
             core_functions: Some(core_functions),
             native_shadows: Some(native_shadows),
-            traced: false,
+            tracing: CallTracing::Off,
             fusing: false,
         }
     }
@@ -14913,11 +15270,9 @@ impl<'a> CallNames<'a> {
         }
     }
 
-    /// Whether the VM traces its calls: then a compiled function's call of
-    /// itself goes through the VM, which traces it, as it traces every
-    /// interpreted call, rather than straight into the compiled code.
-    pub fn traced(self, traced: bool) -> Self {
-        Self { traced, ..self }
+    /// How the VM traces its calls.
+    pub fn tracing(self, tracing: CallTracing) -> Self {
+        Self { tracing, ..self }
     }
 
     /// Whether pipeline fusion is on: then compiled code tries a fused run of
@@ -14954,10 +15309,16 @@ struct CallScope<'a> {
 }
 
 impl CallScope<'_> {
+    /// How the VM traces calls, for code that depends on it.
+    fn tracing(&self) -> CallTracing {
+        COMPILE_READ_TRACING.set(true);
+        self.names.tracing
+    }
+
     /// Whether the body calls itself natively, rather than through the VM
-    /// (see [`CallNames::traced`]).
+    /// (see [`CallTracing::Recording`]).
     fn native_self_calls(&self) -> bool {
-        !self.names.traced
+        self.tracing() != CallTracing::Recording
     }
 
     /// Whether the body's pipelines run fused, as they do in the interpreter:
@@ -14972,9 +15333,14 @@ impl CallScope<'_> {
     }
 
     /// Whether the body traces its inline flows, as the interpreter does
-    /// when the VM traces calls.
+    /// when the VM records calls.
     fn traces_flows(&self) -> bool {
-        self.names.traced
+        self.tracing() == CallTracing::Recording
+    }
+
+    /// Whether the body counts its calls of itself and its inline flows.
+    fn counts_calls(&self) -> bool {
+        self.names.tracing == CallTracing::Counting
     }
 
     /// The function a call by `name` with `arity` arguments reaches, when it
@@ -19171,9 +19537,16 @@ mod tests {
                     function: 0,
                     args: 2,
                 },
-                Instruction::Return { value: 3 },
+                // A body of the call alone runs without its code (see
+                // `native_wrapper`).
+                Instruction::MakeVec {
+                    dest: 4,
+                    elements_start: 3,
+                    count: 1,
+                },
+                Instruction::Return { value: 4 },
             ],
-            register_count: 4,
+            register_count: 5,
             source: None,
         });
 
@@ -19186,7 +19559,7 @@ mod tests {
         let interp = interp_vm.execute_compiled_user_function(0, &args).unwrap();
         let jitted = jit_vm.execute_compiled_user_function(0, &args).unwrap();
         assert_eq!(jitted, interp);
-        assert_eq!(jitted, val!(4));
+        assert_eq!(jitted, val!([4]));
         assert!(jit_vm.jit_has_compiled_function(0));
     }
 
@@ -20381,7 +20754,7 @@ mod tests {
         let value = Val::Int(1);
         let output = unsafe {
             super::hot_jit_set_element(
-                (&map as *const Val) as i64,
+                super::new_owned_val(map),
                 (&key as *const Val) as i64,
                 (&value as *const Val) as i64,
             )

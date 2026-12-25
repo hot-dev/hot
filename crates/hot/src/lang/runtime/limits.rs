@@ -311,9 +311,10 @@ pub fn try_reserve_vec<T>(op: &str, vec: &mut Vec<T>, additional: usize) -> Resu
     })
 }
 
-/// Try to reserve capacity in a String.
+/// Try to reserve capacity in a String, with room to grow so that adding to
+/// it many times takes time for what is added.
 pub fn try_reserve_string(op: &str, s: &mut String, additional: usize) -> Result<(), Val> {
-    s.try_reserve_exact(additional).map_err(|e| {
+    s.try_reserve(additional).map_err(|e| {
         err_msg(format!(
             "{}: failed to reserve {} bytes: {}",
             op, additional, e
@@ -415,6 +416,97 @@ fn current_thread_stack() -> Option<(u64, u64)> {
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn current_thread_stack() -> Option<(u64, u64)> {
     None
+}
+
+/// A mark in the unused part of the current thread's stack, to tell later
+/// whether the stack ever grew past it. The guards can't: compiled recursion
+/// compares its own stack pointer with a limit and records nothing.
+pub(crate) struct StackMark {
+    at: u64,
+}
+
+impl StackMark {
+    /// Marks the stack `depth` bytes below its start: `None` where the
+    /// platform doesn't report the bounds, or the stack is too small or
+    /// already near the mark.
+    pub(crate) fn set(depth: u64) -> Option<Self> {
+        let anchor: u64 = 0;
+        let sp = std::ptr::addr_of!(anchor) as u64;
+        let (low, size) = current_thread_stack()?;
+        let at = (low + size).checked_sub(depth)? & !63;
+        // Clear of the guard pages below, and of the frames running now.
+        const MARGIN: u64 = 64 * 1024;
+        if at < low + MARGIN || at + MARGIN > sp {
+            return None;
+        }
+        let mark = Self { at };
+        #[cfg(unix)]
+        for line in mark.lines() {
+            // SAFETY: `lines` are aligned, in this thread's own stack, and
+            // well below the frames in use, so nothing lives there.
+            unsafe { line.write_volatile(Self::LINE) };
+        }
+        Some(mark)
+    }
+
+    #[cfg(unix)]
+    const LINE: [u64; 8] = [0x5bd1_e995_a3c5_9ac3; 8];
+
+    /// 8 KiB. Whatever grows the stack past them writes to them: a small
+    /// frame its return address, a large one its probe of every 4 KiB.
+    #[cfg(unix)]
+    fn lines(&self) -> impl Iterator<Item = *mut [u64; 8]> + use<> {
+        let at = self.at;
+        (0..128).map(move |index| (at + index * 64) as *mut [u64; 8])
+    }
+
+    /// Whether the stack grew past the mark. Only for the thread that set it.
+    #[cfg(unix)]
+    pub(crate) fn passed(&self) -> bool {
+        self.lines()
+            // SAFETY: as in `set`, which wrote them.
+            .any(|line| unsafe { line.read_volatile() } != Self::LINE)
+    }
+
+    /// Whether the stack grew past the mark: Windows commits a stack's pages
+    /// as it grows, and keeps them.
+    #[cfg(windows)]
+    pub(crate) fn passed(&self) -> bool {
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct MemoryBasicInformation {
+            base_address: *mut std::ffi::c_void,
+            allocation_base: *mut std::ffi::c_void,
+            allocation_protect: u32,
+            partition_id: u16,
+            region_size: usize,
+            state: u32,
+            protect: u32,
+            kind: u32,
+        }
+        const MEM_RESERVE: u32 = 0x2000;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualQuery(
+                address: *const std::ffi::c_void,
+                buffer: *mut MemoryBasicInformation,
+                length: usize,
+            ) -> usize;
+        }
+        // SAFETY: zeroes are a valid value of every field, and the call only
+        // writes `info`, whose size it is given.
+        unsafe {
+            let mut info: MemoryBasicInformation = std::mem::zeroed();
+            let length = std::mem::size_of::<MemoryBasicInformation>();
+            VirtualQuery(self.at as *const _, &mut info, length) == 0 || info.state != MEM_RESERVE
+        }
+    }
+
+    /// Not reached: no other platform's bounds are known.
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn passed(&self) -> bool {
+        true
+    }
 }
 
 /// The lowest address a stack guard on the current thread lets code reach:
@@ -553,6 +645,34 @@ mod tests {
     }
 
     // A smaller thread keeps a quarter of its stack in reserve.
+    #[test]
+    fn a_stack_mark_tells_whether_the_stack_grew_past_it() {
+        fn descend(left: usize) -> u8 {
+            let frame = std::hint::black_box([1u8; 1024]);
+            if left == 0 {
+                return frame[0];
+            }
+            descend(left - 1).max(frame[left % frame.len()])
+        }
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                assert!(StackMark::set(64 * 1024 * 1024).is_none());
+                assert!(StackMark::set(1024).is_none());
+                let Some(mark) = StackMark::set(1024 * 1024) else {
+                    assert!(current_thread_stack().is_none());
+                    return;
+                };
+                descend(16);
+                assert!(!mark.passed());
+                descend(2 * 1024);
+                assert!(mark.passed());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn stack_guard_reserve_scales_down_with_a_small_stack() {
         std::thread::Builder::new()

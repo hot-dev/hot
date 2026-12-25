@@ -197,4 +197,8 @@ pub fn info(vm: &mut crate::lang::runtime::vm::VirtualMachine, _args: &[Val]) ->
 #[cfg(test)]
 mod tests {
     include!("run_test.rs");
+
+    mod field_moves {
+        include!("field_moves_test.rs");
+    }
 }

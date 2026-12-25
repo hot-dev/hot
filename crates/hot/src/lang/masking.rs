@@ -28,7 +28,7 @@ use once_cell::sync::Lazy;
 use regex::{Captures, Regex};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::AHashSet;
 
@@ -768,12 +768,57 @@ fn then_mask<'t>(
     }
 }
 
+/// What in a record's JSON tells that masking may change it, when the run has
+/// registered no secret. Each hint is within one value or beside others in a
+/// Vec, so looking at the parts of a record finds what looking at all of it does.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskHints {
+    credential: bool,
+    scheme: bool,
+    at: bool,
+}
+
+impl MaskHints {
+    pub(crate) fn of(json: &str) -> Self {
+        Self {
+            credential: field_candidates().is_match(json)
+                // Bytes are in JSON as numbers, so nothing else sees inside them.
+                || json.contains(crate::val::HOT_BYTES_TYPE)
+                || BYTE_RUN
+                    .find_iter(json)
+                    .any(|run| bytes_name_a_credential(&decode_byte_run(run.as_str()))),
+            scheme: json.contains("://"),
+            at: json.contains('@'),
+        }
+    }
+
+    pub(crate) fn or(self, other: Self) -> Self {
+        Self {
+            credential: self.credential || other.credential,
+            scheme: self.scheme || other.scheme,
+            at: self.at || other.at,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.credential || (self.scheme && self.at)
+    }
+}
+
+/// Tells whether two [`RecordMask`]s mask alike: whether they were taken with
+/// nothing registered in between, a key or signature of a native included.
+pub(crate) struct MaskId {
+    matchers: Arc<Matchers>,
+    extra_hashes: AHashSet<u64>,
+}
+
 /// What masks one record. Taken fresh for each, so it sees what was registered
 /// up to that moment.
 pub struct RecordMask<'a> {
     matchers: Arc<Matchers>,
     /// Hashes that came from elsewhere, like an API handler.
     extra_hashes: &'a AHashSet<u64>,
+    id: OnceLock<Arc<MaskId>>,
 }
 
 impl<'a> RecordMask<'a> {
@@ -781,6 +826,7 @@ impl<'a> RecordMask<'a> {
         Self {
             matchers: secret_values.matchers(),
             extra_hashes,
+            id: OnceLock::new(),
         }
     }
 
@@ -873,27 +919,41 @@ impl<'a> RecordMask<'a> {
         then_mask(masked, redact_text_fields)
     }
 
-    /// Mask a recorded value serialized as JSON. Most records name no
-    /// credential and the run has no secrets: those aren't parsed.
+    pub(crate) fn id(&self) -> Arc<MaskId> {
+        let id = self.id.get_or_init(|| {
+            Arc::new(MaskId {
+                matchers: Arc::clone(&self.matchers),
+                extra_hashes: self.extra_hashes.clone(),
+            })
+        });
+        Arc::clone(id)
+    }
+
+    pub(crate) fn is(&self, id: &MaskId) -> bool {
+        Arc::ptr_eq(&self.matchers, &id.matchers) && *self.extra_hashes == id.extra_hashes
+    }
+
+    /// Whether a record with these hints must be read to mask it. Most name no
+    /// credential, in a run that has no secrets.
+    pub(crate) fn applies_to(&self, hints: impl FnOnce() -> MaskHints) -> bool {
+        self.substrings().is_some() || self.has_exact() || hints().any()
+    }
+
+    /// Mask a recorded value serialized as JSON, unless there is no need to.
     pub fn mask_json(&self, json: &str) -> Option<String> {
-        if self.substrings().is_none()
-            && !self.has_exact()
-            && !field_candidates().is_match(json)
-            && !(json.contains("://") && json.contains('@'))
-            // Bytes are in JSON as numbers, so nothing above sees inside them.
-            && !json.contains(crate::val::HOT_BYTES_TYPE)
-            && !BYTE_RUN
-                .find_iter(json)
-                .any(|run| bytes_name_a_credential(&decode_byte_run(run.as_str())))
-        {
+        if !self.applies_to(|| MaskHints::of(json)) {
             return None;
         }
         // Deeper than the parser goes, say. It can't be checked, so it isn't kept.
-        let masked = match serde_json::from_str::<Val>(json) {
-            Ok(value) => serde_json::to_string(&self.mask_val(value)).ok(),
-            Err(_) => None,
-        };
+        let masked = self.mask_read_json(json);
         Some(masked.unwrap_or_else(|| format!("\"{MASK}\"")))
+    }
+
+    /// Mask a recorded value by reading its JSON and writing it again. `None`
+    /// when it can't be read.
+    pub(crate) fn mask_read_json(&self, json: &str) -> Option<String> {
+        let value = serde_json::from_str::<Val>(json).ok()?;
+        serde_json::to_string(&self.mask_val(value)).ok()
     }
 
     /// Mask a stored JSON payload again: what it should now hold, if that

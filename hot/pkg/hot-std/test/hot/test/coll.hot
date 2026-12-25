@@ -637,6 +637,43 @@ meta ["test"] fn () {
     assert-eq({"a": 1, "b": 20, "c": 3}, result, "update only affects target key")
 }
 
+untyped fn (x: Any): Any { x }
+
+// The value is taken out of the map while the function has it.
+test-update-is-assoc-of-the-call
+meta ["test"] fn () {
+    given {z: [1], a: null, m: {k: 1}}
+    grown update(given, "z", concat(%, [2]))
+    assert-eq({z: [1, 2], a: null, m: {k: 1}}, grown)
+    assert-eq(["z", "a", "m"], keys(grown), "the key keeps its place")
+    assert-eq(["z", "a", "m", "b"], keys(update(given, "b", is-null)), "a new key goes last")
+    assert-eq({z: [1], a: null, m: {k: 1}}, given, "what it was given keeps its contents")
+    assert-eq(true, update(given, "a", is-null).a, "a null is a value like another")
+    assert-eq([1, 1], update(given, "z", (xs) { [...xs, ...given.z] }).z, "the function still reads the map")
+    assert-eq({k: 2}, update(given, "m", (m) { update(m, "k", add(%, 1)) }).m, "an update in an update")
+    assert-eq({a: null}, update({a: 1}, "a", (n) { null }))
+    assert-eq("X", get(update(Map([[1, "x"]]), 1, uppercase), 1), "a key that isn't a Str")
+    assert-eq({"$type": "B"}, update({"$type": "b"}, "$type", uppercase))
+}
+
+test-update-prepares-the-value-for-the-function
+meta ["test"] fn () {
+    contain ::hot::internal::exec/contain
+    given {a: 1, bad: err("in map"), good: ok(5)}
+    assert(update(given, "bad", (r: Result) { is-err(r) }).bad, "a Result parameter gets the Err")
+    assert(update(given, "bad", is-err).bad)
+    assert-eq("in map", err-value(contain(() { update(given, "bad", (n) { n }) })), "another halts on it")
+    assert-eq(6, update(given, "good", add(%, 1)).good, "or gets what the Ok holds")
+    assert-eq(8, update(given, "a", (n) { ok(8) }).a, "an Ok it returns is unwrapped")
+    assert(is-err(update(given, "a", add(%, 1)).bad), "an Err elsewhere stays")
+
+    halted contain(() { update(given, "a", (n) { err({code: n}) }) })
+    assert-eq({code: 1}, err-value(halted), "an Err it returns halts with its value")
+    assert(is-err(contain(() { update(given, "a", (n) { fail("boom") }) })))
+    assert(is-err(contain(() { update(given, "a", untyped(5)) })), "a value that isn't a function")
+    assert(is-err(update(untyped([1]), 0, add(%, 1))), "a Vec is no Map")
+}
+
 
 // ============================================================================
 // map-keys
@@ -1521,6 +1558,7 @@ meta ["test"] fn () {
 
     bumped update(base, "port", add(%, 1))
     assert(is-type(bumped, CollServer), "update keeps the type")
+    assert(is-err(update(base, "port", (p) { [p] })), "update checks the field it wrote")
     assert-eq(2, bumped.port, "update applies the function to the field")
 
     merged merge(base, {port: 3})

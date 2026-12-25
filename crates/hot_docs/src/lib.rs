@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -695,11 +695,13 @@ fn normalize_docs_path(path: &str) -> String {
 }
 
 fn process_snippets(config: &DocsConfig, markdown: &str) -> String {
-    let snippet_re =
-        Regex::new(r"\{\{snippet:([a-zA-Z0-9_-]+)#([a-zA-Z0-9_-]+)(:eval)?\}\}").unwrap();
-    let result_re = Regex::new(r"\{\{result:([a-zA-Z0-9_-]+)#([a-zA-Z0-9_-]+)\}\}").unwrap();
+    static SNIPPET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\{\{snippet:([a-zA-Z0-9_-]+)#([a-zA-Z0-9_-]+)(:eval)?\}\}").unwrap()
+    });
+    static RESULT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{\{result:([a-zA-Z0-9_-]+)#([a-zA-Z0-9_-]+)\}\}").unwrap());
 
-    let with_snippets = snippet_re
+    let with_snippets = SNIPPET
         .replace_all(markdown, |caps: &regex::Captures| {
             extract_block(config, &caps[1], &caps[2], "doc", false)
                 .map(|code| format!("```hot\n{code}\n```"))
@@ -712,7 +714,7 @@ fn process_snippets(config: &DocsConfig, markdown: &str) -> String {
         })
         .to_string();
 
-    result_re
+    RESULT
         .replace_all(&with_snippets, |caps: &regex::Captures| {
             extract_block(config, &caps[1], &caps[2], "result", true)
                 .map(|code| format!("```result\n{code}\n```"))

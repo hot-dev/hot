@@ -609,6 +609,74 @@ grown assoc(m, "b", 1)
         assert_same_with_and_without_jit(src, &val!([1, 1, 2, 1, 2]));
     }
 
+    /// `rest`, `butlast` and `slice` of a long Vec read its storage: writing
+    /// what they return, or the Vec, leaves every other holder as it was.
+    #[test]
+    fn a_part_of_a_vec_keeps_its_items_apart() {
+        let src = r#"::t ns
+write fn (q: Vec): Vec {
+    q[0] "w"
+    q[] "end"
+    q
+}
+drain fn (q: Vec, seen: Vec): Vec {
+    if(is-empty(q), seen, drain(rest(q), [...seen, first(q)]))
+}
+unwind fn (q: Vec, seen: Vec): Vec {
+    if(is-empty(q), seen, unwind(butlast(q), [...seen, last(q)]))
+}
+v range(200)
+r rest(v)
+b butlast(v)
+s slice(v, 50, 180)
+w write(r)
+stack [...b, "top"]
+[
+    first(v), length(v), first(r), length(r), last(b), length(b),
+    first(s), last(s), length(s), first(w), last(w), length(w),
+    last(stack), length(stack), last(v),
+    eq(drain(v, []), v), eq(unwind(v, []), reverse(v)), eq(rest(b), butlast(r))
+]"#;
+        assert_same_with_and_without_jit(
+            src,
+            &val!([
+                0, 200, 1, 199, 198, 199, 50, 179, 130, "w", "end", 200, "top", 200, 199, true,
+                true, true
+            ]),
+        );
+    }
+
+    /// A queue takes from the front and appends at the back, a stack does both
+    /// at the end. Neither copies what it holds at each step.
+    #[test]
+    fn a_queue_and_a_stack_are_written_in_place() {
+        let steps = [
+            ("concat", "concat(rest(q), [first(q)])"),
+            ("spread", "[...rest(q), first(q)]"),
+            ("stack", "concat(butlast(q), [last(q)])"),
+        ];
+        const RUN_TO_RUN: usize = 200_000;
+        for conf in [
+            Some(val!({"jit": {"mode": "off"}})),
+            None,
+            Some(val!({"jit": {"threshold": 1}})),
+        ] {
+            for (name, step) in steps {
+                let program = |n: usize| {
+                    format!(
+                        "::t ns\nrun fn (q: Vec, i: Int): Vec {{ if(eq(i, 0), q, run({step}, sub(i, 1))) }}\nlength(run(range({n}), {n}))"
+                    )
+                };
+                let small = writes_under(&program(2000), conf.clone());
+                let large = writes_under(&program(6000), conf.clone());
+                assert!(
+                    large.1 <= small.1 + RUN_TO_RUN,
+                    "{name} under {conf:?}: the items copied grew with the queue, from {small:?} to {large:?}"
+                );
+            }
+        }
+    }
+
     /// The collection writes `src` makes in the interpreter: how many were
     /// in place, and how many items the others copied. Loading hot-std
     /// makes some of its own, the same for every program, so compare two
@@ -651,6 +719,20 @@ grown assoc(m, "b", 1)
 }"#,
             ),
             (
+                "update of a field that grows",
+                r#"run fn (n: Int): Vec {
+    reduce(range(n), (acc, x) { update(acc, "items", concat(%, [x])) }, {items: [], n: 0}).items
+}"#,
+            ),
+            (
+                "update of a record's field by a named function",
+                r#"Log type { items: Vec, n: Int }
+grow fn (xs: Vec): Vec { [...xs, 1] }
+run fn (n: Int): Vec {
+    reduce(range(n), (acc, x) { update(acc, "items", grow) }, Log({items: [], n: 0})).items
+}"#,
+            ),
+            (
                 "a typed tail call carrying the map",
                 r#"step fn (i: Int, n: Int, acc: Map): Map {
     if(gte(i, n), acc, step(add(i, 1), n, assoc(acc, i, i)))
@@ -685,6 +767,14 @@ run fn (n: Int): Vec { reduce(range(n), push, []) }"#,
 }
 run fn (n: Int): Vec { step(0, n, []) }"#,
             ),
+            (
+                "a collection of records in a record built anew for each",
+                r#"Item type { x: Int }
+State type { n: Int, items: Vec<Item> }
+run fn (n: Int): Vec {
+    reduce(range(n), (s, x) { State({n: x, items: [...s.items, Item({x: x})]}) }, State({n: 0, items: []})).items
+}"#,
+            ),
         ];
         // Both builds copy while their collection is small, and about as
         // much as each other. How much of that compiled code does varies a
@@ -708,6 +798,186 @@ run fn (n: Int): Vec { step(0, n, []) }"#,
                 );
             }
         }
+    }
+
+    /// Compiled code gives a value up where the interpreter does, on the
+    /// last read by any instruction: one that writes, one that takes a part
+    /// or wraps the value, a call it runs inline (`length`, `eq`, `is-null`),
+    /// a call that spreads its arguments, a call of itself. A register that
+    /// went on holding the value would have the next write to it copy it.
+    #[test]
+    fn compiled_code_holds_no_value_past_its_last_read() {
+        let map = "reduce(range(300), (m, i) { assoc(m, i, i) }, {items: []})";
+        let builders = [
+            ("a spread into a new map", "{...acc, k: x}", map),
+            ("a spread with several keys", "{...acc, k: x, l: x, m: x}", map),
+            ("a chain of spreads", "b {...acc, k: x}\n c {...b, l: x}\n c", map),
+            ("a spread of two maps", "{...acc, ...{k: x}}", map),
+            ("a spread in a branch", "if(eq(x, null), acc, {...acc, k: x})", map),
+            ("a spread that reads its map", "{...acc, k: length(acc)}", map),
+            ("two appends to a part", "acc.items[] x\n acc.items[] x\n acc", "{items: []}"),
+            ("a part read before it is written", "n length(acc.items)\n acc.items[] n\n acc", "{items: []}"),
+            ("a part taken out and put back", "v acc.items\n acc.items null\n v[] x\n acc.items v\n acc", "{items: []}"),
+            ("a length read first", "n length(acc)\n acc[] n\n acc", "[]"),
+            ("a length in the write", "concat(acc, [length(acc)])", "[]"),
+            ("a comparison first", "if(eq(acc, []), [x], concat(acc, [x]))", "[]"),
+            ("a null check first", "if(is-null(acc), [x], concat(acc, [x]))", "null"),
+            ("a match on it first", "match acc {\n Vec => { acc[] x\n acc }\n _ => { acc }\n }", "[]"),
+            ("an item read first", "v acc[0]\n acc[0] add(v, 1)\n acc", "range(300)"),
+            ("a call that spreads", "args [acc, x, x]\n assoc(...args)", "{}"),
+            ("a record made of it", "b Bag({n: x, items: acc.items})\n b.items[] x\n b.items[] x\n b", "Bag({n: 1, items: []})"),
+        ];
+        // One copy of a collection of 2,000 or 6,000 items at every step
+        // would be millions.
+        const RUN_TO_RUN: usize = 200_000;
+        for conf in [None, Some(val!({"jit": {"threshold": 1}}))] {
+            for (name, body, initial) in builders {
+                let label = format!("{name} under {conf:?}");
+                let program = |n: usize| {
+                    format!(
+                        "::t ns\nBag type {{ n: Int, items: Vec }}\nstep fn (acc: Any, x: Any): Any {{\n {body}\n}}\nis-null(reduce(range({n}), step, {initial}))"
+                    )
+                };
+                let small = writes_under(&program(2000), conf.clone());
+                let large = writes_under(&program(6000), conf.clone());
+                assert!(
+                    large.1 <= small.1 + RUN_TO_RUN,
+                    "{label}: the items copied grew with the steps, from {small:?} to {large:?}"
+                );
+            }
+            // A function that calls itself passes on what it was given.
+            let program = |n: usize| {
+                format!(
+                    r#"::t ns
+add-up fn (i: Int, acc: Vec): Int {{ if(lte(i, 0), length(acc), add(1, add-up(sub(i, 1), [...acc, i]))) }}
+fill fn (n: Int, acc: Vec): Vec {{ if(gte(length(acc), n), acc, fill(n, concat(acc, [1]))) }}
+map(range(20), (i) {{ add-up({n}, []) }})
+length(fill({}, []))"#,
+                    10 * n
+                )
+            };
+            let small = writes_under(&program(200), conf.clone());
+            let large = writes_under(&program(600), conf.clone());
+            assert!(
+                large.1 <= small.1 + RUN_TO_RUN,
+                "a self call under {conf:?}: the items copied grew with the calls, from {small:?} to {large:?}"
+            );
+        }
+    }
+
+    /// `{...m}` is the entries of `m`, so the map it makes holds the storage
+    /// of `m` until either is written, in compiled code too.
+    #[test]
+    fn a_leading_map_spread_shares_the_storage_it_spreads() {
+        let src = r#"::t ns
+spread fn (m: Map): Map { {...m} }
+run fn (): Vec {
+    m {a: 1, b: 2}
+    [m, spread(m)]
+}
+run()
+run()
+run()"#;
+        for conf in [
+            val!({"jit": {"mode": "off"}}),
+            val!({"jit": {"threshold": 1}}),
+        ] {
+            let label = format!("{conf:?}");
+            let out = compile_and_run_with_std_conf(src, Some(conf)).expect("run");
+            let Val::Vec(maps) = &out else {
+                panic!("{label}: {out:?}");
+            };
+            let (Val::Map(held), Val::Map(spread)) = (&maps[0], &maps[1]) else {
+                panic!("{label}: {out:?}");
+            };
+            assert!(Arc::ptr_eq(held, spread), "{label}: the entries were copied");
+        }
+    }
+
+    /// Writing in place what compiled code alone holds leaves everything
+    /// else that holds it as it was: the map a spread read, a literal the
+    /// code holds as a constant, a value read again later, the arguments a
+    /// call spread, the caller's own. Each function runs often enough that a
+    /// constant written or released by a call shows in the next.
+    #[test]
+    fn a_compiled_write_in_place_leaves_the_other_holders() {
+        let src = r#"::t ns
+P type { a: Int, items: Vec }
+grown fn (m: Map, x: Int): Vec { n {...m, a: x, z: x} [n, m] }
+overlaid fn (m: Map, x: Int): Map { {a: 0, ...m, ...{z: x}, a: x} }
+literal fn (x: Int): Map { {...{a: 1, b: 2}, c: x} }
+empty fn (x: Int): Vec { m {...{}} n {...m, k: x} [m, n] }
+twice fn (m: Map, x: Int): Vec { b {...m, k: x} c {...m, k: add(x, 1)} [b.k, c.k, length(m)] }
+self-spread fn (m: Map): Map { {...m, ...m, m: m} }
+fields fn (p: P, x: Int): Vec { q P({...p, a: x}) q.items[] x [p.a, length(p.items), q.a, length(q.items)] }
+parts fn (m: Map, x: Int): Vec { v m.items m.items[] x m.items[] x v[] 7 [length(v), length(m.items)] }
+args fn (m: Map, x: Int): Vec { a [m, "k", x] r assoc(...a) [length(r), length(a[0]), length(m)] }
+checked fn (v: Vec, x: Int): Vec { n length(v) w v w[] n e eq(v, w) [n, length(v), length(w), e, is-null(v)] }
+matched fn (m: Any, x: Int): Any { match m { Map => { n m n.k x [length(m), length(n)] } _ => { m } } }
+down fn (i: Int, acc: Vec): Vec { if(lte(i, 0), [length(acc)], concat(down(sub(i, 1), [...acc, i]), [length(acc)])) }
+collected fn (m: Map, x: Int): Map {
+    r cond-all { gt(x, 0) => { m } lt(x, 1000) => { {...m, k: x} } }
+    r
+}
+step fn (x: Int): Vec {
+    m {a: 1, b: 2}
+    p P({a: 1, items: [1]})
+    [grown(m, x), overlaid(m, x), literal(x), empty(x), twice(m, x), self-spread(m), fields(p, x),
+     parts({items: [1]}, x), args(m, x), checked([1, 2], x), matched(m, x), down(3, []),
+     vals(collected(m, x)), m, p.items]
+}
+rs map(range(1, 151), (x) { step(x) })
+[length(rs), rs[149], eq(rs[7], step(8))]"#;
+        let m = val!({"a": 1, "b": 2});
+        let expected = val!([
+            150,
+            [
+                [{"a": 150, "b": 2, "z": 150}, m.clone()],
+                {"a": 150, "b": 2, "z": 150},
+                {"a": 1, "b": 2, "c": 150},
+                [{}, {"k": 150}],
+                [150, 151, 2],
+                {"a": 1, "b": 2, "m": m.clone()},
+                [1, 1, 150, 2],
+                [2, 3],
+                [3, 2, 2],
+                [2, 2, 3, false, false],
+                [2, 3],
+                [3, 2, 1, 0],
+                [m.clone(), {"a": 1, "b": 2, "k": 150}],
+                m,
+                [1]
+            ],
+            true
+        ]);
+        assert_same_with_and_without_jit(src, &expected);
+    }
+
+    /// A spread that halts leaves compiled code through an exit that
+    /// releases what the code still holds: not the map being built, which the
+    /// merge took, and each other value once.
+    #[test]
+    fn a_compiled_spread_that_halts_releases_what_it_holds_once() {
+        let src = r#"::t ns
+bad fn (m: Map, x: Any): Map { b {...m, k: 1} c {j: b, ...b, ...x, l: 2} c }
+over fn (x: Any): Map { {...x, l: 2} }
+call-bad fn (m: Map, x: Any): Any { a [m, "k"] assoc(...a, ...x) }
+m {a: [1, 2], b: 2}
+rs map(range(150), (i) {
+    [
+        is-err(::hot::internal::exec/contain(bad, [m, i])),
+        is-err(::hot::internal::exec/contain(over, [i])),
+        is-err(::hot::internal::exec/contain(call-bad, [m, i])),
+        length(bad(m, {z: i})),
+        length(call-bad(m, [i])),
+    ]
+})
+[length(rs), rs[0], rs[149], m]"#;
+        let row = val!([true, true, true, 6, 3]);
+        assert_same_with_and_without_jit(
+            src,
+            &val!([150, row.clone(), row, {"a": [1, 2], "b": 2}]),
+        );
     }
 
     /// A deep assignment loads a variable, writes to it and stores it again,
@@ -788,6 +1058,113 @@ m {n: 1, items: [1]}
         assert_same_with_and_without_jit(
             src,
             &val!([[1, 1], [1, 1], [1, 2], [1, 3, 2], [true, 1], 1]),
+        );
+    }
+
+    /// A long string is appended to in place on the same terms, however the
+    /// append is written, so that building 6,000 pieces copies no more than
+    /// building 2,000 does.
+    #[test]
+    fn a_long_string_is_appended_to_in_place() {
+        let builders = [
+            (
+                "template",
+                "run fn (n: Int): Str { reduce(range(n), (acc, x) { `${acc}${x},` }, \"\") }",
+            ),
+            (
+                "concat",
+                "run fn (n: Int): Str { reduce(range(n), (acc, x) { concat(acc, `${x},`) }, \"\") }",
+            ),
+            (
+                "concat of three",
+                "run fn (n: Int): Str { reduce(range(n), (acc, x) { concat(acc, x, \",\") }, \"\") }",
+            ),
+            (
+                "a typed reducer",
+                "run fn (n: Int): Str { reduce(range(n), (acc: Str, x: Int) { `${acc}${x},` }, \"\") }",
+            ),
+            (
+                "a named reducer",
+                r#"push fn (text: Str, x: Int): Str { `${text}${x},` }
+run fn (n: Int): Str { reduce(range(n), push, "") }"#,
+            ),
+            (
+                "an append in one branch of a conditional",
+                r#"run fn (n: Int): Str {
+    reduce(range(n), (acc, x) { if(is-empty(acc), `${x}`, `${acc},${x}`) }, "")
+}"#,
+            ),
+            (
+                "a typed tail call carrying the text",
+                r#"step fn (i: Int, n: Int, acc: Str): Str {
+    if(gte(i, n), acc, step(add(i, 1), n, `${acc}${i},`))
+}
+run fn (n: Int): Str { step(0, n, "") }"#,
+            ),
+        ];
+        // Compiled code may still copy the text a few times before it takes
+        // over, a little differently from run to run. A copy for each of the
+        // 4,000 further pieces would be some eighty million bytes.
+        const RUN_TO_RUN: usize = 200_000;
+        for conf in [
+            Some(val!({"jit": {"mode": "off"}})),
+            None,
+            Some(val!({"jit": {"threshold": 1}})),
+        ] {
+            for (name, body) in builders {
+                let label = format!("{name} under {conf:?}");
+                let program = |n: usize| format!("::t ns\n{body}\nlength(run({n}))");
+                let small = writes_under(&program(2000), conf.clone());
+                let large = writes_under(&program(6000), conf.clone());
+                assert!(
+                    large.1 <= small.1 + RUN_TO_RUN,
+                    "{label}: the bytes copied grew with the text, from {small:?} to {large:?}"
+                );
+                // A reduce that only appends doesn't call an append when the
+                // JIT compiles it: it has a buffer of its own.
+                let calls_the_append = conf
+                    .as_ref()
+                    .is_some_and(|conf| *conf == val!({"jit": {"mode": "off"}}))
+                    || name.starts_with("a typed tail call");
+                assert!(
+                    !calls_the_append || large.0 >= small.0 + 3900,
+                    "{label}: appends in place did not grow with the text, from {small:?} to {large:?}"
+                );
+            }
+        }
+    }
+
+    /// An append leaves everything else that holds the text, or reads it
+    /// afterwards, as it was.
+    #[test]
+    fn an_append_leaves_the_other_holders_of_a_string() {
+        let src = r#"::t ns
+grow fn (s: Str): Str { `${s}!` }
+both fn (s: Str): Vec {
+    a `${s}a`
+    b concat(s, "b")
+    c concat(s, "c", "d")
+    [a, b, c, s]
+}
+base reduce(range(2000), (acc, x) { `${acc}${x},` }, "")
+held {text: base}
+grown grow(base)
+twice `${base}${base}`
+forks both(base)
+[
+    length(base),
+    eq(base, held.text),
+    eq(base, forks[3]),
+    eq(base, join(map(range(2000), (x) { `${x},` }), "")),
+    eq(grown, join([base, "!"], "")),
+    eq(twice, join([base, base], "")),
+    eq(forks[0], join([base, "a"], "")),
+    eq(forks[1], join([base, "b"], "")),
+    eq(forks[2], join([base, "cd"], "")),
+]"#;
+        assert_same_with_and_without_jit(
+            src,
+            &val!([8890, true, true, true, true, true, true, true, true]),
         );
     }
 
@@ -5282,6 +5659,122 @@ Thing type { n: Int }
         assert_same_with_and_without_jit(src, &Val::Int(1));
     }
 
+    /// The initializer evaluated for a namespace that hasn't run reads the
+    /// variables that namespace has bound, and none of the reader's: not even
+    /// one the reader has read for the last time.
+    #[test]
+    fn a_value_read_before_it_is_bound_sees_none_of_the_readers_variables() {
+        let src = r#"::zz ns
+go fn (k: Int): Vec {
+    q {p: concat([5], [k]), n: 2}
+    r [k]
+    i 1
+    b concat(q.p, [3])
+    c concat(r, [k])
+    [b, c, ::aa/parts, ::aa/whole, ::aa/picked, ::aa/called, q.n, i]
+}
+
+::aa ns
+bump fn (x: Int): Int { mul(x, 100) }
+q {p: [8], n: 4}
+r [9]
+i 0
+res ::zz/go(6)
+parts [q.p, q.n]
+whole concat(r, [1])
+picked q.p[i]
+called bump(3)
+
+::t ns
+::aa/res"#;
+        let expected = val!([[5, 6, 3], [6, 6], [[8], 4], [9, 1], 8, 300, 2, 1]);
+        for conf in [
+            None,
+            Some(val!({"jit": {"threshold": 1}})),
+            Some(val!({"jit": {"mode": "disabled"}})),
+        ] {
+            let result = run_with_std(src, conf.clone(), false, true);
+            assert_eq!(result.as_ref(), Ok(&expected), "{conf:?}");
+        }
+    }
+
+    /// Such an initializer that reads what its namespace hasn't bound yet
+    /// fails for it, whether or not the reader has a variable of that name.
+    /// Evaluating the other initializer too would give some of these a wrong
+    /// value, and run a call twice.
+    #[test]
+    fn a_value_read_before_what_it_reads_is_bound_fails() {
+        let locals = "a {p: [k0]}\n k k0\n ty {v: [k0]}\n met k0\n id k0\n";
+        for (read, missing) in [
+            ("parts", "a"),
+            ("spr", "k"),
+            ("of-ty", "ty"),
+            ("of-met", "met"),
+            ("pair", "id"),
+        ] {
+            for locals in ["", locals] {
+                let src = format!(
+                    r#"::zz ns
+go fn (k0: Int): Any {{
+ {locals} x ::aa/{read}
+ [x]
+}}
+ten 10
+res go(6)
+
+::aa ns
+from-zz ::zz/ten
+Tt type {{ v: Vec }}
+do-id fn (): Int {{ add(1, 2) }}
+a {{p: [7]}}
+k 2
+parts [a.p, k]
+spr [...a.p, k]
+ty Tt({{v: a.p}})
+of-ty [ty.v, k]
+met meta {{v: [7, k]}} 5
+of-met [::hot::meta/get(met), k]
+id do-id()
+pair [id, id]
+
+::t ns
+::zz/res"#
+                );
+                for conf in [
+                    None,
+                    Some(val!({"jit": {"threshold": 1}})),
+                    Some(val!({"jit": {"mode": "disabled"}})),
+                ] {
+                    let error = run_with_std(&src, conf.clone(), false, true)
+                        .expect_err("reads what isn't bound");
+                    assert!(
+                        error.contains(&format!("Variable '{missing}' not found")),
+                        "{read} under {conf:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `{...a, items: f(a.items)}` of what isn't a map fails for that, before
+    /// `f` runs.
+    #[test]
+    fn a_spread_fails_before_the_entries_after_it_run() {
+        for (source, expected) in [
+            ("5", "MergeMaps requires two maps, got: Map({}) and Int(5)"),
+            ("null", "MergeMaps requires two maps, got: Map({}) and Null"),
+            ("[1]", "MergeMaps requires two maps, got: Map({}) and Vec([Int(1)])"),
+            ("{items: 1}", "entry"),
+        ] {
+            assert_fails_in_every_mode(
+                &format!(
+                    "::t ns\nf fn (a: Any): Any {{ {{...a, items: [fail(\"entry\"), a.items]}} }}\nf({source})"
+                ),
+                expected,
+            );
+        }
+    }
+
     /// Every name for a type or variant is there before any namespace runs.
     /// These namespaces read each other's values, so no order would help:
     /// `::aa::c` runs first, and calls into `::o::b` before it has run. Each
@@ -5426,6 +5919,57 @@ probe("abc")"#;
                 ),
                 "{mode}: {error}"
             );
+        }
+    }
+
+    /// `in` and `update` are natives, and halt as `some(coll, eq(%, value))`
+    /// and `assoc(map, key, func(get(map, key)))` do.
+    #[test]
+    fn in_and_update_halts_name_what_consumed_the_err() {
+        let cases = [
+            (
+                r#"in(1, [2, err("boom"), 1])"#,
+                "boom (an Err passed to placeholder `%` of a lambda;",
+            ),
+            (
+                r#"in(err("boom"), [])"#,
+                "boom (an Err passed as argument 1 of ::hot::cmp/in, which needs a value;",
+            ),
+            (
+                r#"update({a: 1}, "a", (n) { err("boom") })"#,
+                "boom (an Err passed to parameter `value` of ::hot::coll/assoc;",
+            ),
+            (
+                r#"update({a: "x"}, "a", Int)"#,
+                "Cannot convert 'x' to Int (an Err passed to parameter `value` of ::hot::coll/assoc;",
+            ),
+            (
+                r#"update({a: err("boom")}, "a", (n) { n })"#,
+                "boom (an Err passed to parameter `n` of a lambda;",
+            ),
+            (
+                r#"update({a: 1}, {"$type": "::hot::type/Result.Ok", "$val": err("boom")}, (n) { n })"#,
+                "boom (an Err passed to parameter `key` of ::hot::coll/get;",
+            ),
+            (
+                r#"update(err("boom"), "a", (n) { n })"#,
+                "boom (an Err passed as argument 1 of ::hot::coll/update, which needs a value;",
+            ),
+        ];
+        for (call, expected) in cases {
+            let src = format!("::t ns\nprobe fn (): Any {{ {call} }}\nprobe()");
+            for conf in [
+                None,
+                Some(crate::val!({"jit": {"threshold": 1}})),
+                Some(crate::val!({"jit": {"mode": "off"}})),
+            ] {
+                let error = compile_and_run_with_std_conf(&src, conf.clone())
+                    .expect_err("the Err is consumed");
+                assert!(
+                    error.contains(&format!("Result error: {expected}")),
+                    "{conf:?}: {error}\n{src}"
+                );
+            }
         }
     }
 
@@ -9178,6 +9722,126 @@ f(0)"#;
     }
 
     #[test]
+    fn nothing_a_branch_sets_outlives_it_on_its_thread() {
+        // Branch threads run branches of one run after another's. Each run
+        // here takes the threads the one before it left waiting.
+        let conf = || Some(crate::val!({"engine": {"threads": 4i64}}));
+        let sets = r#"::t ns
+::ctx ::hot::ctx
+r parallel {
+    a do { ::ctx/set("left", "behind") ::ctx/set-secret("left-secret", "behind") 1 }
+    b do { ::ctx/set("left", "behind") 2 }
+}
+r"#;
+        let reads = r#"::t ns
+::ctx ::hot::ctx
+r parallel {
+    a ::ctx/get("left", "none")
+    b ::ctx/get("left-secret", "none")
+}
+[r.a, r.b, pmap([1, 2, 3], (i) { ::ctx/get("left", "none") })]"#;
+        let fails = r#"::t ns
+r parallel {
+    a fail("a branch halts")
+    b 2
+}
+r"#;
+        let clean = run_text(reads, conf());
+        assert!(clean.starts_with("OK:"), "{clean}");
+        assert!(clean.contains("none") && !clean.contains("behind"), "{clean}");
+        for _ in 0..10 {
+            let set = run_text(sets, conf());
+            assert!(set.starts_with("OK:"), "{set}");
+            let failed = run_text(fails, conf());
+            assert!(failed.contains("a branch halts"), "{failed}");
+            assert_eq!(run_text(reads, conf()), clean);
+        }
+    }
+
+    #[test]
+    fn what_a_branch_contains_its_siblings_never_see() {
+        // The branches shared one failure state: a sibling took a halt that
+        // was contained for its own, or for the flow's.
+        let src = r#"::t ns
+ctn ::hot::internal::exec/contain
+count fn (n: Int): Int { reduce(range(n), (acc, i) { if(is-err(ctn(() { fail("contained") })), add(acc, 1), acc) }, 0) }
+step fn (x: Int): Int { mod(add(mul(x, 7), 3), 1009) }
+walk fn (n: Int): Int { reduce(range(n), (acc, i) { step(add(acc, i)) }, 0) }
+flow fn (n: Int): Vec {
+    r parallel {
+        a count(n)
+        b walk(mul(n, 40))
+        c parallel { d count(n) e walk(mul(n, 40)) }
+    }
+    [r.a, r.b, r.c.d, r.c.e]
+}
+[flow(100), pmap([50, 50], flow)]"#;
+        let conf = |threads: i64, threshold: i64| {
+            Some(val!({"engine": {"threads": threads}, "jit": {"threshold": threshold}}))
+        };
+        let alone = run_text(src, conf(1, 1));
+        assert!(alone.starts_with("OK:"), "{alone}");
+        for threshold in [1, 100] {
+            for _ in 0..3 {
+                assert_eq!(run_text(src, conf(4, threshold)), alone);
+            }
+        }
+    }
+
+    #[test]
+    fn branches_that_halt_together_fail_with_what_halted_one() {
+        let deep = "down fn (n: Int): Int { if(lte(n, 0), 0, add(1, down(sub(n, 1)))) }";
+        for (branch, says) in [
+            ("down(100000000)", "recursion"),
+            (r#"fail("a branch fails")"#, "a branch fails"),
+            (r#"parallel { c down(100000000) d down(100000000) }"#, "recursion"),
+            (r#"add(1, err("a branch errs"))"#, "a branch errs"),
+        ] {
+            let flow = format!("::t ns\n{deep}\nr parallel {{ a {branch} b {branch} }}\n[r.a, r.b]");
+            for threshold in [1i64, 100] {
+                let conf = val!({"engine": {"threads": 4i64}, "jit": {"threshold": threshold}});
+                for _ in 0..3 {
+                    let text = run_text(&flow, Some(conf.clone()));
+                    assert!(!text.starts_with("OK:"), "{branch}: {text}");
+                    assert!(text.contains(says), "{branch}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn branches_read_what_earlier_levels_computed() {
+        // `c` and `d` wait for `a` and `b`, and `e` and `f` for those: each
+        // level's branches start with all the values before it.
+        let src = r#"::t ns
+twice fn (n: Int): Int { mul(n, 2) }
+offset 100
+run fn (n: Int): Vec {
+    r parallel {
+        a add(n, 1)
+        b add(n, 2)
+        c add(a, b)
+        d mul(a, b)
+        e add(add(twice(c), a), offset)
+        f [a, b, c, d]
+    }
+    [r.a, r.b, r.c, r.d, r.e, r.f]
+}
+[run(1), run(5)]"#;
+        for conf in [
+            crate::val!({"engine": {"threads": 4i64}}),
+            crate::val!({"engine": {"threads": 1i64}}),
+            crate::val!({"engine": {"threads": 4i64}, "jit": {"threshold": 1}}),
+        ] {
+            let text = run_text(src, Some(conf));
+            assert_eq!(
+                text.replace("Int", "").replace("Vec", "").replace(['(', ')'], ""),
+                "OK:[[2, 3, 5, 6, 112, [2, 3, 5, 6]], [6, 7, 13, 42, 132, [6, 7, 13, 42]]]"
+            );
+        }
+    }
+
+    #[test]
     fn a_small_pmap_inside_parallel_work_stays_sequential() {
         // Workers for every small `pmap` would multiply threads, and their
         // VMs, at each level of a function that reaches itself through one.
@@ -11405,7 +12069,7 @@ nt fn (m: Meters, b: Any, n: Int): Any {
     }
 
     /// Like [`run_with_std`], with `edit` applied to the compiled program.
-    fn run_with_std_edited(
+    pub(super) fn run_with_std_edited(
         source: &str,
         conf: Option<Val>,
         resolve_imports: bool,
@@ -11542,6 +12206,30 @@ label fn (n: Int): Str { if(gt(n, 100), "big", "small") }
         assert_eq!(taken[2], 0, "`jit.share: false` compiles for itself");
         assert_eq!(taken[3], 0, "the interpreter takes none");
         assert!(taken[4] >= 3, "{taken:?}");
+    }
+
+    /// The VMs that run branches take the program's compiled code, what was
+    /// there when they started and what comes after.
+    #[test]
+    fn branch_vms_take_shared_compiled_code() {
+        let source = r#"::t ns
+square fn (x: Int): Int { mul(x, x) }
+cube fn (x: Int): Int { mul(x, square(x)) }
+warm fn (n: Int): Int { reduce(range(n), (acc, x) { add(acc, cube(x)) }, 0) }
+flow fn (n: Int): Int {
+    r parallel {
+        a cube(n)
+        b square(n)
+    }
+    add(r.a, r.b)
+}
+[warm(20), map(range(30), flow), pmap(range(12), cube)]"#;
+        let eager = val!({"jit": {"threshold": 1}});
+        let interpreted = val!({"jit": {"mode": "disabled"}});
+        let runs = runs_of_one_program(source, &[eager.clone(), eager, interpreted]);
+        assert_eq!(runs[0].0, runs[2].0);
+        assert_eq!(runs[1].0, runs[2].0);
+        assert!(runs[1].1 >= 2, "{}", runs[1].1);
     }
 
     /// Compiled code calls a core function by the interpreter's direct path
@@ -12556,74 +13244,39 @@ mod inline_zero_arg_lambda_tests {
 
 #[cfg(test)]
 mod parallel_failure_tests {
+    use crate::lang::runtime::vm::{FailureState, VmFailureState};
+
     #[test]
     fn test_multiple_failures_first_wins() {
-        // Test that in parallel execution, the first failure wins
-        // This is a conceptual test - actual implementation would need
-        // parallel execution infrastructure
-
-        use crate::lang::runtime::vm::VmFailureState;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::RwLock;
-        use std::sync::Arc;
-
-        let failure_state = Arc::new(VmFailureState {
-            failed: AtomicBool::new(false),
-            failure: RwLock::new(None),
-        });
-
-        // Simulate multiple threads trying to set failure
-        let state1 = failure_state.clone();
-        let state2 = failure_state.clone();
-
-        // First thread sets failure
-        let first_msg = "First failure".to_string();
-        let first_data = crate::val!({"id": 1});
-        let first_result = {
-            use std::sync::atomic::Ordering;
-            if state1.failed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                if let Ok(mut failure) = state1.failure.write() {
-                    *failure = Some(crate::lang::runtime::vm::FailureState {
-                        msg: first_msg.clone(),
-                        data: first_data.clone(),
-                        plain_vm_error: false,
-                        consumed: false,
-                    });
-                }
-                true
-            } else {
-                false
-            }
+        let failure = |msg: String| FailureState {
+            msg,
+            data: crate::val::Val::Null,
+            plain_vm_error: false,
+            consumed: false,
         };
-
-        // Second thread tries to set failure
-        let second_msg = "Second failure".to_string();
-        let second_data = crate::val!({"id": 2});
-        let second_result = {
-            use std::sync::atomic::Ordering;
-            if state2.failed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                if let Ok(mut failure) = state2.failure.write() {
-                    *failure = Some(crate::lang::runtime::vm::FailureState {
-                        msg: second_msg,
-                        data: second_data,
-                        plain_vm_error: false,
-                        consumed: false,
-                    });
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        // Verify first wins
-        assert!(first_result, "First failure should succeed");
-        assert!(!second_result, "Second failure should fail");
-
-        // Verify the stored failure is from the first thread
-        let stored_failure = failure_state.failure.read().unwrap();
-        assert!(stored_failure.is_some());
-        assert_eq!(stored_failure.as_ref().unwrap().msg, first_msg);
+        for _ in 0..200 {
+            let state = VmFailureState::default();
+            let first: Vec<String> = std::thread::scope(|scope| {
+                let branches: Vec<_> = (0..4)
+                    .map(|i| {
+                        let (state, failure) = (&state, &failure);
+                        scope.spawn(move || {
+                            let won = state.set(failure(format!("branch {i}")));
+                            // Whoever sees the failure finds its record.
+                            assert!(state.has_failed() && state.get().is_some());
+                            won.then(|| format!("branch {i}"))
+                        })
+                    })
+                    .collect();
+                branches
+                    .into_iter()
+                    .filter_map(|branch| branch.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(first, [state.get().unwrap().msg]);
+            state.reset();
+            assert!(!state.has_failed() && state.get().is_none());
+        }
     }
 }
 

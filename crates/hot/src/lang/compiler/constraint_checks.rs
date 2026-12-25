@@ -160,7 +160,8 @@ fn walk_match_arm<'v>(arm: &'v MatchArm, visit: &mut dyn FnMut(&'v Value)) {
     walk(&arm.body, visit);
 }
 
-fn walk_val<'v>(val: &'v Val, visit: &mut dyn FnMut(&'v Value)) {
+/// [`walk`] over the expressions a literal's entry holds.
+pub(super) fn walk_val<'v>(val: &'v Val, visit: &mut dyn FnMut(&'v Value)) {
     match val {
         Val::Box(boxed) => {
             if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {

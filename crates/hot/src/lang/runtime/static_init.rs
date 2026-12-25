@@ -815,14 +815,16 @@ fn verify_dynamic_ranges_self_contained(instrs: &[Instruction], steps: &[StaticI
 
 fn constant_string(program: &BytecodeProgram, id: u32) -> Option<String> {
     match program.constants.get(id as usize)? {
-        Constant::Val(Val::Str(s)) | Constant::StringRef(s) => Some(s.to_string()),
+        Constant::Val(Val::Str(s)) => Some(s.to_string()),
+        Constant::StringRef(s) => Some(s.to_string()),
         _ => None,
     }
 }
 
 fn constant_string_ref(program: &BytecodeProgram, id: u32) -> Option<String> {
     match program.constants.get(id as usize)? {
-        Constant::StringRef(s) | Constant::Val(Val::Str(s)) => Some(s.to_string()),
+        Constant::StringRef(s) => Some(s.to_string()),
+        Constant::Val(Val::Str(s)) => Some(s.to_string()),
         _ => None,
     }
 }
@@ -851,7 +853,7 @@ fn load_pure_static_constant(program: &BytecodeProgram, id: u32) -> Option<Val> 
             name.to_string(),
         )),
         Constant::TypeRef(name) | Constant::StringRef(name) => {
-            Some(Val::Str(std::sync::Arc::clone(name)))
+            Some(Val::from(std::sync::Arc::clone(name)))
         }
         Constant::VariantTypeRef(type_ref) => Some(Val::Box(Box::new(type_ref.clone()))),
     }

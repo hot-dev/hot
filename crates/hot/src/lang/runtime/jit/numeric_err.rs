@@ -631,7 +631,8 @@ fn is_lambda(value: &Val) -> bool {
 
 fn const_str(program: &BytecodeProgram, id: u32) -> Option<&str> {
     match program.constants.get(id as usize)? {
-        Constant::Val(Val::Str(name)) | Constant::StringRef(name) => Some(&**name),
+        Constant::Val(Val::Str(name)) => Some(&**name),
+        Constant::StringRef(name) => Some(&**name),
         _ => None,
     }
 }

@@ -6,6 +6,7 @@
 
 use crate::val::Val;
 use crate::val::ValIndexMap;
+use std::sync::LazyLock;
 
 /// Format enriched metadata as Hot code syntax
 ///
@@ -238,16 +239,17 @@ fn clean_type_string(type_str: &str) -> String {
     use regex::Regex;
 
     // Pattern to match Named("...") - this matches the Debug format of TypeExpr::Named
-    let named_pattern = Regex::new(r#"Named\("([^"]+)"\)"#).unwrap();
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"Named\("([^"]+)"\)"#).unwrap());
 
     // Pattern to match Builtin(...) - this matches the Debug format of TypeExpr::Builtin
-    let builtin_pattern = Regex::new(r#"Builtin\(([^)]+)\)"#).unwrap();
+    static BUILTIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"Builtin\(([^)]+)\)"#).unwrap());
 
     // Replace all Named("TypeName") with just TypeName
-    let result = named_pattern.replace_all(type_str, "$1");
+    let result = NAMED.replace_all(type_str, "$1");
 
     // Replace all Builtin(TypeName) with just TypeName
-    let result = builtin_pattern.replace_all(&result, "$1");
+    let result = BUILTIN.replace_all(&result, "$1");
 
     result.to_string()
 }

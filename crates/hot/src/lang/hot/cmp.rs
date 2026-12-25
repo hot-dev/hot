@@ -1,6 +1,8 @@
 use crate::lang::hot::r#type::HotResult;
-use crate::val::{Val, as_scalar};
-use crate::validate_args_at_least;
+use crate::lang::runtime::function_ref::function_ref;
+use crate::lang::runtime::vm::VirtualMachine;
+use crate::val::{Val, as_fields, as_scalar};
+use crate::{validate_args, validate_args_at_least};
 use fastnum::D256;
 use std::cmp::Ordering;
 
@@ -55,6 +57,30 @@ pub fn ne(args: &[Val]) -> HotResult<Val> {
     }
     validate_args_at_least!("::hot::cmp", args, 2);
     HotResult::Ok(Val::Bool(args.windows(2).any(|pair| pair[0] != pair[1])))
+}
+
+/// Check if a value is an element of a Vec, as `eq` compares them. `eq`
+/// unwraps an `Ok` and halts on an `Err`, so from the first comparison with
+/// either one, hot-std's `eq` makes them.
+pub fn is_in(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
+    validate_args!("::hot::cmp/in", args, 2);
+    let value = &args[0];
+    let Val::Vec(items) = as_fields(&args[1]) else {
+        return HotResult::Err(Val::from("::hot::cmp/in expects a Vec"));
+    };
+    let is_result = VirtualMachine::is_result_shaped;
+    let value_is_result = is_result(value);
+    for item in items.iter() {
+        if value_is_result || is_result(item) {
+            let in_results = function_ref("::hot::cmp/in-results".to_string());
+            let found = vm.call_function_val_owned(in_results, args.to_vec());
+            return vm.halt_result(found);
+        }
+        if item == value {
+            return HotResult::Ok(Val::Bool(true));
+        }
+    }
+    HotResult::Ok(Val::Bool(false))
 }
 
 /// Check if each value is greater than the next

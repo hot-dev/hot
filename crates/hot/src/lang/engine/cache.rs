@@ -832,12 +832,10 @@ impl Engine {
         let execution_context_for_run = vm.get_execution_context().clone();
         match &result {
             Ok(result_val) => {
-                if vm.has_failed() {
-                    if let (Some(failure_state), Some(emitter), Some(execution_context)) = (
-                        vm.get_failure(),
-                        &emitter_for_run,
-                        &execution_context_for_run,
-                    ) {
+                if let Some(failure_state) = vm.get_failure() {
+                    if let (Some(emitter), Some(execution_context)) =
+                        (&emitter_for_run, &execution_context_for_run)
+                    {
                         let event = crate::lang::emitter::EngineEvent::run_fail(
                             execution_context,
                             failure_state.data,
@@ -937,12 +935,10 @@ impl Engine {
                 }
             }
             Err(e) => {
-                if vm.has_failed() {
-                    if let (Some(failure_state), Some(emitter), Some(execution_context)) = (
-                        vm.get_failure(),
-                        &emitter_for_run,
-                        &execution_context_for_run,
-                    ) {
+                if let Some(failure_state) = vm.get_failure() {
+                    if let (Some(emitter), Some(execution_context)) =
+                        (&emitter_for_run, &execution_context_for_run)
+                    {
                         let fail_event = crate::lang::emitter::EngineEvent::run_fail(
                             execution_context,
                             failure_state.data,
@@ -1136,12 +1132,10 @@ impl Engine {
         // Emit run:stop/fail/cancel
         match &result {
             Ok(result_val) => {
-                if vm.has_failed() {
-                    if let (Some(failure_state), Some(emitter), Some(execution_context)) = (
-                        vm.get_failure(),
-                        &emitter_for_run,
-                        &execution_context_for_run,
-                    ) {
+                if let Some(failure_state) = vm.get_failure() {
+                    if let (Some(emitter), Some(execution_context)) =
+                        (&emitter_for_run, &execution_context_for_run)
+                    {
                         let fail_event = crate::lang::emitter::EngineEvent::run_fail(
                             execution_context,
                             failure_state.data,
@@ -1195,12 +1189,10 @@ impl Engine {
                 }
             }
             Err(e) => {
-                if vm.has_failed() {
-                    if let (Some(failure_state), Some(emitter), Some(execution_context)) = (
-                        vm.get_failure(),
-                        &emitter_for_run,
-                        &execution_context_for_run,
-                    ) {
+                if let Some(failure_state) = vm.get_failure() {
+                    if let (Some(emitter), Some(execution_context)) =
+                        (&emitter_for_run, &execution_context_for_run)
+                    {
                         let fail_event = crate::lang::emitter::EngineEvent::run_fail(
                             execution_context,
                             failure_state.data,
@@ -1699,6 +1691,121 @@ mod tests {
             panic!("expected ::hot::run/Failure payload, got {failure:?}");
         }
     }
+
+    /// What a run recorded isn't masked until it's written, and the threads its
+    /// code ran on can wait for another run's.
+    #[test]
+    fn a_run_leaves_nothing_it_recorded_on_its_threads() {
+        use crate::lang::emitter::{EngineEvent, EngineEventEmitter, database::watch_recorded};
+        use std::any::Any;
+        use std::sync::{Mutex, Weak};
+        use std::thread::ThreadId;
+        use uuid::Uuid;
+
+        type Watched = (ThreadId, Weak<dyn Any + Send + Sync>);
+        #[derive(Default)]
+        struct Recorded(Mutex<Vec<Watched>>);
+        impl EngineEventEmitter for Recorded {
+            fn emit(&self, event: EngineEvent) {
+                let thread = std::thread::current().id();
+                let parts = watch_recorded(event).into_iter();
+                let mut recorded = self.0.lock().unwrap();
+                recorded.extend(parts.map(|part| (thread, part)));
+            }
+        }
+
+        let cached = cached_bytecode_for(
+            r#"
+            ::test ns
+
+            keep fn (state: Any, i: Int): Any { state }
+
+            quit fn (state: Any, i: Int): Any {
+                kept keep(state, i)
+                call-lib(::hot::exec/cancel, ["enough"])
+            }
+
+            halt fn (state: Any, i: Int): Any {
+                kept keep(state, i)
+                call-lib(::hot::exec/fail, ["no more"])
+            }
+
+            mapped fn (state: Any): Any {
+                call-lib(::hot::coll/pmap, [[0, 1, 2, 3], (i) { keep(state, i) }])
+            }
+
+            mapped-quit fn (state: Any): Any {
+                call-lib(::hot::coll/pmap, [[0, 1, 2, 3], (i) { quit(state, i) }])
+            }
+
+            mapped-halt fn (state: Any): Any {
+                call-lib(::hot::coll/pmap, [[0, 1, 2, 3], (i) { halt(state, i) }])
+            }
+
+            branched fn (state: Any): Any {
+                values parallel {
+                    first keep(state, 1)
+                    second keep(state, 2)
+                }
+                values
+            }
+
+            branched-halt fn (state: Any): Any {
+                values parallel {
+                    first halt(state, 1)
+                    second halt(state, 2)
+                }
+                values
+            }
+        "#,
+        );
+        let conf = crate::val!({"engine": {"threads": 2}});
+        for function in [
+            "mapped",
+            "mapped-quit",
+            "mapped-halt",
+            "branched",
+            "branched-halt",
+        ] {
+            let state = crate::val!({"text": "some text ".repeat(1_000)});
+            let context = crate::lang::event::ExecutionContext::new(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                crate::db::run::RunType::Run.as_id(),
+                None,
+                None,
+                None,
+                None,
+            );
+            let recorded = Arc::new(Recorded::default());
+            let _ = Engine::call_function_with_cached_bytecode(
+                &format!("::test/{function}"),
+                &[state],
+                Arc::clone(&cached),
+                Some(&conf),
+                Some(recorded.clone()),
+                Some(context),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let recorded = recorded.0.lock().unwrap();
+            let here = std::thread::current().id();
+            assert!(
+                recorded.iter().any(|(thread, _)| *thread != here),
+                "{function} recorded nothing on another thread"
+            );
+            let left = recorded.iter().filter(|(_, part)| part.upgrade().is_some());
+            assert_eq!(left.count(), 0, "{function}");
+        }
+    }
+
     /// A wait cut off by the run's deadline or by a cancel ends the run. The
     /// program can handle the wait's error, but not turn the run into a
     /// success (or its own kind of failure) with it.

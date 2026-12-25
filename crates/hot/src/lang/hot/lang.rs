@@ -607,11 +607,15 @@ fn reset_contained_state(vm: &crate::lang::runtime::vm::VirtualMachine) {
 /// VM failure/cancellation state is still set (the run boundary handles the
 /// same Ok-but-failed case when emitting events). Treat that state as the
 /// halt it represents: return the structured halt payload and reset so code
-/// outside the boundary runs normally.
+/// outside the boundary runs normally. The failure of another branch of the
+/// flow this call is in passes the boundary: it ends the flow.
 fn contain_outcome(
     vm: &crate::lang::runtime::vm::VirtualMachine,
     exec: Result<Val, impl ToString>,
 ) -> HotResult<Val> {
+    if vm.flow_has_failed() {
+        return HotResult::Err(Val::from("halted"));
+    }
     match exec {
         Ok(value) => {
             if vm.has_failed() || vm.has_cancelled() {

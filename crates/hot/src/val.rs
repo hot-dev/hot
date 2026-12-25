@@ -8,12 +8,19 @@ use std::any::Any;
 use std::cmp::{Ord, Ordering, PartialOrd};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::lang::runtime::limits;
 
+mod val_vec;
+pub use val_vec::ValVec;
+
 pub(crate) const HOT_BYTE_TYPE: &str = "::hot::type/Byte";
 pub(crate) const HOT_BYTES_TYPE: &str = "::hot::type/Bytes";
+
+mod val_str;
+pub(crate) use val_str::JoinedText;
+pub use val_str::ValStr;
 
 /// Validate external JSON before writing it to a row read by fleet services.
 pub fn check_json_shape(value: &JsonValue, operation: &str) -> Result<(), String> {
@@ -336,7 +343,7 @@ pub(crate) trait Stored {
 
 impl Stored for ValVec {
     fn stored_items(&self) -> usize {
-        self.0.len()
+        self.len()
     }
 }
 
@@ -480,8 +487,8 @@ impl Eq for Box<dyn ValBox> {}
 pub enum Val {
     Int(i64),
     Dec(D256),
-    /// Str variant uses Arc<str> for cheap cloning of strings
-    Str(Arc<str>),
+    /// Its text is shared, so a clone costs the same at any length.
+    Str(ValStr),
     Bool(bool),
     /// Vec and Map share their storage, so a clone costs the same at any size.
     /// A write goes through `Arc::make_mut`, which copies only while another
@@ -514,6 +521,13 @@ impl ShapeIdentity {
             (Self::Vec(a), Val::Vec(b)) => a.as_ptr() == Arc::as_ptr(b),
             (Self::Map(a), Val::Map(b)) => a.as_ptr() == Arc::as_ptr(b),
             _ => false,
+        }
+    }
+    /// Whether nothing holds the collection any more, so no value matches.
+    pub(crate) fn is_gone(&self) -> bool {
+        match self {
+            Self::Vec(items) => items.strong_count() == 0,
+            Self::Map(items) => items.strong_count() == 0,
         }
     }
 }
@@ -567,20 +581,6 @@ impl CheckedOutput {
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
-    }
-}
-
-/// Shared collection storage drains through a per-thread worklist. Dropping
-/// the last reference to a deeply nested value never recurses through children.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-#[repr(transparent)]
-pub struct ValVec(Vec<Val>);
-
-/// Storage is transparent to formatting: `{:?}` reads as the plain Vec.
-impl fmt::Debug for ValVec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
     }
 }
 
@@ -669,40 +669,6 @@ impl IntoIterator for ValMap {
     }
 }
 
-macro_rules! val_storage {
-    ($name:ident, $inner:ty, $item:ty, $iter:ty) => {
-        impl std::ops::Deref for $name {
-            type Target = $inner;
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
-        }
-        impl std::ops::DerefMut for $name {
-            fn deref_mut(&mut self) -> &mut Self::Target {
-                &mut self.0
-            }
-        }
-        impl $name {
-            pub fn into_inner(mut self) -> $inner {
-                std::mem::take(&mut self.0)
-            }
-        }
-        impl From<$inner> for $name {
-            fn from(value: $inner) -> Self {
-                Self(value)
-            }
-        }
-        impl IntoIterator for $name {
-            type Item = $item;
-            type IntoIter = $iter;
-            fn into_iter(self) -> Self::IntoIter {
-                self.into_inner().into_iter()
-            }
-        }
-    };
-}
-val_storage!(ValVec, Vec<Val>, Val, std::vec::IntoIter<Val>);
-
 thread_local! {
     static VALUE_DROP_QUEUE: std::cell::RefCell<Option<Vec<Val>>> = const { std::cell::RefCell::new(None) };
 }
@@ -763,18 +729,6 @@ fn drop_value_children(children: impl Iterator<Item = Val>) {
     }
 }
 
-impl Drop for ValVec {
-    fn drop(&mut self) {
-        if !self
-            .0
-            .iter()
-            .any(|value| matches!(value, Val::Vec(_) | Val::Map(_) | Val::Box(_)))
-        {
-            return; // Rust drops flat storage in place, without a worklist.
-        }
-        drop_value_children(self.0.drain(..));
-    }
-}
 impl Drop for ValMap {
     fn drop(&mut self) {
         if !self.1
@@ -1376,7 +1330,7 @@ impl fmt::Debug for Val {
             Self::Bool(v) => f.debug_tuple("Bool").field(v).finish(),
             Self::Byte(v) => f.debug_tuple("Byte").field(v).finish(),
             Self::Bytes(v) => f.debug_tuple("Bytes").field(v).finish(),
-            Self::Vec(v) => f.debug_tuple("Vec").field(&v.0).finish(),
+            Self::Vec(v) => f.debug_tuple("Vec").field(&**v).finish(),
             Self::Map(v) => f.debug_tuple("Map").field(&v.0).finish(),
             Self::Box(v) => f.debug_tuple("Box").field(v).finish(),
             Self::Null => f.write_str("Null"),
@@ -1904,20 +1858,27 @@ impl Val {
 // Implementation of From<&str> for Val
 impl From<&str> for Val {
     fn from(s: &str) -> Self {
-        Val::Str(Arc::from(s))
+        Val::Str(ValStr::from(s))
     }
 }
 
 // Implementation of From<String> for Val
 impl From<String> for Val {
     fn from(s: String) -> Self {
-        Val::Str(Arc::from(s))
+        Val::Str(ValStr::from(s))
     }
 }
 
 // Implementation of From<Arc<str>> for Val
 impl From<Arc<str>> for Val {
     fn from(s: Arc<str>) -> Self {
+        Val::Str(ValStr::from(s))
+    }
+}
+
+// Implementation of From<ValStr> for Val
+impl From<ValStr> for Val {
+    fn from(s: ValStr) -> Self {
         Val::Str(s)
     }
 }
@@ -2459,7 +2420,7 @@ impl<'de> Visitor<'de> for JsonNodeVisitor {
 /// A map's entries as a `Val`, as [`serde_json_to_val`] reads a JSON object.
 fn json_entries_to_val(mut entries: IndexMap<String, JsonNode>) -> Val {
     let tag = match entries.get("$type") {
-        Some(JsonNode::Val(Val::Str(tag))) => Some(Arc::clone(tag)),
+        Some(JsonNode::Val(Val::Str(tag))) => Some(tag.clone()),
         _ => None,
     };
     match tag.as_deref() {
@@ -2833,23 +2794,25 @@ impl Val {
         use regex::Regex;
 
         // Pattern to match Named("...") - this matches the Debug format of TypeExpr::Named
-        let named_pattern = Regex::new(r#"Named\("([^"]+)"\)"#).unwrap();
+        static NAMED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"Named\("([^"]+)"\)"#).unwrap());
 
         // Pattern to match Builtin(...) - this matches the Debug format of TypeExpr::Builtin
-        let builtin_pattern = Regex::new(r#"Builtin\(([^)]+)\)"#).unwrap();
+        static BUILTIN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"Builtin\(([^)]+)\)"#).unwrap());
 
         // Replace all Named("TypeName") with just TypeName
-        let result = named_pattern.replace_all(s, "$1");
+        let result = NAMED.replace_all(s, "$1");
 
         // Replace all Builtin(TypeName) with just TypeName
-        let result = builtin_pattern.replace_all(&result, "$1");
+        let result = BUILTIN.replace_all(&result, "$1");
 
         ToString::to_string(&result)
     }
 
     /// A Vec value holding `items`.
     pub fn vec(items: Vec<Val>) -> Self {
-        Val::Vec(Arc::new(ValVec(items)))
+        Val::Vec(Arc::new(ValVec::from(items)))
     }
 
     /// A Map value holding `entries`.
@@ -2924,15 +2887,15 @@ impl Val {
                     .as_any()
                     .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>()
                 {
-                    Val::Str(std::sync::Arc::from(func_ref.name.as_str()))
+                    Val::from(func_ref.name.as_str())
                 } else if let Some(type_ref) =
                     b.as_any().downcast_ref::<crate::lang::refs::TypeRef>()
                 {
-                    Val::Str(std::sync::Arc::from(type_ref.name.as_str()))
+                    Val::from(type_ref.name.as_str())
                 } else if let Some(ns_ref) =
                     b.as_any().downcast_ref::<crate::lang::refs::NamespaceRef>()
                 {
-                    Val::Str(std::sync::Arc::from(ns_ref.path.as_str()))
+                    Val::from(ns_ref.path.as_str())
                 } else if let Some(ast_node) =
                     b.as_any().downcast_ref::<crate::lang::ast::AstNode>()
                 {
@@ -3436,16 +3399,14 @@ impl Val {
     fn resolve_ast_value(value: &crate::lang::ast::Value) -> Val {
         use crate::lang::ast::{Ref, Value};
         match value {
-            Value::Ref(Ref::Var(var_ref)) => {
-                Val::Str(std::sync::Arc::from(ToString::to_string(&var_ref.var)))
-            }
+            Value::Ref(Ref::Var(var_ref)) => Val::from(ToString::to_string(&var_ref.var)),
             Value::Ref(Ref::Ns(ns_ref)) => {
                 let base = ToString::to_string(&ns_ref.ns);
                 let full = match &ns_ref.function_name {
                     Some(fn_name) => format!("{}/{}", base, fn_name),
                     None => base,
                 };
-                Val::Str(std::sync::Arc::from(full))
+                Val::from(full)
             }
             Value::Val(v, _) => v.resolve_boxes(),
             _ => Val::from(ToString::to_string(value)),
