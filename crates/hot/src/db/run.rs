@@ -511,6 +511,12 @@ impl RunRowMemo {
 }
 
 impl Run {
+    /// The event that retries run `run_id` as attempt `retry_attempt`: the same
+    /// one however often it takes to queue it.
+    pub fn retry_event_id(run_id: &Uuid, retry_attempt: i16) -> Uuid {
+        Uuid::new_v5(run_id, format!("retry:{retry_attempt}").as_bytes())
+    }
+
     /// The run a retry of this run's handler will be, on the retry's event and
     /// as its attempt. A run from before runs named their handler retries on
     /// all the event's handlers, so no one run is its retry.
@@ -4055,7 +4061,7 @@ impl Run {
                     "LIMIT $3 OFFSET $4"
                 };
                 let query = format!(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = $1 AND r.env_id = $2 ORDER BY r.start_time DESC {paging}"
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = $1 AND r.env_id = $2 ORDER BY r.start_time DESC, r.run_id DESC {paging}"
                 );
                 let mut rows = sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(stream_id)
@@ -4069,7 +4075,7 @@ impl Run {
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let runs = sqlx::query_as::<_, Run>(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = ? AND r.env_id = ? ORDER BY r.start_time DESC LIMIT ? OFFSET ?"
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = ? AND r.env_id = ? ORDER BY r.start_time DESC, r.rowid LIMIT ? OFFSET ?"
                 )
                 .bind(stream_id)
                 .bind(env_id)
@@ -4083,7 +4089,7 @@ impl Run {
     }
 
     /// The [`RunHead`]s of the runs [`Run::get_runs_by_stream`] returns for the
-    /// same `limit`, in the same order.
+    /// same `limit`, in the same order but for runs that started together.
     pub async fn get_heads_by_stream(
         db: &crate::db::DatabasePool,
         stream_id: &Uuid,
@@ -4409,8 +4415,9 @@ impl Run {
         }
     }
 
-    /// Cancel a failed run whose retry is due later. Returns whether it was
-    /// still waiting for one.
+    /// Cancel a failed run that waits for its retry. Returns whether it still
+    /// did. The retry may be on its way to the queue, or in it, before the run
+    /// is marked, so the retry's event is cancelled as well.
     pub async fn cancel_pending_retry(
         db: &crate::db::DatabasePool,
         run_id: &Uuid,
@@ -4419,34 +4426,48 @@ impl Run {
         let result = cancellation(reason);
         let query =
             "UPDATE run SET status_id = $1, stop_time = $2, next_retry_at = NULL, result = $3
-             WHERE run_id = $4 AND status_id = $5";
-        let updated = match db {
-            crate::db::DatabasePool::Postgres(pool) => sqlx::query(query)
-                .bind(RunStatus::Cancelled.as_id())
-                .bind(Utc::now())
-                .bind(&result)
-                .bind(run_id)
-                .bind(RunStatus::PendingRetry.as_id())
-                .execute(pool)
-                .await?
-                .rows_affected(),
-            crate::db::DatabasePool::Sqlite(pool) => sqlx::query(query)
-                .bind(RunStatus::Cancelled.as_id())
-                .bind(Utc::now())
-                .bind(&result)
-                .bind(run_id)
-                .bind(RunStatus::PendingRetry.as_id())
-                .execute(pool)
-                .await?
-                .rows_affected(),
-        };
-        Ok(updated > 0)
+             WHERE run_id = $4 AND status_id = $5 RETURNING env_id, retry_attempt";
+        macro_rules! cancel {
+            ($pool:expr, $now:literal $(, $bound:expr)?) => {{
+                let mut tx = $pool.begin().await?;
+                let waiting: Option<(Uuid, i16)> = sqlx::query_as(query)
+                    .bind(RunStatus::Cancelled.as_id())
+                    .bind(Utc::now())
+                    .bind(&result)
+                    .bind(run_id)
+                    .bind(RunStatus::PendingRetry.as_id())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let Some((env_id, retry_attempt)) = waiting else {
+                    return Ok(false);
+                };
+                sqlx::query(concat!(
+                    "INSERT INTO cancel_request (target_id, env_id, reason, created_at) \
+                     VALUES ($1, $2, $3, ",
+                    $now,
+                    ") ON CONFLICT (target_id) DO NOTHING"
+                ))
+                .bind(Self::retry_event_id(run_id, retry_attempt))
+                .bind(env_id)
+                .bind(reason)
+                $(.bind($bound))?
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }};
+        }
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => cancel!(pool, "now()"),
+            crate::db::DatabasePool::Sqlite(pool) => cancel!(pool, "$4", Utc::now()),
+        }
+        Ok(true)
     }
 
     /// Mark a pending retry whose retry is queued as failed, settle the enqueue
     /// of the retry's event, and record the retry's run, if it is one, in
     /// `info.retry_run_id`. All at once, so the attempt names its retry from the
-    /// moment it reads as failed, and an attempt still due isn't settled.
+    /// moment it reads as failed, and an attempt still due isn't settled. One
+    /// that was cancelled meanwhile stays so.
     pub async fn mark_retry_queued(
         db: &crate::db::DatabasePool,
         run_id: &Uuid,
@@ -4456,6 +4477,8 @@ impl Run {
         let retry = retry_run_id.map(Uuid::to_string);
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
+                // `IS TRUE` keeps this off the index of the status, which has
+                // every run that waits for its retry.
                 sqlx::query(
                     "WITH settled AS ( \
                          UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL \
@@ -4464,7 +4487,7 @@ impl Run {
                      UPDATE run SET status_id = 3, next_retry_at = NULL, \
                      info = CASE WHEN $2::text IS NULL THEN info \
                          ELSE COALESCE(info, '{}'::jsonb) || jsonb_build_object('retry_run_id', $2::text) END \
-                     WHERE run_id = $1",
+                     WHERE run_id = $1 AND (status_id = 5) IS TRUE",
                 )
                 .bind(run_id)
                 .bind(retry)
@@ -4482,7 +4505,7 @@ impl Run {
                     "UPDATE run SET status_id = 3, next_retry_at = NULL, \
                      info = CASE WHEN $1 IS NULL THEN info \
                          ELSE json_set(COALESCE(info, '{}'), '$.retry_run_id', $1) END \
-                     WHERE run_id = $2",
+                     WHERE run_id = $2 AND status_id = 5",
                 )
                 .bind(retry)
                 .bind(run_id)

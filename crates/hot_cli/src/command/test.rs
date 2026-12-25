@@ -208,6 +208,16 @@ async fn prepare_integration_execution(
     Ok((db, ctx))
 }
 
+/// Where to call a server that listens on `host`. An unspecified address is one
+/// to listen on, and Windows refuses a call to it.
+fn address_to_call(host: String) -> String {
+    match host.as_str() {
+        "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "::1".to_string(),
+        _ => host,
+    }
+}
+
 /// Wait until the started services can be used: the HTTP servers accept
 /// connections and the scheduler has synced. A service that is not up after two
 /// seconds is not waited for. The workers need no wait: what a test sends them
@@ -222,6 +232,7 @@ async fn wait_for_services(
             return;
         }
         let host = conf.get_str_or_default(&format!("{service}.host"), "localhost");
+        let host = address_to_call(host);
         let port = conf.get_int_or_default(&format!("{service}.port"), default_port.into()) as u16;
         while tokio::net::TcpStream::connect((host.as_str(), port))
             .await
@@ -481,6 +492,18 @@ async fn run_integration_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_on_every_address_is_called_on_the_loopback_one() {
+        for (host, called) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "::1"),
+            ("localhost", "localhost"),
+            ("10.0.0.5", "10.0.0.5"),
+        ] {
+            assert_eq!(address_to_call(host.to_string()), called);
+        }
+    }
 
     #[tokio::test]
     async fn integration_runner_uses_selected_child_without_task_worker_or_shared_fixtures() {

@@ -2145,7 +2145,7 @@ impl Schedule {
                      JOIN build b ON s.build_id = b.build_id
                      JOIN project p ON b.project_id = p.project_id
                      WHERE s.cron LIKE $1 AND p.env_id = $2 AND s.active = true
-                     ORDER BY CAST(SUBSTRING(s.cron FROM 5) AS TIMESTAMPTZ)
+                     ORDER BY s.run_at NULLS LAST, s.schedule_id
                      LIMIT $3 OFFSET $4"
                 };
                 let schedules = sqlx::query_as::<_, ScheduleWithProject>(query)
@@ -2172,7 +2172,7 @@ impl Schedule {
                      JOIN build b ON s.build_id = b.build_id
                      JOIN project p ON b.project_id = p.project_id
                      WHERE s.cron LIKE ? AND p.env_id = ? AND s.active = 1
-                     ORDER BY SUBSTR(s.cron, 5)
+                     ORDER BY s.run_at NULLS LAST, s.schedule_id
                      LIMIT ? OFFSET ?"
                 };
                 let schedules = sqlx::query_as::<_, ScheduleWithProject>(query)
@@ -3505,6 +3505,27 @@ mod tests {
             .map(|r| r.schedule.cron.as_str())
             .collect();
         assert_eq!(recurring, ["0 * * * * *"]);
+
+        // Listed by time, and those whose time the database can't read last.
+        let env_id = crate::db::Build::get_env_id_for_build(db, build_id)
+            .await
+            .unwrap();
+        let listed = Schedule::get_at_schedules_by_env(db, &env_id, false, None, None)
+            .await
+            .unwrap();
+        let times: Vec<i64> = listed
+            .iter()
+            .map(
+                |schedule| match ScheduleType::from_cron_field(&schedule.cron) {
+                    Ok(ScheduleType::At(at)) => at.timestamp(),
+                    _ => i64::MAX,
+                },
+            )
+            .collect();
+        assert_eq!(times.len(), 11);
+        assert!(times[..7].is_sorted(), "{times:?}");
+        let soon = (now + chrono::Duration::minutes(3)).timestamp();
+        assert!(times[6] < soon && times[7..].iter().all(|at| *at > soon));
     }
 
     #[tokio::test]

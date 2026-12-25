@@ -742,6 +742,21 @@ impl<T> ProcessingQueue<T> {
         }
     }
 
+    /// For a handle that other tasks use while one claims through it: Redis
+    /// reads that wait for a message get a connection of their own from the
+    /// start, not only once a delivery is in progress. On the shared one, a
+    /// command would wait for such a read to end, up to five seconds. Clones
+    /// start without it. SQLite and memory queues ignore this.
+    pub fn with_dedicated_blocking_reads(self) -> Self {
+        match self {
+            ProcessingQueue::Memory(q) => ProcessingQueue::Memory(q),
+            ProcessingQueue::Sqlite(q) => ProcessingQueue::Sqlite(q),
+            ProcessingQueue::Redis(q) => {
+                ProcessingQueue::Redis(Box::new((*q).with_dedicated_blocking_reads()))
+            }
+        }
+    }
+
     /// How long a delivery may go unacknowledged before another consumer can
     /// reclaim it: the Redis `XAUTOCLAIM` idle time, or the SQLite lease
     /// duration (at least one second). Memory queues ignore it.
@@ -819,7 +834,7 @@ impl<T> ProcessingQueue<T> {
     }
 
     /// Whether a message deferred under `key` is known to be in the queue: it
-    /// waits out its backoff, was woken from it, or came due moments ago.
+    /// waits out its backoff, or was woken from it or came due moments ago.
     /// Always false for SQLite and memory, which do not record it.
     pub async fn is_deferred(&self, key: &str) -> Result<bool, Box<dyn Error + Send + Sync>> {
         match self {

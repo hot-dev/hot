@@ -303,7 +303,7 @@ pub(crate) fn prune_stale_cache_files(dir: &std::path::Path, keep: &std::path::P
     }
 }
 
-/// Remove `entry` if it is a stale file of Hot's cache. Whether it was stale.
+/// Remove `entry` if it is a stale file of Hot's cache. Whether it is gone.
 fn prune_if_stale(entry: &std::fs::DirEntry, now: std::time::SystemTime) -> bool {
     let name = entry.file_name();
     let name = name.to_string_lossy();
@@ -326,11 +326,7 @@ fn prune_if_stale(entry: &std::fs::DirEntry, now: std::time::SystemTime) -> bool
         CACHE_PRUNE_AFTER
     };
     // One `stat`, of a managed file only, gives both its kind and age.
-    let stale = is_stale(entry.metadata(), max_age, now);
-    if stale {
-        let _ = std::fs::remove_file(entry.path());
-    }
-    stale
+    is_stale(entry.metadata(), max_age, now) && std::fs::remove_file(entry.path()).is_ok()
 }
 
 /// Sets a file's modification time, for tests that age cache files.

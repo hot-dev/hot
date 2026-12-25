@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
@@ -14,30 +13,65 @@ use std::sync::Arc;
 ///
 /// It either owns its items, or reads part of another one's (see
 /// [`ValVec::cut`]), so that `rest` in a loop doesn't copy the Vec each time.
-/// Nothing outside this file can tell which: both read as a `Vec`, and one
+/// Nothing outside this file can tell which: both read as a slice, and one
 /// that reads another's items gets its own before it is written.
-pub struct ValVec {
-    /// The items. With a `base`, a `Vec` over part of the base's buffer, which
-    /// must not be dropped, grown or written: [`DerefMut`], [`Drop`] and
-    /// [`ValVec::append`] look at `base` first, and nothing else gives out
-    /// more than `&Vec`.
-    items: ManuallyDrop<Vec<Val>>,
-    /// The storage `items` lies in when it isn't this one's own. It has no
-    /// base itself, and isn't written while anything else holds it.
-    base: Option<Arc<ValVec>>,
+pub struct ValVec(Items);
+
+enum Items {
+    Own {
+        items: Vec<Val>,
+        /// How many of the first items [`ValVec::cut`] has let go of.
+        cleared: usize,
+    },
+    /// The items from `start` to `end` of `base`, which owns them and isn't
+    /// written while anything else holds it.
+    Part {
+        base: Arc<ValVec>,
+        start: usize,
+        end: usize,
+    },
 }
 
 /// The fewest items worth sharing. A copy of fewer costs about as much as the
 /// view does, and holds on to nothing.
 const MIN_VIEW: usize = 64;
 
-/// A `Vec` that reads `items` where they are, for [`ValVec::items`].
-fn view(items: &[Val]) -> ManuallyDrop<Vec<Val>> {
-    let start = items.as_ptr().cast_mut();
-    // SAFETY: the callers keep the base that `items` lies in, unwritten, for
-    // as long as the view is read. The Vec is never dropped, grown or
-    // written, so the buffer it names is never freed or changed through it.
-    ManuallyDrop::new(unsafe { Vec::from_raw_parts(start, items.len(), items.len()) })
+impl Items {
+    #[inline]
+    fn own(items: Vec<Val>) -> Self {
+        Self::Own { items, cleared: 0 }
+    }
+
+    /// The items it owns: a base's are all its own. Reading a base through
+    /// its `Deref` would call itself, which costs more than the read does.
+    #[inline]
+    fn owned(&self) -> &[Val] {
+        match self {
+            Self::Own { items, .. } => items,
+            Self::Part { .. } => &[],
+        }
+    }
+
+    /// The items in a Vec of their own.
+    #[cold]
+    fn detach(self) -> Vec<Val> {
+        match self {
+            Self::Own { items, .. } => items,
+            Self::Part { base, start, end } => match Arc::try_unwrap(base) {
+                Ok(base) => {
+                    let mut items = base.into_inner();
+                    items.truncate(end);
+                    items.drain(..start);
+                    items
+                }
+                Err(base) => {
+                    #[cfg(test)]
+                    super::write_stats::note(false, end - start);
+                    base[start..end].to_vec()
+                }
+            },
+        }
+    }
 }
 
 impl ValVec {
@@ -50,40 +84,27 @@ impl ValVec {
         if range.len() == items.len() {
             return items;
         }
-        let held = items.base.as_ref().unwrap_or(&items).len();
-        if range.len() < MIN_VIEW || range.len() < held / 2 {
+        let (base, from) = match &items.0 {
+            Items::Own { .. } => (&items, 0),
+            Items::Part { base, start, .. } => (base, *start),
+        };
+        if range.len() < MIN_VIEW || range.len() < base.len() / 2 {
             return Arc::new(Self::from(items[range].to_vec()));
         }
-        let start = items.start();
-        let range = start + range.start..start + range.end;
-        let mut base = Arc::clone(items.base.as_ref().unwrap_or(&items));
+        let (start, end) = (from + range.start, from + range.end);
+        let mut base = Arc::clone(base);
         drop(items);
-        if Arc::strong_count(&base) == 1 {
+        if Arc::strong_count(&base) == 1
+            && let Items::Own { items, cleared } = &mut Arc::make_mut(&mut base).0
+        {
             // Nothing else reads what the cut leaves out. Let go of it, as a
             // copy would: whoever took an item off the Vec then holds it
-            // alone, and writes it in place. An earlier cut did so for what
-            // is before a Null.
-            let storage = Arc::make_mut(&mut base);
-            storage.truncate(range.end);
-            for item in storage[..range.start].iter_mut().rev() {
-                if matches!(item, Val::Null) {
-                    break;
-                }
-                *item = Val::Null;
-            }
+            // alone, and writes it in place.
+            items.truncate(end);
+            items[*cleared..start].fill_with(|| Val::Null);
+            *cleared = start;
         }
-        let items = view(&base[range]);
-        Arc::new(Self {
-            items,
-            base: Some(base),
-        })
-    }
-
-    /// Where the items start in the base's.
-    fn start(&self) -> usize {
-        self.base.as_ref().map_or(0, |base| {
-            (self.items.as_ptr().addr() - base.items.as_ptr().addr()) / size_of::<Val>()
-        })
+        Arc::new(Self(Items::Part { base, start, end }))
     }
 
     /// Add to the end with `write`: in the base's buffer when nothing else
@@ -92,20 +113,15 @@ impl ValVec {
     /// buffer the items left out can take.
     #[inline]
     fn append(&mut self, write: impl FnOnce(&mut Vec<Val>)) {
-        let start = self.start();
-        let end = start + self.len();
-        let Some(mut base) = self.base.take_if(|base| Arc::strong_count(base) == 1) else {
-            write(self);
-            return;
-        };
-        // This owns an empty Vec while the write, which can move the buffer
-        // or panic, runs.
-        self.items = ManuallyDrop::new(Vec::new());
-        let storage = Arc::make_mut(&mut base);
-        storage.truncate(end);
-        write(storage);
-        self.items = view(&base[start..]);
-        self.base = Some(base);
+        match &mut self.0 {
+            Items::Part { base, end, .. } if Arc::strong_count(base) == 1 => {
+                let storage = Arc::make_mut(base).to_mut();
+                storage.truncate(*end);
+                write(storage);
+                *end = storage.len();
+            }
+            _ => write(self.to_mut()),
+        }
     }
 
     #[inline]
@@ -121,81 +137,66 @@ impl ValVec {
     /// Whether another Vec reads these items too, so that taking one out of
     /// this one would copy them all first.
     pub(crate) fn shares_items(&self) -> bool {
-        self.base
-            .as_ref()
-            .is_some_and(|base| Arc::strong_count(base) > 1)
+        matches!(&self.0, Items::Part { base, .. } if Arc::strong_count(base) > 1)
     }
 
-    /// Give this its own items in place of the base's.
-    #[cold]
-    fn detach(&mut self) {
-        let start = self.start();
-        let range = start..start + self.len();
-        let Some(base) = self.base.take() else {
-            return;
-        };
-        // This owns an empty Vec if a copy panics.
-        self.items = ManuallyDrop::new(Vec::new());
-        let items = match Arc::try_unwrap(base) {
-            Ok(base) => {
-                let mut items = base.into_inner();
-                items.truncate(range.end);
-                items.drain(..range.start);
-                items
-            }
-            Err(base) => {
-                #[cfg(test)]
-                super::write_stats::note(false, range.len());
-                base[range].to_vec()
-            }
-        };
-        self.items = ManuallyDrop::new(items);
+    #[inline]
+    pub fn as_slice(&self) -> &[Val] {
+        self
+    }
+
+    /// The items as a Vec to write, this one's own from now on.
+    #[inline]
+    pub fn to_mut(&mut self) -> &mut Vec<Val> {
+        if matches!(self.0, Items::Part { .. }) {
+            let part = std::mem::replace(&mut self.0, Items::own(Vec::new()));
+            self.0 = Items::own(part.detach());
+        }
+        match &mut self.0 {
+            Items::Own { items, .. } => items,
+            Items::Part { .. } => unreachable!("the items are this one's own"),
+        }
     }
 
     pub fn into_inner(mut self) -> Vec<Val> {
-        std::mem::take(&mut *self)
+        std::mem::take(self.to_mut())
     }
 }
 
 impl Deref for ValVec {
-    type Target = Vec<Val>;
+    type Target = [Val];
     #[inline]
-    fn deref(&self) -> &Vec<Val> {
-        &self.items
+    fn deref(&self) -> &[Val] {
+        match &self.0 {
+            Items::Own { items, .. } => items,
+            Items::Part { base, start, end } => &base.0.owned()[*start..*end],
+        }
     }
 }
 
 impl DerefMut for ValVec {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Vec<Val> {
-        if self.base.is_some() {
-            self.detach();
-        }
-        &mut self.items
+    fn deref_mut(&mut self) -> &mut [Val] {
+        self.to_mut()
     }
 }
 
 impl Drop for ValVec {
     fn drop(&mut self) {
-        if self.base.is_some() {
-            return; // The items are the base's to drop.
+        // Rust drops flat storage in place, without a worklist, and a part's
+        // items are the base's to drop.
+        if let Items::Own { items, .. } = &mut self.0
+            && items.iter().any(recursive_value)
+        {
+            drop_value_children(items.drain(..));
         }
-        // SAFETY: nothing reads `items` after this.
-        let mut items = unsafe { ManuallyDrop::take(&mut self.items) };
-        if !items.iter().any(recursive_value) {
-            return; // Rust drops flat storage in place, without a worklist.
-        }
-        drop_value_children(items.drain(..));
     }
 }
 
 impl From<Vec<Val>> for ValVec {
     #[inline]
     fn from(items: Vec<Val>) -> Self {
-        Self {
-            items: ManuallyDrop::new(items),
-            base: None,
-        }
+        Self(Items::own(items))
     }
 }
 
@@ -272,8 +273,16 @@ mod tests {
         ValVec::cut(items, 1..len)
     }
 
+    /// The storage that `items` reads part of.
+    fn base(items: &ValVec) -> Option<&Arc<ValVec>> {
+        match &items.0 {
+            Items::Own { .. } => None,
+            Items::Part { base, .. } => Some(base),
+        }
+    }
+
     fn is_view(items: &ValVec) -> bool {
-        items.base.is_some()
+        base(items).is_some()
     }
 
     #[test]
@@ -285,7 +294,7 @@ mod tests {
         // A cut of a cut reads the same storage, not the cut.
         let inner = ValVec::cut(Arc::clone(&view), 5..120);
         assert_eq!(inner.as_ptr(), whole[15..].as_ptr());
-        assert!(Arc::ptr_eq(inner.base.as_ref().unwrap(), &whole));
+        assert!(Arc::ptr_eq(base(&inner).unwrap(), &whole));
         // The whole of a Vec is that Vec.
         assert!(Arc::ptr_eq(
             &ValVec::cut(Arc::clone(&whole), 0..200),
@@ -373,7 +382,7 @@ mod tests {
                         model[at] = item(step);
                     }
                     7 => {
-                        assert_eq!(Arc::make_mut(&mut items).pop(), model.pop());
+                        assert_eq!(Arc::make_mut(&mut items).to_mut().pop(), model.pop());
                     }
                     _ => {
                         items = Arc::new(Arc::unwrap_or_clone(items).into_inner().into());
@@ -433,8 +442,10 @@ mod tests {
             queue = rest(queue);
             Arc::make_mut(&mut queue).push(Val::Int(LEN + step));
             moves += i64::from(queue.as_ptr() != kept);
-            let base = queue.base.as_ref().map_or(0, |base| base.capacity());
-            assert!(base.max(queue.capacity()) <= 5 * LEN as usize);
+            let Items::Own { items, .. } = &base(&queue).unwrap_or(&queue).0 else {
+                panic!("a base owns its items");
+            };
+            assert!(items.capacity() <= 5 * LEN as usize);
         }
         assert!(moves <= 4 * STEPS / LEN, "{moves} moves");
         assert_eq!(**queue, **ints(STEPS..STEPS + LEN));
@@ -468,6 +479,26 @@ mod tests {
         assert_eq!(Arc::strong_count(&item), 1 + 198 + 199);
         assert!(weak.upgrade().is_none());
         assert_eq!(part.len(), 199);
+    }
+
+    /// What a cut left while the storage was shared goes with the next one,
+    /// whatever the items after it are.
+    #[test]
+    fn a_null_keeps_no_item_before_it() {
+        let item: Arc<str> = "item".into();
+        for null in 0..6 {
+            let mut all = vec![Val::from(Arc::clone(&item)); 200];
+            all[null] = Val::Null;
+            let whole = Arc::new(ValVec::from(all));
+            let mut items = rest(Arc::clone(&whole));
+            drop(whole);
+            for start in 2..6 {
+                items = rest(items);
+                let left = items.iter().filter(|item| **item != Val::Null).count();
+                assert_eq!(Arc::strong_count(&item), 1 + left, "{null} {start}");
+            }
+            assert!(is_view(&items));
+        }
     }
 
     #[test]

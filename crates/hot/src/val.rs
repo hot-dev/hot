@@ -4661,7 +4661,7 @@ mod tests {
         let Val::Vec(items) = &mut value else {
             unreachable!()
         };
-        Arc::make_mut(items).pop();
+        Arc::make_mut(items).to_mut().pop();
         value.check_record_shape("restored").unwrap();
         assert!(
             CheckedOutput::new(Val::from("small"))
