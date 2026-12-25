@@ -8139,6 +8139,9 @@ struct CallFrame {
 }
 
 impl CallFrame {
+    /// Only the thread running the VM adds to its count, which others may read
+    /// meanwhile: an aligned load and store are what relaxed atomic ones
+    /// compile to. Cranelift's atomic instructions would also order memory.
     fn count_call(&self, builder: &mut FunctionBuilder<'_>) {
         if let Some(counter) = self.counter {
             let flags = MemFlagsData::trusted();

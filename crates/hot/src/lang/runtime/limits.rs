@@ -478,6 +478,7 @@ impl StackMark {
             base_address: *mut std::ffi::c_void,
             allocation_base: *mut std::ffi::c_void,
             allocation_protect: u32,
+            #[cfg(target_pointer_width = "64")]
             partition_id: u16,
             region_size: usize,
             state: u32,

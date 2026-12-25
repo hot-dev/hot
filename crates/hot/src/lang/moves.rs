@@ -1130,7 +1130,8 @@ fn plan_variables<'a>(
             flags[index] |= flag::VAR;
         } else if let Some(part) = part_read(instructions, constants, flags, index)
             && later.iter().all(|&at| {
-                part_read(instructions, constants, flags, at).is_some_and(|other| other != part)
+                part_read(instructions, constants, flags, at)
+                    .is_some_and(|other| other.is_apart_from(part))
                     || part_written(instructions, constants, at) == Some(part)
                     || part_replaced(instructions, constants, flags, at, part)
             })
@@ -1306,12 +1307,12 @@ fn plan_parts(
 /// one. A read with more after it than this is not a last read.
 const LATER_MENTIONS: usize = 32;
 
-/// A part of a value that a constant property names.
+/// A part of a value that a constant property names. Two that are equal are
+/// the same item of any value.
 #[derive(Clone, Copy, PartialEq)]
 enum Part<'a> {
     Name(&'a str),
-    /// A position in a Vec, or a Map's Int key. A name that reads as a
-    /// position (`"0"`) counts as one: it finds the same item of a Vec.
+    /// A position in a Vec, or a Map's Int key.
     At(i64),
 }
 
@@ -1329,7 +1330,21 @@ impl<'a> Part<'a> {
         if name.starts_with('$') {
             return None;
         }
-        Some(name.parse::<i64>().map_or(Part::Name(name), Part::At))
+        Some(Part::Name(name))
+    }
+
+    /// The position in a Vec that this finds. A name can read as one (`"0"`).
+    fn position(self) -> Option<i64> {
+        match self {
+            Part::Name(name) => name.parse().ok(),
+            Part::At(position) => Some(position),
+        }
+    }
+
+    /// Whether this and `other` are never the same item. `"0"` and `0` are
+    /// neither equal nor apart: one item of a Vec, and two of a Map.
+    fn is_apart_from(self, other: Self) -> bool {
+        self != other && (self.position().is_none() || self.position() != other.position())
     }
 }
 
@@ -1385,21 +1400,22 @@ fn part_replaced(
     part: Part<'_>,
 ) -> bool {
     use Instruction as I;
-    let (
-        // A position is not always the key that a literal sets.
-        Part::Name(_),
-        Some(
-            [
-                I::LoadVar { dest: loaded, .. },
-                I::MergeMaps { dest: map, source },
-                entries @ ..,
-            ],
-        ),
-    ) = (part, instructions.get(index..))
+    let Some(
+        [
+            I::LoadVar { dest: loaded, .. },
+            I::MergeMaps { dest: map, source },
+            entries @ ..,
+        ],
+    ) = instructions.get(index..)
     else {
         return false;
     };
-    if source != loaded || map == source || flags[index + 1] & flag::FIRST == 0 {
+    // A position is not always the key that a literal sets.
+    if part.position().is_some()
+        || source != loaded
+        || map == source
+        || flags[index + 1] & flag::FIRST == 0
+    {
         return false;
     }
     let mut entries = entries.iter();
@@ -2378,6 +2394,21 @@ mod tests {
         assert!(takes_part(&body(2, 3), &constants, 0));
         assert!(!takes_part(&body(3, 3), &constants, 0));
         assert!(!takes_part(&body(2, 5), &constants, 0));
+        // A Map has both an Int key and the Str that reads as it.
+        let mut positions = constants.clone();
+        positions.extend(strings(&["0", "00"]));
+        positions.push(Constant::Val(Val::Int(0)));
+        for read in 5..8 {
+            for written in 5..8 {
+                let mut body = body(written, 3);
+                body[1] = part(2, 1, read);
+                assert_eq!(
+                    takes_part(&body, &positions, 0),
+                    read == written,
+                    "{read} {written}"
+                );
+            }
+        }
         // Not stored under the name: the variable keeps the hole.
         let mut lost = body(2, 3).to_vec();
         lost[4] = store(1, 3);

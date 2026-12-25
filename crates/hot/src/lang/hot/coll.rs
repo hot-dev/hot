@@ -2625,7 +2625,9 @@ pub fn delete_owned(mut args: Vec<Val>) -> HotResult<Val> {
                 *target_index
             };
             if actual_index >= 0 && actual_index < len {
-                crate::val::make_mut(&mut items).remove(actual_index as usize);
+                crate::val::make_mut(&mut items)
+                    .to_mut()
+                    .remove(actual_index as usize);
             }
             HotResult::Ok(Val::Vec(items))
         }
@@ -4081,7 +4083,7 @@ fn write_at(root: Val, path: &[Val], value: Val) -> Result<Val, Val> {
                     break;
                 };
                 std::mem::replace(
-                    slot(crate::val::make_mut::<crate::val::ValVec>(items), *index)?,
+                    slot(crate::val::make_mut(items).to_mut(), *index)?,
                     Val::Null,
                 )
             }
@@ -4101,7 +4103,7 @@ fn write_at(root: Val, path: &[Val], value: Val) -> Result<Val, Val> {
     while let Some((mut parent, key)) = parents.pop() {
         match (&mut parent, key) {
             (Val::Vec(items), Val::Int(index)) => {
-                *slot(crate::val::make_mut::<crate::val::ValVec>(items), *index)? = current;
+                *slot(crate::val::make_mut(items).to_mut(), *index)? = current;
             }
             (parent, _) => {
                 crate::val::with_fields_mut(parent, |fields| fields.insert(key.clone(), current));

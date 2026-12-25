@@ -19,6 +19,10 @@ fn source_vm(source: &str, jit: Val) -> VirtualMachine {
 /// `source` compiled, with the compiler's checks when `checked`, and its
 /// namespaces initialized, with `jit` as the VM's JIT config.
 fn source_vm_compiled(source: &str, jit: Val, checked: bool) -> VirtualMachine {
+    configured_vm(source, val!({ "jit": jit }), checked)
+}
+
+fn configured_vm(source: &str, conf: Val, checked: bool) -> VirtualMachine {
     let mut program = crate::lang::parser::parse_hot(source).expect("test source parses");
     let mut compiler = crate::lang::compiler::Compiler::new();
     if checked {
@@ -37,7 +41,7 @@ fn source_vm_compiled(source: &str, jit: Val, checked: bool) -> VirtualMachine {
         compiler.get_core_functions_arc(),
         compiler.get_type_implementations_arc(),
         Arc::new(CoreVariableRegistry::new()),
-        Some(val!({ "jit": jit })),
+        Some(conf),
     );
     vm.execute().expect("namespace initialization runs");
     vm
@@ -1756,5 +1760,62 @@ up fn (n: Int): Any {{ if(::hot::cmp/lte(n, 0), 0, [up(::hot::math/sub(n, 1))]) 
         });
         assert_eq!(interpreted.is_ok(), fits, "{interpreted:?}");
         assert_eq!(compiled, interpreted, "down({n})");
+    }
+}
+
+/// An emitter that panics when `::t/bad` is called, and says how often
+/// `::t/good` was.
+#[derive(Default)]
+struct PanicsOnBad(CallEvents);
+
+impl EngineEventEmitter for PanicsOnBad {
+    fn emit(&self, event: EngineEvent) {
+        let is_bad = event.event_type == "call:start"
+            && event.event_data.get("function_name") == Some(val!("::t/bad"));
+        assert!(!is_bad, "emitting failed");
+        self.0.emit(event);
+    }
+}
+
+/// A panic can leave a thread's own state half-changed, so no other branch
+/// runs on it, and the flow fails whether or not a thread is left for them.
+#[test]
+fn a_thread_whose_branch_panicked_starts_no_other() {
+    let source = r#"
+::t ns
+
+bad fn (n: Int): Int { n }
+good fn (n: Int): Int { n }
+
+both fn parallel (n: Int): All<Map> {
+    a ::t/bad(n)
+    b ::t/good(n)
+    c ::t/good(n)
+    d ::t/good(n)
+}
+
+all-bad fn parallel (n: Int): All<Map> {
+    a ::t/bad(n)
+    b ::t/bad(n)
+    c ::t/bad(n)
+}
+"#;
+    for jit in [
+        val!({"mode": "disabled"}),
+        val!({"mode": "enabled", "threshold": 1}),
+    ] {
+        for threads in [1, 2] {
+            let conf = val!({"jit": jit.clone(), "engine": {"threads": threads}});
+            let mut vm = configured_vm(source, conf, true);
+            trace(&mut vm);
+            let emitter = Arc::new(PanicsOnBad::default());
+            vm.set_emitter(Arc::clone(&emitter) as Arc<dyn EngineEventEmitter>);
+            let error = call(&mut vm, "::t/both", &[val!(1)]).expect_err("a branch panicked");
+            assert!(error.contains("'a' panicked"), "{error}");
+            let started = emitter.0.count("call:start", Some("::t/good"));
+            assert_eq!(started, if threads == 1 { 0 } else { 3 }, "{jit:?}");
+            let error = call(&mut vm, "::t/all-bad", &[val!(1)]).expect_err("they all did");
+            assert!(error.contains("panicked"), "{error}");
+        }
     }
 }
