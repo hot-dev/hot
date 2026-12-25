@@ -266,6 +266,50 @@ impl Index {
     }
 }
 
+/// Char spans in the order they start (then as given), to find the last one
+/// that starts at or before an offset and holds for it. Every name of a
+/// document asks, so it must not look at each span.
+struct Spans(Vec<Span>);
+
+struct Span {
+    start: usize,
+    end: usize,
+    /// The last offset in this span or any before it.
+    reach: usize,
+    /// Which of the spans given this is.
+    index: usize,
+}
+
+impl Spans {
+    fn new(spans: impl Iterator<Item = (usize, (usize, usize))>) -> Self {
+        let mut spans: Vec<Span> = spans
+            .map(|(index, (start, end))| Span {
+                start,
+                end,
+                reach: end,
+                index,
+            })
+            .collect();
+        spans.sort_by_key(|span| span.start);
+        let mut reach = 0;
+        for span in &mut spans {
+            reach = reach.max(span.end);
+            span.reach = reach;
+        }
+        Self(spans)
+    }
+
+    /// The spans that contain `offset`, last start first.
+    fn at(&self, offset: usize) -> impl Iterator<Item = &Span> {
+        let started = self.0.partition_point(|span| span.start <= offset);
+        self.0[..started]
+            .iter()
+            .rev()
+            .take_while(move |span| offset <= span.reach)
+            .filter(move |span| offset <= span.end)
+    }
+}
+
 /// The name-resolution facts of one document text, computed once.
 pub struct DocContext {
     pub syntax: Syntax,
@@ -274,8 +318,10 @@ pub struct DocContext {
     aliases: Vec<(String, String, String)>,
     imports: Vec<(String, String, RefPath)>,
     locals: Vec<Local>,
+    /// The locals of each name.
+    locals_by_name: AHashMap<String, Spans>,
     /// The char span of every `where` clause.
-    clauses: Vec<(usize, usize)>,
+    clauses: Spans,
     /// Every `%.name` that names a parameter of a precondition.
     pub arg_refs: Vec<ArgRef>,
 }
@@ -287,7 +333,17 @@ impl DocContext {
         let aliases = syntax.aliases();
         let imports = syntax.imports();
         let locals = syntax.locals(text);
-        let clauses = syntax.where_clauses();
+        let clauses = Spans::new(syntax.where_clauses().into_iter().enumerate());
+        let mut spans: AHashMap<&str, Vec<_>> = AHashMap::new();
+        for (i, local) in locals.iter().enumerate() {
+            // A local is declared before the code that sees it.
+            let span = (local.start, local.end.max(local.scope.1));
+            spans.entry(&local.name).or_default().push((i, span));
+        }
+        let locals_by_name = spans
+            .into_iter()
+            .map(|(name, spans)| (name.to_string(), Spans::new(spans.into_iter())))
+            .collect();
         let arg_refs = syntax.arg_refs(text);
         Self {
             syntax,
@@ -296,6 +352,7 @@ impl DocContext {
             aliases,
             imports,
             locals,
+            locals_by_name,
             clauses,
             arg_refs,
         }
@@ -304,11 +361,8 @@ impl DocContext {
     /// The innermost `where` clause that contains `offset`. Its predicate
     /// runs at namespace scope: the locals around it aren't its.
     fn clause_at(&self, offset: usize) -> Option<(usize, usize)> {
-        self.clauses
-            .iter()
-            .filter(|(start, end)| *start <= offset && offset <= *end)
-            .max_by_key(|(start, _)| *start)
-            .copied()
+        let clause = self.clauses.at(offset).next()?;
+        Some((clause.start, clause.end))
     }
 
     /// Whether `local` can be named at `offset`, which is in `clause`.
@@ -323,11 +377,12 @@ impl DocContext {
 
     /// The innermost local named `name` that `offset` sees.
     pub fn local_at(&self, name: &str, offset: usize) -> Option<&Local> {
+        let named = self.locals_by_name.get(name)?;
         let clause = self.clause_at(offset);
-        self.locals
-            .iter()
-            .filter(|l| l.name == name && Self::sees(l, offset, clause))
-            .max_by_key(|l| l.start)
+        named
+            .at(offset)
+            .map(|span| &self.locals[span.index])
+            .find(|local| Self::sees(local, offset, clause))
     }
 
     /// Every local binding and parameter of the document.
@@ -337,9 +392,10 @@ impl DocContext {
 
     /// The `%.name` at `offset` that names a parameter.
     pub fn arg_ref_at(&self, offset: usize) -> Option<&ArgRef> {
-        self.arg_refs
-            .iter()
-            .find(|arg| arg.start <= offset && offset <= arg.end)
+        // In source order, and no two touch.
+        let started = self.arg_refs.partition_point(|arg| arg.start <= offset);
+        let arg = self.arg_refs[..started].last()?;
+        (offset <= arg.end).then_some(arg)
     }
 
     /// The namespace in effect at `offset`.
@@ -610,5 +666,70 @@ mod tests {
         // The parameter shadows the namespace's `total`.
         assert_eq!(at("  total\n}", 2), "local total");
         assert_eq!(at("total fn (): Int", 0), "::app::main/total");
+    }
+
+    /// Lookups by offset find what a scan of every clause, local and
+    /// `%.name` finds, at every offset, while the document is being typed.
+    #[test]
+    fn lookups_by_offset_find_what_a_scan_finds() {
+        let text = r#"::app ns
+
+Port type Int where lte(%, 65535)
+Range type { lo: Int, hi: Int } where lte(%.lo, %.hi)
+
+pay fn (amount: Int, note: Str)
+    where and(gt(%.amount, 0), (x) { is-ok(x, `${%.note} ${x}`) }(%.note))
+    : Int
+{
+  x: Int add(amount, 1) where gt(%, `a ${if(true, x, `b ${amount} é`)}`)
+  each([1, 2], (x) { y mul(x, 2)
+    x add(x, y)
+    `${x} and ${map([y], (y) { y })}` })
+  match find(x) {
+    Result.Ok (x) => { x }
+    Result.Err (e) => `no ${e} ${x}`
+  }
+}
+
+pay fn (note: Str) where (x) { eq(x, %.note) } { x note
+  x }
+
+x fn (x: Int, y: Int): Int { x }
+"#;
+        let chars: Vec<char> = text.chars().collect();
+        for length in 0..=chars.len() {
+            let text: String = chars[..length].iter().collect();
+            let doc = DocContext::new(&text);
+            let clauses = doc.syntax.where_clauses();
+            for offset in 0..=length + 1 {
+                let clause = clauses
+                    .iter()
+                    .filter(|(start, end)| *start <= offset && offset <= *end)
+                    .max_by_key(|(start, _)| *start)
+                    .copied();
+                assert_eq!(doc.clause_at(offset), clause, "{offset} of {text}");
+                for name in ["amount", "note", "x", "y", "e", "pay"] {
+                    let local = doc
+                        .locals
+                        .iter()
+                        .filter(|l| l.name == name && DocContext::sees(l, offset, clause))
+                        .max_by_key(|l| l.start);
+                    let found = doc.local_at(name, offset);
+                    assert_eq!(
+                        found.map(std::ptr::from_ref),
+                        local.map(std::ptr::from_ref),
+                        "{name} at {offset} of {text}"
+                    );
+                }
+                let arg = doc
+                    .arg_refs
+                    .iter()
+                    .find(|arg| arg.start <= offset && offset <= arg.end);
+                assert_eq!(doc.arg_ref_at(offset), arg, "{offset} of {text}");
+            }
+        }
+        let doc = DocContext::new(text);
+        assert!(doc.locals.len() > 8 && doc.arg_refs.len() > 1);
+        assert_eq!(doc.syntax.where_clauses().len(), 5);
     }
 }

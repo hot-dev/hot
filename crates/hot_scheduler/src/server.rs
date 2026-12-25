@@ -350,6 +350,7 @@ pub async fn run(
         singleton,
         None,
         None,
+        None,
     )
     .await
 }
@@ -594,6 +595,10 @@ pub fn write_heartbeat(path: &Path) {
 }
 
 /// Local development binds scheduler discovery to its selected profile.
+///
+/// `initial_sync` hears once the first schedule sync is over, whether or not it
+/// succeeded: the next one is a whole interval away. It is dropped without a
+/// message if the scheduler stops before that.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_for_environment(
     queue_type: QueueType,
@@ -609,6 +614,7 @@ pub async fn run_for_environment(
     singleton: bool,
     env_id: Option<Uuid>,
     heartbeat_file: Option<PathBuf>,
+    mut initial_sync: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     debug!("hot.dev: SCHEDULER starting");
     debug!(
@@ -798,6 +804,9 @@ pub async fn run_for_environment(
                         {
                             Ok(_) => sync_health.loop_passed("database sync"),
                             Err(e) => error!("hot.dev: SCHEDULER database sync failed: {}", e),
+                        }
+                        if let Some(initial_sync) = initial_sync.take() {
+                            let _ = initial_sync.try_send(());
                         }
                     }
                     _ = shutdown_rx.recv() => {
@@ -2385,6 +2394,82 @@ mod tests {
             times.iter().map(|at| at.timestamp()).collect::<Vec<_>>(),
             (start.timestamp() + 1..=start.timestamp() + 4).collect::<Vec<_>>()
         );
+    }
+
+    fn start_for_test(
+        db: DatabasePool,
+        singleton: bool,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), String>>,
+        tokio::sync::mpsc::Receiver<()>,
+    ) {
+        let (initial_sync, synced) = tokio::sync::mpsc::channel(1);
+        let scheduler = tokio::spawn(async move {
+            run_for_environment(
+                QueueType::Memory,
+                None,
+                false,
+                Serialization::default(),
+                Some(db),
+                None,
+                None,
+                None,
+                false,
+                SchedulePolicy::self_hosted_default(),
+                singleton,
+                None,
+                None,
+                Some(initial_sync),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        });
+        (scheduler, synced)
+    }
+
+    /// `hot dev` starts its worker on this message.
+    #[tokio::test]
+    async fn the_initial_sync_is_announced_once_it_is_over() {
+        let db = hot::db::test_db().await;
+        let (scheduler, mut synced) = start_for_test(db.clone(), true);
+        let wait = Duration::from_secs(20);
+        let message = tokio::time::timeout(wait, synced.recv()).await.unwrap();
+        assert_eq!(message, Some(()));
+        assert!(
+            SchedulerState::get_last_sync_time(&db)
+                .await
+                .unwrap()
+                .is_some_and(|at| Utc::now() - at < chrono::Duration::minutes(1))
+        );
+        // The sender is gone, so nothing else follows.
+        let end = tokio::time::timeout(wait, synced.recv()).await.unwrap();
+        assert_eq!(end, None);
+        scheduler.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_initial_sync_is_announced_too() {
+        let db = hot::db::test_db().await;
+        let DatabasePool::Sqlite(pool) = &db else {
+            panic!("test_db should use SQLite");
+        };
+        sqlx::query("DROP TABLE scheduler_state")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (scheduler, mut synced) = start_for_test(db.clone(), true);
+        let message = tokio::time::timeout(Duration::from_secs(20), synced.recv())
+            .await
+            .unwrap();
+        assert_eq!(message, Some(()));
+        scheduler.abort();
+    }
+
+    #[tokio::test]
+    async fn a_scheduler_that_cannot_start_announces_no_sync() {
+        let (scheduler, mut synced) = start_for_test(hot::db::test_db().await, false);
+        assert!(scheduler.await.unwrap().is_err());
+        assert_eq!(synced.recv().await, None);
     }
 
     #[tokio::test]

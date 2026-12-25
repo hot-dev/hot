@@ -16,6 +16,8 @@ pub enum CacheType {
     Bytecode,
     /// AST cache (.ast.zst) - parsed namespaces
     Ast,
+    /// Migrated SQLite database (.sqlite.zst) - copied for each `hot test` run
+    SqliteTemplate,
 }
 
 impl CacheType {
@@ -24,6 +26,7 @@ impl CacheType {
         match self {
             CacheType::Bytecode => "bc.zst",
             CacheType::Ast => "ast.zst",
+            CacheType::SqliteTemplate => "sqlite.zst",
         }
     }
 
@@ -33,6 +36,7 @@ impl CacheType {
         match self {
             CacheType::Bytecode => 32, // Bumped for spreads merged after the entries that replace parts of them
             CacheType::Ast => 8, // Bumped for unsigned zero literals and calls of a call's result
+            CacheType::SqliteTemplate => 1,
         }
     }
 }

@@ -75,6 +75,93 @@ fn extension_refreshes_alias_mappings_after_target_arity_changes() {
 }
 
 #[test]
+fn alias_mappings_are_those_a_scan_for_each_alias_finds() {
+    // The mapping's entries, in order, with each alias's added by looking
+    // through all of them for its target's.
+    fn by_scan(compiler: &Compiler, program: &Program) -> Vec<(String, FunctionId)> {
+        let mut added = Vec::new();
+        for (ns_path, namespace) in &program.namespaces {
+            for (var, value) in &namespace.scope.vars {
+                let Some(target) = artifact_extraction::resolve_alias_target_qualified_name(
+                    program,
+                    &ns_path.to_string(),
+                    value,
+                ) else {
+                    continue;
+                };
+                for (key, id) in &compiler.function_mapping {
+                    if let Some(suffix) = key.strip_prefix(&format!("{target}/")) {
+                        let alias = format!("{}/{}/{}", ns_path, var.sym.name(), suffix);
+                        if !compiler.function_mapping.contains_key(&alias) {
+                            added.push((alias, *id));
+                        }
+                    }
+                }
+            }
+        }
+        let mut mapping = compiler.function_mapping.clone();
+        mapping.extend(added);
+        mapping.into_iter().collect()
+    }
+
+    let mut program = parse_hot(
+        r#"
+            ::app ns
+            ::l ::lib
+            g ::l/f
+            early ::app/later
+            later g
+            g ::lib/f-x
+            f ::lib/f
+            made ::lib/T
+            size ::l/limit
+
+            ::lib ns
+            T type { a: Int }
+            limit 3
+            f fn
+            (a: Int): Int { a },
+            (a: ::lib/T): Int { a.a },
+            (a: ::lib/T, b: ::lib/T): Int { a.a }
+            f-x fn (a: Str): Str { a }
+            fx fn (a, b, c) { a }
+            own f
+        "#,
+    )
+    .expect("parse");
+    let mut compiler = Compiler::new();
+    compiler
+        .compile_program_unchecked(&mut program)
+        .expect("compile");
+    let compiled = compiler.function_mapping.clone();
+    let aliases = |mapping: &indexmap::IndexMap<String, FunctionId>| {
+        let of = |name: &&String| {
+            ["::app/", "::lib/own/"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        };
+        mapping.keys().filter(of).cloned().collect::<Vec<_>>()
+    };
+    assert!(!aliases(&compiled).is_empty());
+
+    compiler.clear_alias_function_mappings(&program);
+    assert!(aliases(&compiler.function_mapping).is_empty());
+    let expected = by_scan(&compiler, &program);
+    compiler.register_alias_function_mappings(&program);
+    let registered: Vec<_> = compiler.function_mapping.clone().into_iter().collect();
+    assert_eq!(registered, expected);
+    assert_eq!(registered, compiled.into_iter().collect::<Vec<_>>());
+    for alias in ["f/1", "f/2", "g/1", "early/1", "later/1"] {
+        assert!(
+            compiler
+                .function_mapping
+                .contains_key(&format!("::app/{alias}")),
+            "{alias}"
+        );
+    }
+}
+
+#[test]
 fn test_auto_generate_mcp_tool_name_uses_underscores() {
     let name = auto_generate_mcp_tool_name("::myapp::tools", "get-weather");
     assert_eq!(name, "myapp_tools_get_weather");

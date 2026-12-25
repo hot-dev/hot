@@ -1297,6 +1297,70 @@ async fn semantic_tokens() {
     client.shutdown().await;
 }
 
+/// A check of what the last one checked does all a check does: a document
+/// that opens gets its diagnostics, a problem that came and went is taken
+/// back, and a rename doesn't wait for another check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_of_unchanged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    write(&root, "hot.hot", HOT_HOT);
+    let main = write(&root, "hot/src/main.hot", MAIN);
+    let util = write(&root, "hot/src/util.hot", UTIL);
+    let (mut client, _) = Client::start_with(
+        &root,
+        json!({"workspace": {"workspaceEdit": {"documentChanges": true}}}),
+    )
+    .await;
+    let since = client.mark();
+    client.open(&main, MAIN).await;
+    let found = client.diagnostics(&main, since, |_| true).await;
+    assert!(found.is_empty(), "{found:?}");
+
+    // Another document opens, and one is saved as it was.
+    let since = client.mark();
+    client.open(&util, UTIL).await;
+    let found = client.diagnostics(&util, since, |_| true).await;
+    assert!(found.is_empty(), "{found:?}");
+    let since = client.mark();
+    client.save(&main).await;
+    client.diagnostics(&main, since, |_| true).await;
+    let renamed = client
+        .request(
+            "textDocument/rename",
+            json!({
+                "textDocument": {"uri": uri(&main)},
+                "position": pos(MAIN, "::util/shout", 8),
+                "newName": "louder",
+            }),
+        )
+        .await;
+    let changes = renamed["documentChanges"].as_array().expect("edits");
+    assert_eq!(changes.len(), 2, "{renamed}");
+
+    // A type error reaches the file that uses the function; undoing the
+    // edit takes it back. So does a syntax error.
+    for (version, broken) in [
+        (2, UTIL.replace("shout fn", "whisper fn")),
+        (4, UTIL.replace("uppercase(s) }", "uppercase((s }")),
+    ] {
+        let parses = broken.contains("whisper");
+        let (shows, hides) = if parses {
+            (&main, &util)
+        } else {
+            (&util, &main)
+        };
+        let since = client.mark();
+        client.change(&util, version, &broken).await;
+        client.diagnostics(shows, since, |d| !d.is_empty()).await;
+        assert!(client.publishes(hides, since).iter().all(Vec::is_empty));
+        let since = client.mark();
+        client.change(&util, version + 1, UTIL).await;
+        client.diagnostics(shows, since, |d| d.is_empty()).await;
+    }
+    client.shutdown().await;
+}
+
 const NEEDS_KEYS: &str = r#"::app::keys ns
 
 read-keys

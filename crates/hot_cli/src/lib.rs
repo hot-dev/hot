@@ -1196,7 +1196,7 @@ async fn async_main(providers: CliProviders) {
             run_standalone_service(
                 "scheduler",
                 &conf,
-                run_scheduler(Env::Production, conf.clone()),
+                run_scheduler(Env::Production, conf.clone(), None),
             )
             .await
         }
@@ -1527,6 +1527,7 @@ async fn async_main(providers: CliProviders) {
                         ("cdn", "CDN packages"),
                         ("git", "Git dependencies"),
                         ("docs", "Documentation"),
+                        ("sqlite", "Migrated test database"),
                     ];
                     let mut total_size: u64 = 0;
 

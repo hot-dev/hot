@@ -1701,7 +1701,7 @@ impl Compiler {
     fn clear_alias_function_mappings(&mut self, program: &crate::lang::ast::Program) {
         use crate::lang::ast::{Ref, Value};
 
-        let alias_prefixes: Vec<String> = program
+        let alias_prefixes: AHashSet<String> = program
             .namespaces
             .iter()
             .flat_map(|(ns_path, namespace)| {
@@ -1715,8 +1715,11 @@ impl Compiler {
             })
             .collect();
 
-        self.function_mapping
-            .retain(|name, _| !alias_prefixes.iter().any(|prefix| name.starts_with(prefix)));
+        self.function_mapping.retain(|name, _| {
+            !name
+                .match_indices('/')
+                .any(|(slash, _)| alias_prefixes.contains(&name[..=slash]))
+        });
     }
 
     /// Internal two-pass compilation method
@@ -2083,9 +2086,8 @@ impl Compiler {
     fn register_alias_function_mappings(&mut self, program: &crate::lang::ast::Program) {
         use crate::lang::ast::Value;
 
-        // Collect first to avoid mutable/immutable borrow conflicts on `self`.
-        let mut new_entries: Vec<(String, FunctionId)> = Vec::new();
-
+        // Each alias and its target, as the prefixes their mapping keys share.
+        let mut aliases: Vec<(String, String)> = Vec::new();
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
             for (var, value) in &namespace.scope.vars {
@@ -2093,6 +2095,8 @@ impl Compiler {
                     continue;
                 }
 
+                // Only a `Value::Fn`/`Value::Lambda` target can be in our
+                // mapping.
                 let Some(target_qualified) =
                     crate::lang::compiler::artifact_extraction::resolve_alias_target_qualified_name(
                         program, &ns_str, value,
@@ -2101,27 +2105,40 @@ impl Compiler {
                     continue;
                 };
 
-                let alias_qualified = format!("{}/{}", ns_str, var.sym.name());
+                aliases.push((
+                    format!("{}/{}/", ns_str, var.sym.name()),
+                    format!("{}/", target_qualified),
+                ));
+            }
+        }
 
-                // Skip if the target couldn't possibly be in our mapping
-                // (defensive — `resolve_alias_target_qualified_name` already
-                // requires the target to be `Value::Fn`/`Value::Lambda`).
-                let target_prefix = format!("{}/", target_qualified);
-                let alias_prefix = format!("{}/", alias_qualified);
+        // Every arity / signature entry each target owns, in mapping order.
+        // Mapping keys look like:
+        //   ::ns/fn/N             (arity-only)
+        //   ::ns/fn/N:T1,T2,...   (typed signature)
+        // Gathered in one pass: a program has thousands of aliases, and each
+        // scanning the mapping for its target is quadratic.
+        let mut target_entries: AHashMap<&str, Vec<(&str, FunctionId)>> = aliases
+            .iter()
+            .map(|(_, target_prefix)| (target_prefix.as_str(), Vec::new()))
+            .collect();
+        for (key, fn_id) in &self.function_mapping {
+            for (slash, _) in key.match_indices('/') {
+                let (prefix, suffix) = key.split_at(slash + 1);
+                if let Some(entries) = target_entries.get_mut(prefix) {
+                    entries.push((suffix, *fn_id));
+                }
+            }
+        }
 
-                // Copy every arity / signature entry the target owns.
-                // Mapping keys look like:
-                //   ::ns/fn/N             (arity-only)
-                //   ::ns/fn/N:T1,T2,...   (typed signature)
-                // We splice the alias prefix in place of the target's so
-                // routing can match either name.
-                for (key, fn_id) in self.function_mapping.iter() {
-                    if let Some(suffix) = key.strip_prefix(&target_prefix) {
-                        let new_key = format!("{}{}", alias_prefix, suffix);
-                        if !self.function_mapping.contains_key(&new_key) {
-                            new_entries.push((new_key, *fn_id));
-                        }
-                    }
+        // Splice the alias prefix in place of the target's so routing can
+        // match either name. Collected first: the entries borrow the mapping.
+        let mut new_entries: Vec<(String, FunctionId)> = Vec::new();
+        for (alias_prefix, target_prefix) in &aliases {
+            for (suffix, fn_id) in &target_entries[target_prefix.as_str()] {
+                let new_key = format!("{}{}", alias_prefix, suffix);
+                if !self.function_mapping.contains_key(&new_key) {
+                    new_entries.push((new_key, *fn_id));
                 }
             }
         }

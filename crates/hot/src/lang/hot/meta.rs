@@ -233,21 +233,11 @@ pub fn get(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
         }
 
         // Fallback to namespace registry lookup (original approach)
-        let mut registry_meta = None;
-        let namespace_registry = &vm.program.namespaces;
-        'registry: for namespace_path in namespace_registry.get_namespace_paths() {
-            if let Some(vars) = namespace_registry.get_variables(&namespace_path) {
-                for var_info in vars {
-                    let local_name = var_info.name.as_str();
-                    if local_name == function_name
-                        || format!("{}/{}", namespace_path, local_name) == function_name
-                    {
-                        registry_meta = Some(var_info.metadata.clone().unwrap_or(Val::Null));
-                        break 'registry;
-                    }
-                }
-            }
-        }
+        let registry_meta = vm
+            .program
+            .namespaces
+            .find_variable(&function_name)
+            .map(|var_info| var_info.metadata.clone().unwrap_or(Val::Null));
         if let Some(metadata) = registry_meta {
             if let Val::Str(json_str) = &metadata
                 && let Ok(parsed_val) = parse_json_to_val(json_str)

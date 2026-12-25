@@ -17,14 +17,17 @@
 //!     `::hot::test::run-tests` entry point.
 
 use super::discover::{
-    DiscoveredUnit, NsMergePolicy, discover_compilation_units, merge_namespace,
-    parse_files_parallel, parse_units_with_cache,
+    DiscoveredUnit, LoadedUnit, Namespaces, NsMergePolicy, SourceText, SourceTexts,
+    declares_anything, discover_compilation_units, load_units, loaded_unit_namespaces,
+    merge_namespace, merge_units, parse_files_parallel, parse_text, parse_units_with_cache,
+    remember_loaded_unit,
 };
 use super::{
     CompilationArtifacts, ContextValidationPolicy, Engine, ExecutionWithArtifacts,
     ExtractedHandlers, PipelineMode,
 };
 use ahash::{AHashMap, AHashSet};
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Editor state for an overlay check
@@ -41,9 +44,16 @@ pub struct SourceOverlays {
 }
 
 impl SourceOverlays {
-    /// The key a discovered or reported path has in `files`.
-    pub fn key(&self, path: &str) -> std::path::PathBuf {
+    /// The key a discovered path has in `files`. Discovery walks from a
+    /// canonical root and follows no links to directories, so only a path
+    /// that is itself a link names another file.
+    fn key(&self, path: &str) -> std::path::PathBuf {
         let path = std::path::Path::new(path);
+        if std::fs::symlink_metadata(path).is_ok_and(|found| !found.file_type().is_symlink())
+            && path.is_absolute()
+        {
+            return path.to_path_buf();
+        }
         std::fs::canonicalize(path).unwrap_or_else(|_| {
             if path.is_absolute() {
                 path.to_path_buf()
@@ -54,16 +64,109 @@ impl SourceOverlays {
             }
         })
     }
+}
 
-    /// The buffer text for `path`, when it is overlaid.
-    pub fn text(&self, path: &str) -> Option<&str> {
-        if self.files.is_empty() {
-            return None;
+/// The files one check covers, each read once: what the check reports, and
+/// the [`fingerprint`](Self::fingerprint) that says whether another check
+/// would report the same, come from the same bytes.
+pub struct CheckSources {
+    units: Vec<DiscoveredUnit>,
+    /// The project's source files (source paths, test paths and the extra
+    /// files), as discovered.
+    project_files: Vec<String>,
+    /// The canonical path of each of `project_files`.
+    canonical_files: Vec<std::path::PathBuf>,
+    texts: SourceTexts,
+    /// Files whose text is an editor's buffer, as discovered.
+    overlaid: AHashSet<String>,
+    /// Files that are links to another file: its path, and the path as
+    /// discovered.
+    links: Vec<(std::path::PathBuf, String)>,
+}
+
+impl CheckSources {
+    /// The canonical paths of the project's source files.
+    pub fn canonical_files(&self) -> &[std::path::PathBuf] {
+        &self.canonical_files
+    }
+
+    /// The text the check has for a file, by its path as discovered or its
+    /// canonical path.
+    pub fn text(&self, path: &std::path::Path) -> Option<&str> {
+        let found = path.to_str().and_then(|path| self.texts.get(path));
+        let linked = || self.links.iter().find(|(target, _)| target == path);
+        let text = found.or_else(|| self.texts.get(&linked()?.1))?;
+        text.as_ref().ok().map(|text| text.content.as_str())
+    }
+
+    /// Identifies the units, their files and every file's text. `None` when
+    /// a file couldn't be read.
+    pub fn fingerprint(&self) -> Option<String> {
+        use crate::lang::cache::unit_cache::CompilationUnit;
+
+        let mut hasher = crate::hasher::HotHasher::new();
+        let mut add = |part: &str| {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        };
+        for DiscoveredUnit { unit, files } in &self.units {
+            let (kind, name) = match unit {
+                CompilationUnit::Package { name, .. } => ("package", name),
+                CompilationUnit::SourcePath { name, .. } => ("source", name),
+            };
+            add(kind);
+            add(name);
+            add(&unit.path().to_string_lossy());
+            add(&files.len().to_string());
+            for file in files {
+                add(file);
+                add(&self.texts.get(file)?.as_ref().ok()?.hash);
+            }
         }
-        self.files
-            .get(std::path::Path::new(path))
-            .or_else(|| self.files.get(&self.key(path)))
-            .map(String::as_str)
+        for (target, file) in &self.links {
+            add(&target.to_string_lossy());
+            add(file);
+        }
+        Some(hasher.finalize())
+    }
+}
+
+/// A recurring schedule a check validated, and the problem it found with it
+/// (its diagnostic's code and message). The next runs of a schedule are
+/// counted from the time of the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedSchedule {
+    cron: String,
+    problem: Option<(&'static str, String)>,
+}
+
+impl CheckedSchedule {
+    fn new(cron: &str, min_interval_secs: i64) -> Self {
+        use crate::db::ScheduleIntervalValidation;
+
+        let problem = crate::db::validate_recurring_schedule_interval(cron, min_interval_secs)
+            .err()
+            .map(|problem| {
+                let code = match problem {
+                    ScheduleIntervalValidation::TooFrequent { .. } => "schedule-policy",
+                    ScheduleIntervalValidation::Unparseable { .. }
+                    | ScheduleIntervalValidation::NoOccurrence { .. } => "invalid-schedule",
+                };
+                (
+                    code,
+                    format!("Schedule policy error: {}", problem.message()),
+                )
+            });
+        Self {
+            cron: cron.to_string(),
+            problem,
+        }
+    }
+
+    /// Whether a check now would find the same.
+    pub fn is_current(&self, conf: &crate::val::Val) -> bool {
+        let policy = crate::db::SchedulePolicy::from_conf(conf);
+        *self == Self::new(&self.cron, policy.min_interval_secs)
     }
 }
 
@@ -82,6 +185,25 @@ pub struct OverlayCheck {
     /// The project's source files (source paths, test paths and the extra
     /// files), as discovered.
     pub project_files: Vec<String>,
+    /// The recurring schedules the check validated.
+    pub schedules: Vec<CheckedSchedule>,
+}
+
+impl OverlayCheck {
+    /// A check that stopped before compiling.
+    fn stopped(
+        diagnostics: crate::lang::errors::CompilerErrors,
+        parse_failed: bool,
+        project_files: Vec<String>,
+    ) -> Self {
+        Self {
+            diagnostics,
+            program: None,
+            parse_failed,
+            project_files,
+            schedules: Vec::new(),
+        }
+    }
 }
 
 impl Engine {
@@ -561,16 +683,19 @@ impl Engine {
         project_name: Option<&str>,
         available_ctx_keys: Option<&AHashSet<String>>,
     ) -> crate::lang::errors::CompilerErrors {
-        Self::check_diagnostics_internal(
+        match Self::read_check_sources(
             src_paths,
             test_paths,
             conf,
             project_name,
-            available_ctx_keys,
             &SourceOverlays::default(),
-            false,
-        )
-        .diagnostics
+        ) {
+            Ok(sources) => {
+                Self::check_diagnostics_internal(&sources, conf, available_ctx_keys, false)
+                    .diagnostics
+            }
+            Err(check) => check.diagnostics,
+        }
     }
 
     /// The diagnostics check (`check_sources_pipeline_diagnostics_with_ctx`)
@@ -585,71 +710,62 @@ impl Engine {
         available_ctx_keys: Option<&AHashSet<String>>,
         overlays: &SourceOverlays,
     ) -> OverlayCheck {
-        Self::check_diagnostics_internal(
-            src_paths,
-            test_paths,
-            conf,
-            project_name,
-            available_ctx_keys,
-            overlays,
-            true,
-        )
+        match Self::read_check_sources(src_paths, test_paths, conf, project_name, overlays) {
+            Ok(sources) => Self::check_read_sources(&sources, conf, available_ctx_keys),
+            Err(check) => check,
+        }
     }
 
-    fn check_diagnostics_internal(
+    /// The second half of
+    /// [`Self::check_sources_pipeline_diagnostics_with_overlays`]: check what
+    /// [`Self::read_check_sources`] read, with the same `conf`.
+    pub fn check_read_sources(
+        sources: &CheckSources,
+        conf: Option<&crate::val::Val>,
+        available_ctx_keys: Option<&AHashSet<String>>,
+    ) -> OverlayCheck {
+        Self::check_diagnostics_internal(sources, conf, available_ctx_keys, true)
+    }
+
+    /// Discover and read what a diagnostics check covers. `Err` is the
+    /// check's result when there is nothing it could check: the project isn't
+    /// defined, or a dependency can't be loaded.
+    #[allow(clippy::result_large_err)]
+    pub fn read_check_sources(
         src_paths: &[String],
         test_paths: &[String],
         conf: Option<&crate::val::Val>,
         project_name: Option<&str>,
-        available_ctx_keys: Option<&AHashSet<String>>,
         overlays: &SourceOverlays,
-        keep_program: bool,
-    ) -> OverlayCheck {
-        use crate::lang::errors::{CompilerError, CompilerErrors};
+    ) -> Result<CheckSources, OverlayCheck> {
+        let failed =
+            |msg: String| OverlayCheck::stopped(Self::pipeline_error(msg), false, Vec::new());
 
-        fn synthesize(message: String) -> CompilerErrors {
-            let mut errs = CompilerErrors::new();
-            errs.add(CompilerError::InvalidFunctionCall {
-                func_name: "<pipeline>".to_string(),
-                message,
-                location: None,
-            });
-            errs
-        }
-        let failed = |diagnostics: CompilerErrors, parse_failed: bool| OverlayCheck {
-            diagnostics,
-            program: None,
-            parse_failed,
-            project_files: Vec::new(),
-        };
-
-        if let Err(msg) = Self::check_selected_project(conf, project_name) {
-            return failed(synthesize(msg), false);
-        }
+        Self::check_selected_project(conf, project_name).map_err(failed)?;
 
         // Phase 1: Discover compilation units
-        let mut units = match discover_compilation_units(conf, project_name, src_paths, test_paths)
-        {
-            Ok(u) => u,
-            Err(msg) => return failed(synthesize(msg), false),
-        };
+        let mut units = discover_compilation_units(conf, project_name, src_paths, test_paths)
+            .map_err(failed)?;
         // Files to check that no source path includes join as one more
         // project unit.
-        let known: AHashSet<std::path::PathBuf> = if overlays.extra_files.is_empty() {
-            AHashSet::new()
-        } else {
-            units
+        let mut keys: AHashMap<String, std::path::PathBuf> = AHashMap::new();
+        for file in units.iter().flat_map(|u| u.files.iter()) {
+            if !keys.contains_key(file) {
+                keys.insert(file.clone(), overlays.key(file));
+            }
+        }
+        let extra: Vec<String> = {
+            let known: AHashSet<&std::path::PathBuf> = keys.values().collect();
+            overlays
+                .extra_files
                 .iter()
-                .flat_map(|u| u.files.iter())
-                .map(|f| overlays.key(f))
+                .filter(|f| !known.contains(&overlays.key(&f.to_string_lossy())))
+                .map(|f| f.to_string_lossy().to_string())
                 .collect()
         };
-        let extra: Vec<String> = overlays
-            .extra_files
-            .iter()
-            .filter(|f| !known.contains(&overlays.key(&f.to_string_lossy())))
-            .map(|f| f.to_string_lossy().to_string())
-            .collect();
+        for file in &extra {
+            keys.insert(file.clone(), overlays.key(file));
+        }
         if let Some(first) = extra.first() {
             let dir = std::path::Path::new(first)
                 .parent()
@@ -673,16 +789,65 @@ impl Engine {
             })
             .flat_map(|u| u.files.iter().cloned())
             .collect();
+        let canonical_files = project_files
+            .iter()
+            .filter_map(|file| keys.get(file).cloned())
+            .collect();
+
+        // Read every file, an overlaid one from its buffer.
+        let buffer = |file: &String| {
+            overlays
+                .files
+                .get(std::path::Path::new(file))
+                .or_else(|| overlays.files.get(keys.get(file)?))
+        };
+        let overlaid = keys
+            .keys()
+            .filter(|file| buffer(file).is_some())
+            .cloned()
+            .collect();
+        let texts: Vec<_> = keys
+            .par_iter()
+            .map(|(file, _)| {
+                let text = match buffer(file) {
+                    Some(text) => Ok(SourceText::new(text.clone())),
+                    None => SourceText::read(file).map_err(|e| e.to_string()),
+                };
+                (file.clone(), text)
+            })
+            .collect();
+        let mut links: Vec<(std::path::PathBuf, String)> = keys
+            .into_iter()
+            .filter(|(file, key)| std::path::Path::new(file) != key)
+            .map(|(file, key)| (key, file))
+            .collect();
+        links.sort();
+        Ok(CheckSources {
+            units,
+            project_files,
+            canonical_files,
+            texts: texts.into_iter().collect(),
+            overlaid,
+            links,
+        })
+    }
+
+    fn check_diagnostics_internal(
+        check_sources: &CheckSources,
+        conf: Option<&crate::val::Val>,
+        available_ctx_keys: Option<&AHashSet<String>>,
+        keep_program: bool,
+    ) -> OverlayCheck {
+        use crate::lang::errors::CompilerErrors;
+
+        let units = &check_sources.units;
+        let project_files = check_sources.project_files.clone();
 
         // Phase 2: Parse units (cached), reading overlaid files from their
         // buffers. A parse failure comes back as located errors per file.
-        let (namespaces, sources) = match Self::parse_units_for_check(&units, overlays) {
+        let (namespaces, sources) = match Self::parse_units_for_check(check_sources) {
             Ok(parsed) => parsed,
-            Err(errors) => {
-                let mut check = failed(errors, true);
-                check.project_files = project_files;
-                return check;
-            }
+            Err(errors) => return OverlayCheck::stopped(errors, true, project_files),
         };
 
         // Phase 1.5: Resolve variable references
@@ -703,7 +868,7 @@ impl Engine {
         // Capture non-fatal warnings (deprecated-API usage), scoped to
         // project-owned files so dependency/stdlib code never adds noise.
         let scoped_warnings = {
-            let project_files = Self::project_source_files(&units);
+            let project_files = Self::project_source_files(units);
             Self::scope_warnings_to_project(compiler.take_diagnostics(), &project_files)
         };
         // The same handler, schedule, schedule-policy and box-size
@@ -711,6 +876,7 @@ impl Engine {
         // collected as located diagnostics.
         // Unlike the text check, which stops at the first failing step,
         // report every validation that can run.
+        let mut schedules = Vec::new();
         let compile_result = compile_result.and_then(|()| {
             let mut found = CompilerErrors::new();
             let mut take = |result: Result<(), CompilerErrors>| {
@@ -721,9 +887,10 @@ impl Engine {
             };
             take(compiler.extract_event_handlers(&combined_program));
             take(compiler.extract_scheduled_functions(&combined_program));
-            found
-                .errors
-                .extend(Self::schedule_policy_errors(&compiler, &combined_program, conf).errors);
+            let schedule_errors;
+            (schedules, schedule_errors) =
+                Self::schedule_policy_errors(&compiler, &combined_program, conf);
+            found.errors.extend(schedule_errors.errors);
             let call_graph = crate::lang::compiler::call_graph::CallGraph::build(&combined_program);
             let box_requirements = call_graph.resolve_user_box_requirements(&combined_program);
             found
@@ -740,29 +907,8 @@ impl Engine {
             Err(mut errors) => {
                 // Make sure source content is attached so diagnostics can
                 // render rich messages via ariadne in `to_diagnostics()`.
-                // `sources` only contains freshly-parsed (cache-miss) and
-                // overlaid files, so on subsequent runs cached source files
-                // won't be in the cache. Lazy-load any file referenced by an
-                // error location that isn't already cached.
                 for (path, content) in &sources {
                     errors.add_source(path.clone(), content.clone());
-                }
-                let referenced_paths: AHashSet<String> = errors
-                    .errors
-                    .iter()
-                    .filter_map(|e| {
-                        e.location()
-                            .and_then(|l| l.file.as_ref())
-                            .map(|f| f.display().to_string())
-                    })
-                    .collect();
-                for path in referenced_paths {
-                    if errors.source_cache.contains_key(&path) {
-                        continue;
-                    }
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        errors.add_source(path, content);
-                    }
                 }
                 errors
             }
@@ -794,11 +940,19 @@ impl Engine {
         for (path, content) in scoped_warnings.source_cache {
             errors.add_source(path, content);
         }
-        // Warnings render from the cache too; an overlaid file must render
-        // from its buffer, not from disk.
-        for (path, content) in &sources {
-            if overlays.text(path).is_some() {
-                errors.add_source(path.clone(), content.clone());
+        // `sources` only contains freshly parsed files, so attach any other
+        // file an error or a warning points into: as the check read it, an
+        // overlaid file from its buffer, not from disk.
+        let referenced: AHashSet<String> = errors
+            .errors
+            .iter()
+            .chain(&errors.warnings)
+            .filter_map(|e| Some(e.location()?.file.as_ref()?.display().to_string()))
+            .collect();
+        for path in referenced {
+            if let Some(text) = check_sources.text(std::path::Path::new(&path)) {
+                let text = text.to_string();
+                errors.add_source(path, text);
             }
         }
 
@@ -807,6 +961,7 @@ impl Engine {
             program,
             parse_failed: false,
             project_files,
+            schedules,
         }
     }
 
@@ -816,143 +971,268 @@ impl Engine {
     /// every file parsed fresh, or the located parse errors.
     #[allow(clippy::type_complexity)]
     fn parse_units_for_check(
-        units: &[DiscoveredUnit],
-        overlays: &SourceOverlays,
-    ) -> Result<
-        (
-            indexmap::IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>,
-            Vec<(String, String)>,
-        ),
-        crate::lang::errors::CompilerErrors,
-    > {
-        let overlaid = |unit: &DiscoveredUnit| {
-            !overlays.files.is_empty() && unit.files.iter().any(|f| overlays.text(f).is_some())
+        sources: &CheckSources,
+    ) -> Result<(Namespaces, Vec<(String, String)>), crate::lang::errors::CompilerErrors> {
+        let CheckSources { units, texts, .. } = sources;
+        let is_overlaid =
+            |unit: &DiscoveredUnit| unit.files.iter().any(|f| sources.overlaid.contains(f));
+        let load = |units: &[DiscoveredUnit]| -> Result<Vec<LoadedUnit>, String> {
+            let loaded = load_units(units, texts, false);
+            for (discovered, loaded) in units.iter().zip(&loaded) {
+                if let Ok(loaded) = loaded {
+                    remember_loaded_unit(discovered, loaded);
+                }
+            }
+            loaded.into_iter().collect()
         };
-        if !units.iter().any(overlaid) {
-            return match parse_units_with_cache(units, false) {
-                Ok((namespaces, parsed_files)) => Ok((
-                    namespaces,
-                    parsed_files
-                        .into_iter()
-                        .map(|parsed| (parsed.path, parsed.content))
-                        .collect(),
-                )),
-                Err(msg) => Err(Self::located_parse_errors(units, overlays, msg)),
+        let fresh = |parsed: super::discover::ParsedFile| (parsed.path, parsed.content);
+        if !units.iter().any(is_overlaid) {
+            return match load(units).and_then(merge_units) {
+                Ok((namespaces, parsed_files)) => {
+                    Ok((namespaces, parsed_files.into_iter().map(fresh).collect()))
+                }
+                Err(msg) => Err(Self::located_parse_errors(units, texts, msg)),
             };
         }
+        if let Some(errors) = Self::overlay_parse_errors(sources, is_overlaid, load) {
+            return Err(errors);
+        }
 
-        let merge_failure = |msg: String| {
-            let mut errors = crate::lang::errors::CompilerErrors::new();
-            errors.add(crate::lang::errors::CompilerError::InvalidFunctionCall {
-                func_name: "<pipeline>".to_string(),
-                message: msg,
-                location: None,
-            });
-            errors
-        };
-        let mut namespaces = indexmap::IndexMap::new();
-        let mut sources = Vec::new();
+        /// A unit from the unit cache, or the files of one with an overlay.
+        enum Part<'a> {
+            Unit(Result<Vec<LoadedUnit>, String>),
+            Files(
+                Vec<(
+                    &'a String,
+                    Result<Arc<Namespaces>, crate::lang::parser::ParseError>,
+                )>,
+            ),
+        }
+        let parts: Vec<Part> = units
+            .par_iter()
+            .map(|unit| {
+                if is_overlaid(unit) {
+                    Part::Files(Self::parse_unit_files(unit, texts))
+                } else {
+                    Part::Unit(load(std::slice::from_ref(unit)))
+                }
+            })
+            .collect();
+
+        let mut namespaces = Namespaces::new();
+        let mut parsed_now = Vec::new();
         let mut parse_errors = crate::lang::errors::CompilerErrors::new();
-        for unit in units {
-            if !overlaid(unit) {
-                match parse_units_with_cache(std::slice::from_ref(unit), false) {
-                    Ok((unit_namespaces, parsed_files)) => {
-                        for (ns_path, namespace) in unit_namespaces {
+        for (unit, part) in units.iter().zip(parts) {
+            match part {
+                Part::Unit(Ok(loaded)) => {
+                    for unit in loaded {
+                        for (ns_path, namespace) in unit.namespaces {
                             merge_namespace(
                                 &mut namespaces,
                                 ns_path,
                                 namespace,
                                 NsMergePolicy::Strict,
                             )
-                            .map_err(merge_failure)?;
+                            .map_err(Self::pipeline_error)?;
                         }
-                        sources.extend(
-                            parsed_files
-                                .into_iter()
-                                .map(|parsed| (parsed.path, parsed.content)),
-                        );
-                    }
-                    Err(msg) => {
-                        let unit_errors =
-                            Self::located_parse_errors(std::slice::from_ref(unit), overlays, msg);
-                        parse_errors.errors.extend(unit_errors.errors);
-                        parse_errors.source_cache.extend(unit_errors.source_cache);
+                        parsed_now.extend(unit.parsed_files.into_iter().map(fresh));
                     }
                 }
-                continue;
-            }
-
-            for file in &unit.files {
-                let content = match overlays.text(file) {
-                    Some(text) => text.to_string(),
-                    None => match std::fs::read_to_string(file) {
-                        Ok(content) => content,
-                        Err(_) => continue,
-                    },
-                };
-                match crate::lang::parser::parse_hot_file(&content, file) {
-                    Ok(program) => {
-                        for (ns_path, namespace) in program.namespaces {
-                            merge_namespace(
-                                &mut namespaces,
-                                ns_path,
-                                namespace,
-                                NsMergePolicy::Strict,
-                            )
-                            .map_err(merge_failure)?;
+                Part::Unit(Err(msg)) => {
+                    let unit_errors =
+                        Self::located_parse_errors(std::slice::from_ref(unit), texts, msg);
+                    parse_errors.errors.extend(unit_errors.errors);
+                    parse_errors.source_cache.extend(unit_errors.source_cache);
+                }
+                Part::Files(files) => {
+                    for (file, parsed) in files {
+                        match parsed {
+                            Ok(parsed) => {
+                                for (ns_path, namespace) in parsed.iter() {
+                                    merge_namespace(
+                                        &mut namespaces,
+                                        ns_path.clone(),
+                                        namespace.clone(),
+                                        NsMergePolicy::Strict,
+                                    )
+                                    .map_err(Self::pipeline_error)?;
+                                }
+                            }
+                            Err(parse_err) => {
+                                Self::add_parse_error(&mut parse_errors, file, texts, &parse_err)
+                            }
+                        }
+                        if let Some(Ok(text)) = texts.get(file) {
+                            parsed_now.push((file.clone(), text.content.clone()));
                         }
                     }
-                    Err(parse_err) => {
-                        parse_errors.add_source(file.clone(), content.clone());
-                        parse_errors.add(Self::parse_error_to_compiler_error(&parse_err, file));
-                    }
                 }
-                sources.push((file.clone(), content));
             }
         }
         if !parse_errors.is_empty() {
             return Err(parse_errors);
         }
-        Ok((namespaces, sources))
+        Ok((namespaces, parsed_now))
     }
 
-    /// Re-parse each file directly to recover structured per-file errors
-    /// with line/column information. Slower than the cached pipeline but
-    /// only runs on the failure path. Falls back to `fallback` (unlocated)
-    /// when no file fails to parse, as when two files define the same name.
+    /// Parse a unit's files, in order. One that couldn't be read is left out.
+    #[allow(clippy::type_complexity)]
+    fn parse_unit_files<'a>(
+        unit: &'a DiscoveredUnit,
+        texts: &SourceTexts,
+    ) -> Vec<(
+        &'a String,
+        Result<Arc<Namespaces>, crate::lang::parser::ParseError>,
+    )> {
+        unit.files
+            .par_iter()
+            .filter_map(|file| {
+                let text = texts.get(file)?.as_ref().ok()?;
+                Some((file, parse_text(file, text)))
+            })
+            .collect()
+    }
+
+    /// What [`Self::parse_units_for_check`] reports when a buffer has a
+    /// syntax error, as most do between keystrokes, without decoding the
+    /// units that parse. `None` when no buffer has one, or a unit's state
+    /// isn't known yet.
+    fn overlay_parse_errors(
+        sources: &CheckSources,
+        is_overlaid: impl Fn(&DiscoveredUnit) -> bool,
+        load: impl Fn(&[DiscoveredUnit]) -> Result<Vec<LoadedUnit>, String>,
+    ) -> Option<crate::lang::errors::CompilerErrors> {
+        use crate::lang::ast::NsPath;
+
+        let CheckSources { units, texts, .. } = sources;
+        let broken = sources.overlaid.par_iter().any(
+            |file| matches!(texts.get(file), Some(Ok(text)) if parse_text(file, text).is_err()),
+        );
+        if !broken {
+            return None;
+        }
+
+        enum Part<'a> {
+            Unit(&'a DiscoveredUnit, Arc<[NsPath]>),
+            File(
+                &'a String,
+                Result<Arc<Namespaces>, crate::lang::parser::ParseError>,
+            ),
+        }
+        let mut parts = Vec::new();
+        for unit in units {
+            if is_overlaid(unit) {
+                let files = Self::parse_unit_files(unit, texts);
+                parts.extend(
+                    files
+                        .into_iter()
+                        .map(|(file, parsed)| Part::File(file, parsed)),
+                );
+            } else {
+                parts.push(Part::Unit(unit, loaded_unit_namespaces(unit, texts)?));
+            }
+        }
+
+        // Conflicting definitions are reported instead of parse errors. Only
+        // a namespace that more than one part declares something in can have
+        // them.
+        let mut declared: AHashMap<&NsPath, usize> = AHashMap::new();
+        for part in &parts {
+            match part {
+                Part::Unit(_, names) => names
+                    .iter()
+                    .for_each(|ns| *declared.entry(ns).or_default() += 1),
+                Part::File(_, Ok(parsed)) => parsed
+                    .iter()
+                    .filter(|(_, namespace)| declares_anything(namespace))
+                    .for_each(|(ns, _)| *declared.entry(ns).or_default() += 1),
+                Part::File(_, Err(_)) => {}
+            }
+        }
+        let shared = |ns: &NsPath| declared.get(ns).is_some_and(|parts| *parts > 1);
+        let mut merged = Namespaces::new();
+        for part in &parts {
+            let loaded;
+            let namespaces: Vec<(&NsPath, &crate::lang::ast::Namespace)> = match part {
+                Part::Unit(unit, names) if names.iter().any(shared) => {
+                    loaded = load(std::slice::from_ref(*unit)).ok()?;
+                    loaded.iter().flat_map(|unit| &unit.namespaces).collect()
+                }
+                Part::File(_, Ok(parsed)) => parsed.iter().collect(),
+                Part::Unit(..) | Part::File(_, Err(_)) => continue,
+            };
+            for (ns_path, namespace) in namespaces.into_iter().filter(|(ns, _)| shared(ns)) {
+                if let Err(msg) = merge_namespace(
+                    &mut merged,
+                    ns_path.clone(),
+                    namespace.clone(),
+                    NsMergePolicy::Strict,
+                ) {
+                    return Some(Self::pipeline_error(msg));
+                }
+            }
+        }
+
+        let mut errors = crate::lang::errors::CompilerErrors::new();
+        for part in &parts {
+            if let Part::File(file, Err(parse_err)) = part {
+                Self::add_parse_error(&mut errors, file, texts, parse_err);
+            }
+        }
+        Some(errors)
+    }
+
+    /// An error of the whole check, with no location.
+    fn pipeline_error(message: String) -> crate::lang::errors::CompilerErrors {
+        let mut errors = crate::lang::errors::CompilerErrors::new();
+        errors.add(crate::lang::errors::CompilerError::InvalidFunctionCall {
+            func_name: "<pipeline>".to_string(),
+            message,
+            location: None,
+        });
+        errors
+    }
+
+    /// Parse each file directly to recover structured per-file errors with
+    /// line/column information. Only runs on the failure path, and skips the
+    /// units that loaded from these files before. Falls back to `fallback`
+    /// (unlocated) when no file fails to parse, as when two files define the
+    /// same name.
     fn located_parse_errors(
         units: &[DiscoveredUnit],
-        overlays: &SourceOverlays,
+        texts: &SourceTexts,
         fallback: String,
     ) -> crate::lang::errors::CompilerErrors {
-        use crate::lang::errors::{CompilerError, CompilerErrors};
-
-        let mut errs = CompilerErrors::new();
+        let mut errs = crate::lang::errors::CompilerErrors::new();
         for unit in units {
-            for file_path in &unit.files {
-                let content = match overlays.text(file_path) {
-                    Some(text) => text.to_string(),
-                    None => match std::fs::read_to_string(file_path) {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    },
-                };
-                if let Err(parse_err) = crate::lang::parser::parse_hot_file(&content, file_path) {
-                    errs.add_source(file_path.clone(), content.clone());
-                    errs.add(Self::parse_error_to_compiler_error(&parse_err, file_path));
+            if loaded_unit_namespaces(unit, texts).is_some() {
+                continue;
+            }
+            for (file_path, parsed) in Self::parse_unit_files(unit, texts) {
+                if let Err(parse_err) = parsed {
+                    Self::add_parse_error(&mut errs, file_path, texts, &parse_err);
                 }
             }
         }
         if errs.is_empty() {
             // Couldn't pin down a specific file — fall back to the
             // pre-formatted aggregate string.
-            errs.add(CompilerError::InvalidFunctionCall {
-                func_name: "<pipeline>".to_string(),
-                message: fallback,
-                location: None,
-            });
+            return Self::pipeline_error(fallback);
         }
         errs
+    }
+
+    /// Add a file's parse error, with its text to render it from.
+    fn add_parse_error(
+        errors: &mut crate::lang::errors::CompilerErrors,
+        file: &str,
+        texts: &SourceTexts,
+        parse_err: &crate::lang::parser::ParseError,
+    ) {
+        if let Some(Ok(text)) = texts.get(file) {
+            errors.add_source(file.to_string(), text.content.clone());
+        }
+        errors.add(Self::parse_error_to_compiler_error(parse_err, file));
     }
 
     /// A parse error as a located diagnostic. Uses the raw message: the
@@ -1123,18 +1403,18 @@ impl Engine {
     /// normalized. Each points at the scheduled function. Expects
     /// `extract_scheduled_functions` to have run; schedules it already
     /// rejects are skipped. The text check and the diagnostics check both
-    /// report these.
+    /// report these. Also returns every schedule it validated.
     fn schedule_policy_errors(
         compiler: &crate::lang::Compiler,
         program: &crate::lang::ast::Program,
         conf: Option<&crate::val::Val>,
-    ) -> crate::lang::errors::CompilerErrors {
-        use crate::db::ScheduleIntervalValidation;
+    ) -> (Vec<CheckedSchedule>, crate::lang::errors::CompilerErrors) {
         use crate::lang::errors::{CompilerError, CompilerErrors};
 
+        let mut schedules = Vec::new();
         let mut errors = CompilerErrors::new();
         let Some(conf) = conf else {
-            return errors;
+            return (schedules, errors);
         };
         let policy = crate::db::SchedulePolicy::from_conf(conf);
         for (cron_expression, functions) in compiler.get_scheduled_functions() {
@@ -1143,18 +1423,11 @@ impl Engine {
             if crate::db::normalize_recurring_schedule_expression(cron_expression).is_err() {
                 continue;
             }
-            let Err(problem) = crate::db::validate_recurring_schedule_interval(
-                cron_expression,
-                policy.min_interval_secs,
-            ) else {
+            let schedule = CheckedSchedule::new(cron_expression, policy.min_interval_secs);
+            schedules.push(schedule.clone());
+            let Some((code, message)) = schedule.problem else {
                 continue;
             };
-            let code = match problem {
-                ScheduleIntervalValidation::TooFrequent { .. } => "schedule-policy",
-                ScheduleIntervalValidation::Unparseable { .. }
-                | ScheduleIntervalValidation::NoOccurrence { .. } => "invalid-schedule",
-            };
-            let message = format!("Schedule policy error: {}", problem.message());
             for function in functions {
                 let Some(crate::val::Val::Str(fqn)) = function.scheduled_function.get("fn") else {
                     continue;
@@ -1168,7 +1441,7 @@ impl Engine {
                 });
             }
         }
-        errors
+        (schedules, errors)
     }
 
     /// `meta {box: {min-size: ...}}` values that name no known size, each
@@ -1234,7 +1507,7 @@ impl Engine {
             let formatted = e.format_error(color);
             return Err(String::from("Scheduled function validation errors:\n") + &formatted);
         }
-        let schedule_errors = Self::schedule_policy_errors(compiler, combined_program, conf);
+        let (_, schedule_errors) = Self::schedule_policy_errors(compiler, combined_program, conf);
         if !schedule_errors.is_empty() {
             return Err(schedule_errors.format_error(color));
         }
@@ -1401,7 +1674,7 @@ impl Engine {
         // input's) run last, so the run's result is their last value.
         let mut run_namespaces: Vec<String> = Vec::new();
         for parsed in &extra_parsed_files {
-            for (ns_path, namespace) in &parsed.namespaces {
+            for (ns_path, namespace) in parsed.namespaces.iter() {
                 run_namespaces.push(ns_path.to_string());
                 tracing::debug!(
                     "  Found namespace '{}' with {} variables (from target file)",
@@ -2167,7 +2440,7 @@ impl Engine {
             for parsed in &bundle_parsed {
                 super::discover::merge_program_namespaces_strict(
                     &mut namespaces,
-                    parsed.namespaces.clone(),
+                    (*parsed.namespaces).clone(),
                 )?;
             }
             parsed_files.extend(bundle_parsed);
@@ -3248,6 +3521,279 @@ fn (): Str { "unused" }
                 .is_some_and(|f| f.ends_with("lib.hot")),
             "{diagnostics:?}"
         );
+    }
+
+    /// What a check of `root`'s `src` and `test` with `buffers` open covers.
+    fn read_project(root: &std::path::Path, buffers: &[(&str, &str)]) -> CheckSources {
+        let paths = |name: &str| vec![root.join(name).to_string_lossy().to_string()];
+        let mut overlays = SourceOverlays::default();
+        for (file, text) in buffers {
+            let path = root.join(file);
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            overlays.files.insert(path.clone(), text.to_string());
+            overlays.extra_files.push(path);
+        }
+        let conf = crate::val::Val::map_empty();
+        match Engine::read_check_sources(
+            &paths("src"),
+            &paths("test"),
+            Some(&conf),
+            None,
+            &overlays,
+        ) {
+            Ok(sources) => sources,
+            Err(check) => panic!("{:?}", check.diagnostics.errors),
+        }
+    }
+
+    /// The errors a check stops at before it compiles, each as its file name
+    /// (when it has one) and message.
+    fn stopping_errors(sources: &CheckSources) -> Vec<String> {
+        let Err(errors) = Engine::parse_units_for_check(sources) else {
+            return Vec::new();
+        };
+        let rendered = errors.to_diagnostics();
+        rendered
+            .iter()
+            .map(|d| {
+                let file = d.file.as_deref().map(std::path::Path::new);
+                let name = file
+                    .and_then(|f| f.file_name())
+                    .map(|n| n.to_string_lossy());
+                format!("{} {}", name.unwrap_or_default(), d.message)
+            })
+            .collect()
+    }
+
+    /// A buffer with a syntax error is reported without loading the units
+    /// that were seen to parse. The errors, their order, and the precedence
+    /// of conflicting definitions are those of the check that loads them:
+    /// the first one in a process does, and the next ones don't.
+    #[test]
+    fn a_broken_buffer_reports_what_a_full_load_reports() {
+        const BROKEN: &str = "::broken ns\n\nf fn (): Int { (\n";
+        let files = [
+            ("src/a.hot", "::shared ns\n\na fn (): Int { 1 }\n"),
+            ("src/b.hot", "::shared ns\n\nb fn (): Int { 2 }\n"),
+            ("src/c.hot", "::c ns\n\nc fn (): Int { 3 }\n"),
+            ("test/d.hot", "::shared::test ns\n\nd fn (): Int { 4 }\n"),
+        ];
+        // Changes on disk, the buffers, and what the errors say, in order.
+        type Texts<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(Texts, Texts, &[&str]); 11] = [
+            (&[], &[("src/c.hot", BROKEN)], &["c.hot"]),
+            // Two broken buffers, in the order of the files.
+            (
+                &[],
+                &[("src/c.hot", BROKEN), ("src/a.hot", BROKEN)],
+                &["a.hot", "c.hot"],
+            ),
+            // A broken file in the same unit, and one in another unit.
+            (
+                &[("src/b.hot", BROKEN)],
+                &[("src/c.hot", BROKEN)],
+                &["b.hot", "c.hot"],
+            ),
+            (
+                &[("test/d.hot", BROKEN)],
+                &[("src/c.hot", BROKEN)],
+                &["c.hot", "d.hot"],
+            ),
+            // A definition two other files make: in one unit, in two, and
+            // with a buffer.
+            (
+                &[("src/b.hot", files[0].1)],
+                &[("src/c.hot", BROKEN)],
+                &["Duplicate definition of 'a'"],
+            ),
+            (
+                &[("test/d.hot", files[0].1)],
+                &[("src/c.hot", BROKEN)],
+                &["Duplicate definition of 'a'"],
+            ),
+            (
+                &[],
+                &[("src/c.hot", BROKEN), ("test/d.hot", files[1].1)],
+                &["Duplicate definition of 'b'"],
+            ),
+            // A namespace of two units with no conflict.
+            (
+                &[("test/d.hot", "::shared ns\n\nd fn (): Int { 4 }\n")],
+                &[("src/c.hot", BROKEN)],
+                &["c.hot"],
+            ),
+            // Scripts, which share the namespace that every file has.
+            (
+                &[("src/b.hot", "a 1\n"), ("test/d.hot", "a 2\n")],
+                &[("src/c.hot", BROKEN)],
+                &["Duplicate definition of 'a' in namespace '::'"],
+            ),
+            (
+                &[("src/b.hot", "a 1\n"), ("test/d.hot", "d 2\n")],
+                &[("src/c.hot", BROKEN)],
+                &["c.hot"],
+            ),
+            // A file outside the source paths.
+            (
+                &[],
+                &[("other.hot", BROKEN), ("src/c.hot", BROKEN)],
+                &["c.hot", "other.hot"],
+            ),
+        ];
+        for (changes, buffers, expected) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            for (file, text) in files.iter().chain(changes) {
+                write_file(temp.path().join(file), text);
+            }
+            let sources = read_project(temp.path(), buffers);
+            let first = stopping_errors(&sources);
+            assert_eq!(first.len(), expected.len(), "{buffers:?}: {first:?}");
+            for (error, expected) in first.iter().zip(expected) {
+                assert!(error.contains(expected), "{buffers:?}: {first:?}");
+            }
+            assert_eq!(stopping_errors(&sources), first, "{buffers:?}");
+        }
+    }
+
+    /// What the check above must not do for a keystroke: load a unit that
+    /// has no part in the errors.
+    #[test]
+    fn a_broken_buffer_loads_no_unit_that_parses() {
+        let temp = tempfile::tempdir().unwrap();
+        write_file(temp.path().join("src/a.hot"), "::a ns\n\na 1\n");
+        write_file(temp.path().join("src/b.hot"), "::b ns\n\nb 2\n");
+        write_file(temp.path().join("test/t.hot"), "::t ns\n\nt 3\n");
+        let sources = read_project(temp.path(), &[("src/a.hot", "::a ns\n\na (\n")]);
+        assert_eq!(stopping_errors(&sources).len(), 1);
+
+        let loaded = std::sync::atomic::AtomicUsize::new(0);
+        let errors = Engine::overlay_parse_errors(
+            &sources,
+            |unit| unit.files.iter().any(|f| sources.overlaid.contains(f)),
+            |units| {
+                loaded.fetch_add(units.len(), std::sync::atomic::Ordering::SeqCst);
+                load_units(units, &sources.texts, false)
+                    .into_iter()
+                    .collect()
+            },
+        );
+        assert_eq!(errors.expect("a broken buffer").errors.len(), 1);
+        assert_eq!(loaded.into_inner(), 0);
+    }
+
+    /// Without a buffer that differs from disk, parse errors are reported
+    /// and conflicting definitions only when there are none.
+    #[test]
+    fn a_broken_file_on_disk_is_reported_every_time() {
+        let temp = tempfile::tempdir().unwrap();
+        write_file(temp.path().join("src/a.hot"), "::x ns\n\na 1\n");
+        write_file(temp.path().join("src/b.hot"), "::x ns\n\na 2\n");
+        write_file(temp.path().join("test/t.hot"), "::t ns\n\nt (\n");
+        let sources = read_project(temp.path(), &[]);
+        for _ in 0..2 {
+            let errors = stopping_errors(&sources);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].starts_with("t.hot"), "{errors:?}");
+        }
+        write_file(temp.path().join("test/t.hot"), "::t ns\n\nt 3\n");
+        let sources = read_project(temp.path(), &[]);
+        for _ in 0..2 {
+            let errors = stopping_errors(&sources);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("Duplicate definition"), "{errors:?}");
+        }
+    }
+
+    /// The fingerprint stays when a buffer is saved or opened, and changes
+    /// with every file, name and text the check reads.
+    #[test]
+    fn a_fingerprint_covers_every_file_a_check_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let fingerprint = |buffers: &[(&str, &str)]| {
+            let sources = read_project(root, buffers);
+            sources.fingerprint().expect("every file is readable")
+        };
+        write_file(root.join("src/a.hot"), "::a ns\n\na 1\n");
+        write_file(root.join("src/b.hot"), "::b ns\n\nb 1\n");
+        let base = fingerprint(&[]);
+        let mut seen = vec![base.clone()];
+        assert_eq!(fingerprint(&[("src/a.hot", "::a ns\n\na 1\n")]), base);
+        let mut changed = |buffers: &[(&str, &str)]| {
+            let next = fingerprint(buffers);
+            assert!(!seen.contains(&next), "{buffers:?}");
+            seen.push(next.clone());
+            next
+        };
+
+        // Unsaved, then saved with the same size and time.
+        let edited = changed(&[("src/a.hot", "::a ns\n\na 2\n")]);
+        let time = std::fs::metadata(root.join("src/a.hot"))
+            .and_then(|m| m.modified())
+            .unwrap();
+        write_file(root.join("src/a.hot"), "::a ns\n\na 2\n");
+        crate::lang::cache::set_mtime(root.join("src/a.hot"), time).unwrap();
+        assert_eq!(fingerprint(&[]), edited);
+
+        // Text that moves from one file to the next, a new file, another
+        // name for it, one outside the source paths.
+        changed(&[
+            ("src/a.hot", "::b ns\n\nb 1\n"),
+            ("src/b.hot", "::a ns\n\na 2\n"),
+        ]);
+        write_file(root.join("src/c.hot"), "::c ns\n\nc 1\n");
+        changed(&[]);
+        std::fs::rename(root.join("src/c.hot"), root.join("src/d.hot")).unwrap();
+        changed(&[]);
+        std::fs::rename(root.join("src/d.hot"), root.join("test.hot")).unwrap();
+        assert_eq!(fingerprint(&[]), edited);
+        changed(&[("test.hot", "::c ns\n\nc 1\n")]);
+
+        // An ignore file takes a file out of the project.
+        write_file(root.join("src/.hotignore"), "b.hot\n");
+        changed(&[]);
+        std::fs::remove_file(root.join("src/.hotignore")).unwrap();
+        assert_eq!(fingerprint(&[]), edited);
+
+        // A link: to another file with the same text.
+        #[cfg(unix)]
+        {
+            write_file(root.join("one.hot"), "::l ns\n\nl 1\n");
+            write_file(root.join("two.hot"), "::l ns\n\nl 1\n");
+            let link = root.join("src/l.hot");
+            std::os::unix::fs::symlink(root.join("one.hot"), &link).unwrap();
+            changed(&[]);
+            // A buffer for the file it links to is the link's text.
+            let sources = read_project(root, &[("one.hot", "::l ns\n\nl 2\n")]);
+            let target = std::fs::canonicalize(root.join("one.hot")).unwrap();
+            assert_eq!(sources.text(&target), Some("::l ns\n\nl 2\n"));
+            assert_eq!(sources.project_files.len(), 3);
+            assert!(sources.canonical_files().contains(&target));
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(root.join("two.hot"), &link).unwrap();
+            changed(&[]);
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // A file that can't be read has no fingerprint.
+        std::fs::write(root.join("src/b.hot"), [0xff, 0xfe]).unwrap();
+        assert_eq!(read_project(root, &[]).fingerprint(), None);
+    }
+
+    /// The next runs of a schedule are counted from now, so a check that
+    /// validated one holds for as long as they come out the same.
+    #[test]
+    fn a_checked_schedule_is_current_until_its_problem_changes() {
+        let conf = |min: i64| crate::val::val!({"schedule": {"min-interval-seconds": min}});
+        let hourly = CheckedSchedule::new("0 * * * *", 60);
+        assert_eq!(hourly.problem, None);
+        assert!(hourly.is_current(&conf(60)));
+        assert!(!hourly.is_current(&conf(7200)));
+        let mut past = CheckedSchedule::new("0 0 30 2 *", 60);
+        assert_eq!(past.problem.as_ref().unwrap().0, "invalid-schedule");
+        assert!(past.is_current(&conf(60)));
+        past.problem = None;
+        assert!(!past.is_current(&conf(60)));
     }
 
     /// A source dir with one function, `::timed/job`, declared on line 3

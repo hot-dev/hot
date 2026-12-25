@@ -13,7 +13,7 @@ use crate::cli::GlobalOptions;
 use crate::command::api::run_api_with_stream_pubsub;
 use crate::command::app::run_app;
 use crate::command::deploy::setup_live_build_for_dev;
-use crate::command::scheduler::run_scheduler;
+use crate::command::scheduler::{run_scheduler, wait_for_initial_sync};
 use crate::command::worker::{run_task_worker_with_stream_pubsub, run_worker_with_stream_pubsub};
 use crate::conf::{get_merged_src_paths, get_merged_test_paths, load_conf};
 
@@ -208,6 +208,38 @@ async fn prepare_integration_execution(
     Ok((db, ctx))
 }
 
+/// Wait until the started services can be used: the HTTP servers accept
+/// connections and the scheduler has synced. A service that is not up after two
+/// seconds is not waited for. The workers need no wait: what a test sends them
+/// stays in the queue until they read it.
+async fn wait_for_services(
+    services: &[String],
+    conf: &Val,
+    initial_sync: tokio::sync::mpsc::Receiver<()>,
+) {
+    let accepting = async |service: &str, default_port: u16| {
+        if !services.iter().any(|started| started == service) {
+            return;
+        }
+        let host = conf.get_str_or_default(&format!("{service}.host"), "localhost");
+        let port = conf.get_int_or_default(&format!("{service}.port"), default_port.into()) as u16;
+        while tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(
+            wait_for_initial_sync(initial_sync),
+            accepting("api", hot_api::server::DEFAULT_API_PORT),
+            accepting("app", hot_app::server::DEFAULT_APP_PORT),
+        )
+    })
+    .await;
+}
+
 /// Run integration tests by booting a mini dev stack, running tests, and tearing down.
 #[allow(clippy::too_many_arguments)]
 async fn run_integration_test(
@@ -371,12 +403,16 @@ async fn run_integration_test(
         }));
     }
 
+    let (initial_sync_tx, initial_sync) = tokio::sync::mpsc::channel(1);
     if services.contains(&"scheduler".to_string()) {
         info!("hot.test: Starting scheduler...");
         let sched_conf = merged_conf.clone();
         service_handles.push(tokio::spawn(async move {
-            run_scheduler(Env::Development, sched_conf).await;
+            run_scheduler(Env::Development, sched_conf, Some(initial_sync_tx)).await;
         }));
+    } else {
+        // Nothing to wait for.
+        drop(initial_sync_tx);
     }
 
     if services.contains(&"app".to_string()) {
@@ -394,7 +430,7 @@ async fn run_integration_test(
             "hot.test: Waiting for {} service(s) to start...",
             service_handles.len()
         );
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        wait_for_services(&services, &merged_conf, initial_sync).await;
     }
 
     // 10. Run tests with the wired-up infrastructure

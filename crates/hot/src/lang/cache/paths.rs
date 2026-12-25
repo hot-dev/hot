@@ -219,6 +219,15 @@ pub fn get_package_unit_cache_dir() -> PathBuf {
     get_system_cache_dir().join("cache").join("unit")
 }
 
+/// Get the directory of the migrated databases `hot test` copies. Machine-scoped
+/// like [`get_package_unit_cache_dir`]: they depend only on the runtime.
+pub fn get_sqlite_template_cache_dir() -> PathBuf {
+    if let Ok(hot_home) = std::env::var("HOT_HOME") {
+        return PathBuf::from(hot_home).join("cache").join("sqlite");
+    }
+    get_system_cache_dir().join("cache").join("sqlite")
+}
+
 /// Get the git dependency cache directory (.hot/cache/git/).
 /// Used by `DependencyResolver` for cloned git repositories.
 pub fn get_git_cache_dir() -> PathBuf {

@@ -2,7 +2,7 @@
 //!
 //! Splits cleanly off `mod.rs` because it has a self-contained surface:
 //!   * Module-level structs (`ParsedFile`, `CachedParseResult`,
-//!     `DiscoveredUnit`, `DiskCacheEntry`) and the in-memory `PARSE_CACHE`
+//!     `DiscoveredUnit`, `LoadedUnit`, `DiskCacheEntry`) and the in-memory `PARSE_CACHE`
 //!     used by the parse pipeline.
 //!   * Free fns: `discover_compilation_units`, `parse_units_with_cache`,
 //!     `parse_files_parallel`, plus the disk-cache helpers and content
@@ -11,9 +11,11 @@
 //!     files for projects and dependency packages.
 
 use super::Engine;
+use crate::lang::ast::NsPath;
 use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Policy for resolving a same-name binding when merging a namespace that
 /// already exists in the target map.
@@ -417,6 +419,32 @@ pub fn merge_program_namespaces_strict(
     Ok(())
 }
 
+/// The namespaces of a file, a unit or a program, in declaration order.
+pub(super) type Namespaces = IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>;
+
+/// A file's text and the hash the caches key it by.
+#[derive(Debug, Clone)]
+pub(super) struct SourceText {
+    pub(super) content: String,
+    pub(super) hash: String,
+}
+
+impl SourceText {
+    pub(super) fn new(content: String) -> Self {
+        let hash = compute_content_hash(&content);
+        Self { content, hash }
+    }
+
+    pub(super) fn read(file_path: &str) -> std::io::Result<Self> {
+        std::fs::read_to_string(file_path).map(Self::new)
+    }
+}
+
+/// Files a caller already has the text of, by path as discovered: read from
+/// disk, or an editor's buffer. `Err` is why one couldn't be read. A file
+/// that isn't here is read when it is needed.
+pub(super) type SourceTexts = AHashMap<String, Result<SourceText, String>>;
+
 /// Result of parsing a single file
 pub(super) struct ParsedFile {
     /// File path
@@ -425,8 +453,8 @@ pub(super) struct ParsedFile {
     pub(super) content: String,
     /// Hash of `content`, the bytes the namespaces were parsed from
     pub(super) content_hash: String,
-    /// Parsed namespaces
-    pub(super) namespaces: IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>,
+    /// Parsed namespaces, shared with `PARSE_CACHE`
+    pub(super) namespaces: Arc<Namespaces>,
 }
 
 /// Maximum number of parsed files retained in the process-wide `PARSE_CACHE`.
@@ -441,8 +469,8 @@ struct CachedParseResult {
     last_used: u64,
     /// Hash of the file content
     content_hash: String,
-    /// Parsed namespaces (cloneable)
-    namespaces: IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>,
+    /// Parsed namespaces
+    namespaces: Arc<Namespaces>,
 }
 
 /// Bounded in-memory LRU cache keyed by file path (validated by content hash).
@@ -466,11 +494,7 @@ impl BoundedParseCache {
         }
     }
 
-    fn get(
-        &mut self,
-        file_path: &str,
-        content_hash: &str,
-    ) -> Option<IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>> {
+    fn get(&mut self, file_path: &str, content_hash: &str) -> Option<Arc<Namespaces>> {
         let next_tick = self.tick.wrapping_add(1);
         let entry = self.entries.get_mut(file_path)?;
         if entry.content_hash != content_hash {
@@ -481,12 +505,7 @@ impl BoundedParseCache {
         Some(entry.namespaces.clone())
     }
 
-    fn insert(
-        &mut self,
-        file_path: String,
-        content_hash: String,
-        namespaces: IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>,
-    ) {
+    fn insert(&mut self, file_path: String, content_hash: String, namespaces: Arc<Namespaces>) {
         self.tick = self.tick.wrapping_add(1);
         if !self.entries.contains_key(&file_path) && self.entries.len() >= self.max_entries {
             self.evict_oldest();
@@ -701,13 +720,69 @@ pub(super) fn discover_compilation_units(
     Ok(units)
 }
 
-/// Cache key for a discovered unit's files as they are on disk now.
-fn disk_unit_key(
+/// Cache key for a discovered unit's files: as `texts` has them, or as they
+/// are on disk now.
+fn unit_key(
     unit_cache: &crate::lang::cache::unit_cache::UnitCache,
     discovered: &DiscoveredUnit,
+    texts: &SourceTexts,
 ) -> Result<String, String> {
-    let hashes = crate::hasher::hash_files(&discovered.files)?;
+    let read: Option<Vec<(String, String)>> = discovered
+        .files
+        .iter()
+        .map(|file| match texts.get(file) {
+            Some(Ok(text)) => Some((file.clone(), text.hash.clone())),
+            _ => None,
+        })
+        .collect();
+    let hashes = match read {
+        Some(hashes) => hashes,
+        None => crate::hasher::hash_files(&discovered.files)?,
+    };
     unit_cache.compute_cache_key(&discovered.unit, &hashes)
+}
+
+/// Whether a namespace holds something another file's could conflict with.
+/// Every parsed file has the namespace `::`, empty unless it is a script.
+pub(super) fn declares_anything(namespace: &crate::lang::ast::Namespace) -> bool {
+    !namespace.scope.vars.is_empty() || !namespace.aliases.is_empty() || namespace.meta.is_some()
+}
+
+/// Units that loaded in this process: the key of the files each last loaded
+/// from, and the namespaces they declare something in. The files under that
+/// key parse and don't conflict, which is all a check that stops at another
+/// file's syntax error needs to know about the unit.
+type LoadedUnits =
+    AHashMap<crate::lang::cache::unit_cache::CompilationUnit, (String, Arc<[NsPath]>)>;
+static LOADED_UNITS: std::sync::LazyLock<parking_lot::Mutex<LoadedUnits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Record that `discovered` loaded, for [`loaded_unit_namespaces`].
+pub(super) fn remember_loaded_unit(discovered: &DiscoveredUnit, loaded: &LoadedUnit) {
+    let Some(key) = &loaded.key else {
+        return;
+    };
+    let namespaces: Arc<[NsPath]> = loaded
+        .namespaces
+        .iter()
+        .filter(|(_, namespace)| declares_anything(namespace))
+        .map(|(ns_path, _)| ns_path.clone())
+        .collect();
+    LOADED_UNITS
+        .lock()
+        .insert(discovered.unit.clone(), (key.clone(), namespaces));
+}
+
+/// The namespaces a unit declares something in, when it already loaded from
+/// the same files.
+pub(super) fn loaded_unit_namespaces(
+    discovered: &DiscoveredUnit,
+    texts: &SourceTexts,
+) -> Option<Arc<[NsPath]>> {
+    let key = unit_key(&get_unit_cache(), discovered, texts).ok()?;
+    let loaded = LOADED_UNITS.lock();
+    let (loaded_key, namespaces) = loaded.get(&discovered.unit)?;
+    (*loaded_key == key).then(|| namespaces.clone())
 }
 
 /// Cache key for a unit from the bytes its files were parsed from. A file
@@ -744,13 +819,30 @@ fn parsed_unit_key(
 pub(super) fn parse_units_with_cache(
     units: &[DiscoveredUnit],
     color: bool,
-) -> Result<
-    (
-        IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>,
-        Vec<ParsedFile>,
-    ),
-    String,
-> {
+) -> Result<(Namespaces, Vec<ParsedFile>), String> {
+    let loaded: Result<_, String> = load_units(units, &SourceTexts::default(), color)
+        .into_iter()
+        .collect();
+    merge_units(loaded?)
+}
+
+/// One unit's namespaces, from the unit cache or parsed now.
+pub(super) struct LoadedUnit {
+    /// The unit cache key of the files they come from.
+    key: Option<String>,
+    pub(super) namespaces: Namespaces,
+    /// The files, when they were parsed now.
+    pub(super) parsed_files: Vec<ParsedFile>,
+}
+
+/// The steps of [`parse_units_with_cache`] before the merge: each unit's own
+/// namespaces, or why it has none, in the order given. `texts` are the files
+/// already read.
+pub(super) fn load_units(
+    units: &[DiscoveredUnit],
+    texts: &SourceTexts,
+    color: bool,
+) -> Vec<Result<LoadedUnit, String>> {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -759,12 +851,12 @@ pub(super) fn parse_units_with_cache(
     let cache_misses = AtomicUsize::new(0);
 
     // Phase 1: Load all cached units in parallel, identify cache misses
-    type CacheResult = Option<IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>>;
+    type CacheResult = Option<LoadedUnit>;
 
     let cache_results: Vec<(&DiscoveredUnit, CacheResult)> = units
         .par_iter()
         .map(|discovered| {
-            match disk_unit_key(&unit_cache, discovered)
+            match unit_key(&unit_cache, discovered, texts)
                 .and_then(|key| unit_cache.load(&discovered.unit, &key))
             {
                 Ok(Some(cached)) => {
@@ -774,7 +866,12 @@ pub(super) fn parse_units_with_cache(
                         discovered.unit.id(),
                         cached.namespaces.len()
                     );
-                    (discovered, Some(cached.namespaces))
+                    let loaded = LoadedUnit {
+                        key: Some(cached.source_hash),
+                        namespaces: cached.namespaces,
+                        parsed_files: Vec::new(),
+                    };
+                    (discovered, Some(loaded))
                 }
                 Ok(None) => {
                     cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -807,10 +904,10 @@ pub(super) fn parse_units_with_cache(
     }
 
     // Phase 2: Parse all cache-miss units in parallel
-    let parsed_results: Vec<_> = units_to_parse
+    let parsed_results: Vec<Result<LoadedUnit, String>> = units_to_parse
         .par_iter()
         .map(|discovered| {
-            let (parsed_files, parse_errors) = parse_files_parallel(&discovered.files, color);
+            let (parsed_files, parse_errors) = parse_files_of(&discovered.files, texts, color);
 
             if !parse_errors.is_empty() {
                 return Err(format!(
@@ -826,7 +923,7 @@ pub(super) fn parse_units_with_cache(
             // silently replaced the whole namespace).
             let mut unit_namespaces = IndexMap::new();
             for parsed in &parsed_files {
-                for (ns_path, namespace) in &parsed.namespaces {
+                for (ns_path, namespace) in parsed.namespaces.iter() {
                     merge_namespace(
                         &mut unit_namespaces,
                         ns_path.clone(),
@@ -836,65 +933,36 @@ pub(super) fn parse_units_with_cache(
                 }
             }
 
-            Ok((discovered.unit.clone(), unit_namespaces, parsed_files))
+            Ok(LoadedUnit {
+                key: parsed_unit_key(&unit_cache, &discovered.unit, &parsed_files).ok(),
+                namespaces: unit_namespaces,
+                parsed_files,
+            })
         })
         .collect();
 
-    // Check for parse errors
-    let mut parsed_units: Vec<(
-        crate::lang::cache::unit_cache::CompilationUnit,
-        IndexMap<crate::lang::ast::NsPath, crate::lang::ast::Namespace>,
-        Vec<ParsedFile>,
-    )> = Vec::new();
-
-    for result in parsed_results {
-        {
-            let data = result?;
-            parsed_units.push(data)
-        }
-    }
-
     // Phase 3: Save all new cache entries in parallel, each keyed by the
-    // bytes it was parsed from rather than the files as they are now
-    parsed_units
-        .par_iter()
-        .for_each(|(unit, namespaces, parsed_files)| {
-            let saved = parsed_unit_key(&unit_cache, unit, parsed_files)
-                .and_then(|key| unit_cache.save(unit, &key, namespaces));
-            if let Err(e) = saved {
-                tracing::warn!("Failed to save cache for {}: {}", unit.id(), e);
-            }
-        });
-
-    // Merge all namespaces in discovery order — the same order whether a unit
-    // came from cache or was freshly parsed, so the merged program is
-    // independent of cache state. (Previously cached units merged before
-    // parsed ones, so the winner of a namespace collision depended on which
-    // unit happened to be cached.) Cross-unit duplicate definitions are
-    // strict errors, which also makes the outcome order-independent.
-    let mut all_namespaces = IndexMap::new();
-    let mut all_parsed_files = Vec::new();
-    let mut parsed_iter = parsed_units.into_iter();
-    for (discovered, cached) in cache_results {
-        let namespaces = match cached {
-            Some(namespaces) => namespaces,
-            None => {
-                let (unit, namespaces, parsed_files) = parsed_iter.next().ok_or_else(|| {
-                    "internal error: fewer parsed units than cache misses".to_string()
-                })?;
-                debug_assert_eq!(unit.id(), discovered.unit.id());
-                all_parsed_files.extend(parsed_files);
-                namespaces
-            }
-        };
-        for (ns_path, namespace) in namespaces {
-            merge_namespace(
-                &mut all_namespaces,
-                ns_path,
-                namespace,
-                NsMergePolicy::Strict,
-            )?;
-        }
+    // bytes it was parsed from rather than the files as they are now. A
+    // parse error saves none.
+    if parsed_results.iter().all(Result::is_ok) {
+        units_to_parse
+            .par_iter()
+            .zip(&parsed_results)
+            .for_each(|(discovered, loaded)| {
+                let Ok(LoadedUnit {
+                    key, namespaces, ..
+                }) = loaded
+                else {
+                    return;
+                };
+                let saved = match key {
+                    Some(key) => unit_cache.save(&discovered.unit, key, namespaces),
+                    None => Err("the cache key could not be computed".to_string()),
+                };
+                if let Err(e) = saved {
+                    tracing::warn!("Failed to save cache for {}: {}", discovered.unit.id(), e);
+                }
+            });
     }
 
     // Report cache stats
@@ -912,6 +980,33 @@ pub(super) fn parse_units_with_cache(
         }
     }
 
+    let mut parsed_iter = parsed_results.into_iter();
+    cache_results
+        .into_iter()
+        .map(|(_, cached)| match cached {
+            Some(loaded) => Ok(loaded),
+            None => parsed_iter.next().unwrap_or_else(|| {
+                Err("internal error: fewer parsed units than cache misses".to_string())
+            }),
+        })
+        .collect()
+}
+
+/// Merge loaded units into one program's namespaces.
+///
+/// They merge in discovery order: the same order whether a unit came from
+/// cache or was freshly parsed, so the merged program is independent of cache
+/// state. (Previously cached units merged before parsed ones, so the winner
+/// of a namespace collision depended on which unit happened to be cached.)
+/// Cross-unit duplicate definitions are strict errors, which also makes the
+/// outcome order-independent.
+pub(super) fn merge_units(units: Vec<LoadedUnit>) -> Result<(Namespaces, Vec<ParsedFile>), String> {
+    let mut all_namespaces = IndexMap::new();
+    let mut all_parsed_files = Vec::new();
+    for unit in units {
+        all_parsed_files.extend(unit.parsed_files);
+        merge_program_namespaces_strict(&mut all_namespaces, unit.namespaces)?;
+    }
     Ok((all_namespaces, all_parsed_files))
 }
 
@@ -997,6 +1092,46 @@ pub(super) fn parse_files_parallel(
     file_paths: &[String],
     color: bool,
 ) -> (Vec<ParsedFile>, Vec<String>) {
+    parse_files_of(file_paths, &SourceTexts::default(), color)
+}
+
+/// A file's namespaces from the memory cache.
+fn cached_parse(file_path: &str, text: &SourceText) -> Option<Arc<Namespaces>> {
+    PARSE_CACHE.lock().get(file_path, &text.hash)
+}
+
+/// Parse a file and keep the result in the memory cache.
+#[allow(clippy::result_large_err)]
+fn parse_and_cache(
+    file_path: &str,
+    text: &SourceText,
+) -> Result<Arc<Namespaces>, crate::lang::parser::ParseError> {
+    let program = crate::lang::parser::parse_hot_file(&text.content, file_path)?;
+    let namespaces = Arc::new(program.namespaces);
+    PARSE_CACHE
+        .lock()
+        .insert(file_path.to_string(), text.hash.clone(), namespaces.clone());
+    Ok(namespaces)
+}
+
+/// A file's namespaces: from the memory cache, or parsed now.
+#[allow(clippy::result_large_err)]
+pub(super) fn parse_text(
+    file_path: &str,
+    text: &SourceText,
+) -> Result<Arc<Namespaces>, crate::lang::parser::ParseError> {
+    match cached_parse(file_path, text) {
+        Some(namespaces) => Ok(namespaces),
+        None => parse_and_cache(file_path, text),
+    }
+}
+
+/// [`parse_files_parallel`] with the text of the files `texts` has.
+fn parse_files_of(
+    file_paths: &[String],
+    texts: &SourceTexts,
+    color: bool,
+) -> (Vec<ParsedFile>, Vec<String>) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Cache stats
@@ -1004,79 +1139,54 @@ pub(super) fn parse_files_parallel(
     let disk_hits = AtomicUsize::new(0);
     let cache_misses = AtomicUsize::new(0);
 
-    let results: Vec<_> = file_paths
+    let results = file_paths
         .par_iter()
-        .map(|file_path| match std::fs::read_to_string(file_path) {
-            Ok(content) => {
-                let content_hash = compute_content_hash(&content);
+        .map(|file_path| -> Result<ParsedFile, String> {
+            let text = match texts.get(file_path) {
+                Some(text) => text.clone(),
+                None => SourceText::read(file_path).map_err(|e| e.to_string()),
+            }
+            .map_err(|e| format!("Failed to read {}: {}", file_path, e))?;
 
-                // Check memory cache first (fastest)
-                if let Some(namespaces) = PARSE_CACHE.lock().get(file_path, &content_hash) {
-                    memory_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(ParsedFile {
-                        path: file_path.clone(),
-                        content,
-                        content_hash,
-                        namespaces,
-                    });
-                }
-
-                // Check disk cache next
-                if let Some(cache_path) = get_disk_cache_path(file_path)
-                    && let Some(namespaces) = load_from_disk_cache(&cache_path, &content_hash)
-                {
-                    disk_hits.fetch_add(1, Ordering::Relaxed);
-
-                    // Populate memory cache for future accesses
-                    PARSE_CACHE.lock().insert(
-                        file_path.clone(),
-                        content_hash.clone(),
-                        namespaces.clone(),
-                    );
-
-                    return Ok(ParsedFile {
-                        path: file_path.clone(),
-                        content,
-                        content_hash,
-                        namespaces,
-                    });
-                }
-
+            // Check memory cache first (fastest), then the disk cache
+            let namespaces = if let Some(namespaces) = cached_parse(file_path, &text) {
+                memory_hits.fetch_add(1, Ordering::Relaxed);
+                namespaces
+            } else if let Some(cache_path) = get_disk_cache_path(file_path)
+                && let Some(namespaces) = load_from_disk_cache(&cache_path, &text.hash)
+            {
+                disk_hits.fetch_add(1, Ordering::Relaxed);
+                // Populate memory cache for future accesses
+                let namespaces = Arc::new(namespaces);
+                PARSE_CACHE
+                    .lock()
+                    .insert(file_path.clone(), text.hash.clone(), namespaces.clone());
+                namespaces
+            } else {
                 // Cache miss - need to parse
                 cache_misses.fetch_add(1, Ordering::Relaxed);
-                match crate::lang::parser::parse_hot_file(&content, file_path) {
-                    Ok(program) => {
-                        // Save to memory cache
-                        PARSE_CACHE.lock().insert(
-                            file_path.clone(),
-                            content_hash.clone(),
-                            program.namespaces.clone(),
-                        );
-
-                        // Save to disk cache (async-safe since we use atomic rename)
-                        if let Some(cache_path) = get_disk_cache_path(file_path) {
-                            save_to_disk_cache(&cache_path, &content_hash, &program.namespaces);
+                let namespaces = parse_and_cache(file_path, &text).map_err(|e| {
+                    match e.format_error(&text.content, color) {
+                        Some(formatted) => {
+                            format!("Parse errors in {}:\n{}", file_path, formatted)
                         }
-
-                        Ok(ParsedFile {
-                            path: file_path.clone(),
-                            content,
-                            content_hash,
-                            namespaces: program.namespaces,
-                        })
+                        None => format!("Parse error in {}: {}", file_path, e),
                     }
-                    Err(e) => {
-                        if let Some(formatted) = e.format_error(&content, color) {
-                            Err(format!("Parse errors in {}:\n{}", file_path, formatted))
-                        } else {
-                            Err(format!("Parse error in {}: {}", file_path, e))
-                        }
-                    }
+                })?;
+                // Save to disk cache (async-safe since we use atomic rename)
+                if let Some(cache_path) = get_disk_cache_path(file_path) {
+                    save_to_disk_cache(&cache_path, &text.hash, &namespaces);
                 }
-            }
-            Err(e) => Err(format!("Failed to read {}: {}", file_path, e)),
+                namespaces
+            };
+            Ok(ParsedFile {
+                path: file_path.clone(),
+                content: text.content,
+                content_hash: text.hash,
+                namespaces,
+            })
         })
-        .collect();
+        .collect::<Vec<_>>();
 
     // Report cache stats (only when DEBUG_TIMING is set)
     if std::env::var("DEBUG_TIMING").is_ok() {
@@ -1810,7 +1920,10 @@ mod pkg_hot_tests {
         let (parsed, errors) = parse_files_parallel(&discovered.files, false);
         assert!(errors.is_empty(), "{errors:?}");
         let parsed_key = parsed_unit_key(&cache, &discovered.unit, &parsed).unwrap();
-        assert_eq!(parsed_key, disk_unit_key(&cache, &discovered).unwrap());
+        assert_eq!(
+            parsed_key,
+            unit_key(&cache, &discovered, &SourceTexts::default()).unwrap()
+        );
 
         // The file changes after the parse read it, before the save.
         std::fs::write(&file, "::app ns\n\nok fn (): Int { 2 }\n").unwrap();
@@ -1818,7 +1931,10 @@ mod pkg_hot_tests {
             parsed_key,
             parsed_unit_key(&cache, &discovered.unit, &parsed).unwrap()
         );
-        assert_ne!(parsed_key, disk_unit_key(&cache, &discovered).unwrap());
+        assert_ne!(
+            parsed_key,
+            unit_key(&cache, &discovered, &SourceTexts::default()).unwrap()
+        );
     }
 
     #[test]
@@ -1829,7 +1945,7 @@ mod pkg_hot_tests {
             let ns = crate::lang::parser::parse_hot_file("::app ns\n\nval 1\n", &path)
                 .unwrap()
                 .namespaces;
-            cache.insert(path, format!("hash-{i}"), ns);
+            cache.insert(path, format!("hash-{i}"), Arc::new(ns));
         }
         assert_eq!(cache.entries.len(), 8);
 
@@ -1844,7 +1960,7 @@ mod pkg_hot_tests {
         let ns_8 = crate::lang::parser::parse_hot_file("::app ns\n\nval 1\n", &path_8)
             .unwrap()
             .namespaces;
-        cache.insert(path_8.clone(), "hash-8".to_string(), ns_8);
+        cache.insert(path_8.clone(), "hash-8".to_string(), Arc::new(ns_8));
 
         assert!(cache.entries.len() <= 8, "len={}", cache.entries.len());
         assert!(

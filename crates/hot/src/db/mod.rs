@@ -227,6 +227,7 @@ pub(crate) mod search;
 pub mod service_key;
 pub mod session;
 pub mod sqlite;
+pub mod sqlite_template;
 pub mod stream;
 pub mod subscription;
 pub mod task;

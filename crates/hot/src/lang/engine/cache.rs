@@ -40,9 +40,11 @@ impl PrivateTestArtifacts {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            let id = name
-                .strip_prefix("test-files-")
-                .or_else(|| name.strip_prefix("test-")?.strip_suffix(".db"));
+            let id = name.strip_prefix("test-files-").or_else(|| {
+                name.strip_prefix("test-")?
+                    .trim_end_matches(".migrate.lock")
+                    .strip_suffix(".db")
+            });
             if !id.is_some_and(|id| {
                 uuid::Uuid::parse_str(id).is_ok_and(|id| id.get_version_num() == 7)
             }) {
@@ -76,6 +78,8 @@ impl Drop for PrivateTestArtifacts {
         let _ = std::fs::remove_file(&self.db);
         let _ = std::fs::remove_file(format!("{}-wal", self.db.display()));
         let _ = std::fs::remove_file(format!("{}-shm", self.db.display()));
+        // No other process migrates a private database, so none waits on this.
+        let _ = std::fs::remove_file(format!("{}.migrate.lock", self.db.display()));
         let _ = std::fs::remove_dir_all(&self.files);
     }
 }
@@ -228,7 +232,12 @@ impl Engine {
                 }
             });
 
-            if let Err(e) = crate::db::run_migrations(&test_conf).await {
+            if let Err(e) = crate::db::sqlite_template::create_migrated(
+                std::path::Path::new(&path),
+                &crate::lang::cache::paths::get_sqlite_template_cache_dir(),
+            )
+            .await
+            {
                 return Err(format!("Failed to run migrations on test database: {}", e));
             }
 
@@ -1438,22 +1447,40 @@ mod tests {
             .path()
             .join(format!("test-{}.db", uuid::Uuid::now_v7().simple()));
         let configured = directory.path().join("test-my-project.db");
-        for path in [&old, &recent, &configured] {
+        let lock = |db: &std::path::Path| {
+            std::path::PathBuf::from(format!("{}.migrate.lock", db.display()))
+        };
+        let (old_lock, recent_lock, configured_lock) =
+            (lock(&old), lock(&recent), lock(&configured));
+        for path in [
+            &old,
+            &recent,
+            &configured,
+            &old_lock,
+            &recent_lock,
+            &configured_lock,
+        ] {
             std::fs::write(path, "fixture").unwrap();
         }
         let week_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
         crate::lang::cache::set_mtime(&old, week_ago).unwrap();
         crate::lang::cache::set_mtime(&configured, week_ago).unwrap();
+        crate::lang::cache::set_mtime(&old_lock, week_ago).unwrap();
+        crate::lang::cache::set_mtime(&configured_lock, week_ago).unwrap();
         super::PrivateTestArtifacts::sweep(directory.path());
         assert!(!old.exists());
         assert!(recent.exists());
         assert!(configured.exists());
+        assert!(!old_lock.exists());
+        assert!(recent_lock.exists());
+        assert!(configured_lock.exists());
         let artifacts = super::PrivateTestArtifacts {
             db: recent.clone(),
             files: directory.path().join("files"),
         };
         drop(artifacts);
         assert!(!recent.exists());
+        assert!(!recent_lock.exists());
     }
     use super::*;
     use crate::lang::ast::HotAst;
