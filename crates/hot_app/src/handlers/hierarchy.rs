@@ -235,10 +235,9 @@ pub async fn get_call_detail_handler(
         .into_response();
     }
 
-    let store = blob_store.as_ref();
-    crate::handlers::rehydrate_opt_json_for_session(store, &session, &mut call.args).await;
-    crate::handlers::rehydrate_opt_json_for_session(store, &session, &mut call.return_value).await;
-    crate::handlers::rehydrate_opt_json_for_session(store, &session, &mut call.flow).await;
+    let payloads = [&mut call.args, &mut call.return_value, &mut call.flow];
+    let payloads = payloads.into_iter().flatten().collect();
+    crate::handlers::rehydrate_page_for_session(blob_store.as_ref(), &session, payloads).await;
 
     // Fail-open guard: if rehydration was unavailable or failed, render any
     // remaining BlobRefs as compact summaries rather than raw ref maps.

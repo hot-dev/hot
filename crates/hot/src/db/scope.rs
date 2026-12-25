@@ -120,6 +120,9 @@ impl DatabaseScope {
     /// to retain an account admission lock while narrowing to the exact resource
     /// owner before mutation. Callers must not derive this authority from ctx.
     /// A read-only transaction stays read-only even if its scope is changed.
+    /// Never change the scope while a cursor or a statement is open: PostgreSQL
+    /// reads a scope's lists once per statement, so the rest of its rows would
+    /// still come from the old scope.
     pub async fn apply_to_connection(
         &self,
         connection: &mut sqlx::PgConnection,

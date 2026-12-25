@@ -3602,6 +3602,7 @@ dependencies = [
  "chrono",
  "croner",
  "english-to-cron",
+ "futures",
  "hot",
  "redis",
  "serde_json",

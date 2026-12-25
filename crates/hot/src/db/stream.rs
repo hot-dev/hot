@@ -71,6 +71,118 @@ impl StreamSummary {
     }
 }
 
+/// The [`StreamSummary`] rows of the CTE `page_streams`, newest first.
+///
+/// A long stream has thousands of runs of a few builds, so its builds come
+/// first, and then their projects.
+const SUMMARIES_PG: &str = r#"
+    SELECT
+        s.stream_id,
+        s.env_id,
+        projects.project_ids,
+        projects.project_names,
+        s.started_at as start_time,
+        s.total_runs::bigint,
+        s.total_events::bigint,
+        s.last_activity_at,
+        (
+            SELECT e.event_type
+            FROM event e
+            WHERE e.stream_id = s.stream_id AND e.env_id = s.env_id
+            ORDER BY e.created_at DESC
+            LIMIT 1
+        ) as latest_event_type,
+        (
+            SELECT COALESCE(
+                e.event_data->>'fn',
+                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
+                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
+            )
+            FROM run latest_run
+            LEFT JOIN event e ON latest_run.event_id = e.event_id
+            WHERE latest_run.stream_id = s.stream_id AND latest_run.env_id = s.env_id
+            ORDER BY latest_run.start_time DESC
+            LIMIT 1
+        ) as latest_run_fn
+    FROM page_streams s
+    CROSS JOIN LATERAL (
+        SELECT
+            COALESCE(jsonb_agg(DISTINCT p.project_id), '[]'::jsonb) as project_ids,
+            COALESCE(jsonb_agg(DISTINCT p.name), '[]'::jsonb) as project_names
+        FROM (SELECT DISTINCT r.build_id FROM run r WHERE r.stream_id = s.stream_id) stream_build
+        JOIN build b ON b.build_id = stream_build.build_id
+        JOIN project p ON p.project_id = b.project_id
+    ) projects
+    ORDER BY s.started_at DESC NULLS LAST, s.stream_id DESC
+"#;
+
+/// [`SUMMARIES_PG`] for SQLite, where `page_streams` also has each stream's rowid
+/// as `seq`. Each stream's projects are in the order they first ran in it.
+const SUMMARIES_SQLITE: &str = r#"
+    SELECT
+        s.stream_id,
+        s.env_id,
+        COALESCE(
+            json_group_array(DISTINCT LOWER(HEX(p.project_id)) ORDER BY p.first_run),
+            '[]'
+        ) as project_ids,
+        COALESCE(
+            json_group_array(DISTINCT p.name ORDER BY p.first_run),
+            '[]'
+        ) as project_names,
+        s.started_at as start_time,
+        CAST(s.total_runs AS INTEGER) as total_runs,
+        CAST(s.total_events AS INTEGER) as total_events,
+        s.last_activity_at,
+        (
+            SELECT e.event_type
+            FROM event e
+            WHERE e.stream_id = s.stream_id AND e.env_id = s.env_id
+            ORDER BY e.created_at DESC
+            LIMIT 1
+        ) as latest_event_type,
+        (
+            SELECT COALESCE(
+                json_extract(e.event_data, '$.fn'),
+                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
+                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
+            )
+            FROM run latest_run
+            LEFT JOIN event e ON latest_run.event_id = e.event_id
+            WHERE latest_run.stream_id = s.stream_id AND latest_run.env_id = s.env_id
+            ORDER BY latest_run.start_time DESC
+            LIMIT 1
+        ) as latest_run_fn
+    FROM page_streams s
+    LEFT JOIN (
+        SELECT r.stream_id, p.project_id, p.name, MIN(r.rowid) as first_run
+        FROM run r
+        JOIN build b ON b.build_id = r.build_id
+        JOIN project p ON p.project_id = b.project_id
+        WHERE r.stream_id IN (SELECT stream_id FROM page_streams)
+        GROUP BY r.stream_id, p.project_id
+    ) p ON p.stream_id = s.stream_id
+    GROUP BY s.stream_id, s.env_id, s.started_at, s.last_activity_at, s.total_runs, s.total_events, s.created_at
+    ORDER BY s.created_at DESC, s.seq DESC
+"#;
+
+/// Whether the project bound right after this ran in the stream `s`.
+const STREAM_HAS_PROJECT: &str = "EXISTS (SELECT 1 FROM run pr JOIN build pb ON pb.build_id = pr.build_id \
+     WHERE pr.stream_id = s.stream_id AND pr.env_id = s.env_id AND pb.project_id =";
+
+/// Keeps the streams `s` in which a project ran, for SQLite: read from the
+/// project's runs, or checked stream by stream. Bind the project, and then, if
+/// `from_runs`, the environment.
+fn project_streams_sqlite(from_runs: bool) -> String {
+    if from_runs {
+        " AND s.stream_id IN (SELECT pr.stream_id FROM build pb \
+         JOIN run pr ON pr.build_id = pb.build_id WHERE pb.project_id = ? AND pr.env_id = ?)"
+            .to_string()
+    } else {
+        format!(" AND {STREAM_HAS_PROJECT} ?)")
+    }
+}
+
 impl Stream {
     /// Create or get an existing stream
     pub async fn create_or_get_stream(
@@ -156,6 +268,28 @@ impl Stream {
                 Ok(owned)
             }
         }
+    }
+
+    /// The environment `stream_id` is in, or `None` if there is no such stream.
+    pub async fn get_env_id(
+        db: &crate::db::DatabasePool,
+        stream_id: Uuid,
+    ) -> Result<Option<Uuid>, StreamError> {
+        let env_id = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_scalar("SELECT env_id FROM stream WHERE stream_id = $1")
+                    .bind(stream_id)
+                    .fetch_optional(pg_pool)
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                sqlx::query_scalar("SELECT env_id FROM stream WHERE stream_id = ?")
+                    .bind(stream_id)
+                    .fetch_optional(sqlite_pool)
+                    .await?
+            }
+        };
+        Ok(env_id)
     }
 
     /// Whether `stream_id` names a stream in `env_id`. A caller-supplied ID
@@ -460,7 +594,7 @@ impl Stream {
                     r#"
                     SELECT * FROM stream
                     WHERE env_id = $1
-                    ORDER BY created_at DESC
+                    ORDER BY started_at DESC NULLS LAST, stream_id DESC
                     LIMIT $2 OFFSET $3
                     "#,
                 )
@@ -476,7 +610,7 @@ impl Stream {
                     r#"
                     SELECT * FROM stream
                     WHERE env_id = ?
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, rowid DESC
                     LIMIT ? OFFSET ?
                     "#,
                 )
@@ -523,143 +657,7 @@ impl StreamSummary {
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<Vec<StreamSummary>, StreamError> {
-        let limit = limit.unwrap_or(50);
-        let offset = offset.unwrap_or(0);
-
-        match db {
-            crate::db::DatabasePool::Postgres(pg_pool) => {
-                let streams = sqlx::query_as::<_, StreamSummary>(
-                    r#"
-                    WITH page_streams AS (
-                        SELECT
-                            s.stream_id,
-                            s.env_id,
-                            s.started_at,
-                            s.total_runs,
-                            s.total_events,
-                            s.last_activity_at,
-                            s.created_at
-                        FROM stream s
-                        WHERE s.env_id = $1
-                        ORDER BY s.created_at DESC
-                        LIMIT $2 OFFSET $3
-                    )
-                        SELECT
-                        ps.stream_id,
-                        ps.env_id,
-                        COALESCE(
-                            jsonb_agg(DISTINCT p.project_id) FILTER (WHERE p.project_id IS NOT NULL),
-                            '[]'::jsonb
-                        ) as project_ids,
-                        COALESCE(
-                            jsonb_agg(DISTINCT p.name) FILTER (WHERE p.name IS NOT NULL),
-                            '[]'::jsonb
-                        ) as project_names,
-                        ps.started_at as start_time,
-                        ps.total_runs::bigint,
-                        ps.total_events::bigint,
-                        ps.last_activity_at,
-                        (
-                            SELECT e.event_type
-                            FROM event e
-                            WHERE e.stream_id = ps.stream_id AND e.env_id = ps.env_id
-                            ORDER BY e.created_at DESC
-                            LIMIT 1
-                        ) as latest_event_type,
-                        (
-                            SELECT COALESCE(
-                                e.event_data->>'fn',
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
-                                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
-                            )
-                            FROM run latest_run
-                            LEFT JOIN event e ON latest_run.event_id = e.event_id
-                            WHERE latest_run.stream_id = ps.stream_id AND latest_run.env_id = ps.env_id
-                            ORDER BY latest_run.start_time DESC
-                            LIMIT 1
-                        ) as latest_run_fn
-                    FROM page_streams ps
-                    LEFT JOIN run r ON ps.stream_id = r.stream_id
-                    LEFT JOIN build b ON r.build_id = b.build_id
-                    LEFT JOIN project p ON b.project_id = p.project_id
-                    GROUP BY ps.stream_id, ps.env_id, ps.started_at, ps.last_activity_at, ps.total_runs, ps.total_events, ps.created_at
-                    ORDER BY ps.created_at DESC
-                    "#,
-                )
-                .bind(env_id)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(pg_pool)
-                .await?;
-                Ok(streams)
-            }
-            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let streams = sqlx::query_as::<_, StreamSummary>(
-                    r#"
-                    WITH page_streams AS (
-                        SELECT
-                            s.stream_id,
-                            s.env_id,
-                            s.started_at,
-                            s.total_runs,
-                            s.total_events,
-                            s.last_activity_at,
-                            s.created_at
-                        FROM stream s
-                        WHERE s.env_id = ?
-                        ORDER BY s.created_at DESC
-                        LIMIT ? OFFSET ?
-                    )
-                        SELECT
-                        ps.stream_id,
-                        ps.env_id,
-                        COALESCE(
-                            json_group_array(DISTINCT LOWER(HEX(p.project_id))),
-                            '[]'
-                        ) as project_ids,
-                        COALESCE(
-                            json_group_array(DISTINCT p.name),
-                            '[]'
-                        ) as project_names,
-                        ps.started_at as start_time,
-                        CAST(ps.total_runs AS INTEGER) as total_runs,
-                        CAST(ps.total_events AS INTEGER) as total_events,
-                        ps.last_activity_at,
-                        (
-                            SELECT e.event_type
-                            FROM event e
-                            WHERE e.stream_id = ps.stream_id AND e.env_id = ps.env_id
-                            ORDER BY e.created_at DESC
-                            LIMIT 1
-                        ) as latest_event_type,
-                        (
-                            SELECT COALESCE(
-                                json_extract(e.event_data, '$.fn'),
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
-                                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
-                            )
-                            FROM run latest_run
-                            LEFT JOIN event e ON latest_run.event_id = e.event_id
-                            WHERE latest_run.stream_id = ps.stream_id AND latest_run.env_id = ps.env_id
-                            ORDER BY latest_run.start_time DESC
-                            LIMIT 1
-                        ) as latest_run_fn
-                    FROM page_streams ps
-                    LEFT JOIN run r ON ps.stream_id = r.stream_id
-                    LEFT JOIN build b ON r.build_id = b.build_id
-                    LEFT JOIN project p ON b.project_id = p.project_id
-                    GROUP BY ps.stream_id, ps.env_id, ps.started_at, ps.last_activity_at, ps.total_runs, ps.total_events, ps.created_at
-                    ORDER BY ps.created_at DESC
-                    "#,
-                )
-                .bind(env_id)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(sqlite_pool)
-                .await?;
-                Ok(streams)
-            }
-        }
+        Self::get_streams_by_env_filtered(db, env_id, None, None, None, limit, offset).await
     }
 
     /// Get stream by ID (backward compatibility)
@@ -669,111 +667,31 @@ impl StreamSummary {
     ) -> Result<StreamSummary, StreamError> {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                let stream = sqlx::query_as::<_, StreamSummary>(
-                    r#"
-                    SELECT
-                        s.stream_id,
-                        s.env_id,
-                        COALESCE(
-                            jsonb_agg(DISTINCT p.project_id) FILTER (WHERE p.project_id IS NOT NULL),
-                            '[]'::jsonb
-                        ) as project_ids,
-                        COALESCE(
-                            jsonb_agg(DISTINCT p.name) FILTER (WHERE p.name IS NOT NULL),
-                            '[]'::jsonb
-                        ) as project_names,
-                        s.started_at as start_time,
-                        s.total_runs::bigint,
-                        s.total_events::bigint,
-                        s.last_activity_at,
-                        (
-                            SELECT e.event_type
-                            FROM event e
-                            WHERE e.stream_id = s.stream_id AND e.env_id = s.env_id
-                            ORDER BY e.created_at DESC
-                            LIMIT 1
-                        ) as latest_event_type,
-                        (
-                            SELECT COALESCE(
-                                e.event_data->>'fn',
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
-                                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
-                            )
-                            FROM run latest_run
-                            LEFT JOIN event e ON latest_run.event_id = e.event_id
-                            WHERE latest_run.stream_id = s.stream_id AND latest_run.env_id = s.env_id
-                            ORDER BY latest_run.start_time DESC
-                            LIMIT 1
-                        ) as latest_run_fn
-                    FROM stream s
-                    LEFT JOIN run r ON s.stream_id = r.stream_id
-                    LEFT JOIN build b ON r.build_id = b.build_id
-                    LEFT JOIN project p ON b.project_id = p.project_id
-                    WHERE s.stream_id = $1
-                    GROUP BY s.stream_id, s.env_id, s.started_at, s.last_activity_at, s.total_runs, s.total_events
-                    "#,
-                )
-                .bind(stream_id)
-                .fetch_one(pg_pool)
-                .await
-                .map_err(|e| match e {
-                    sqlx::Error::RowNotFound => StreamError::NotFound,
-                    other => StreamError::Database(other),
-                })?;
+                let query = format!(
+                    "WITH page_streams AS (SELECT * FROM stream WHERE stream_id = $1) {SUMMARIES_PG}"
+                );
+                let stream = sqlx::query_as::<_, StreamSummary>(sqlx::AssertSqlSafe(query))
+                    .bind(stream_id)
+                    .fetch_one(pg_pool)
+                    .await
+                    .map_err(|e| match e {
+                        sqlx::Error::RowNotFound => StreamError::NotFound,
+                        other => StreamError::Database(other),
+                    })?;
                 Ok(stream)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let stream = sqlx::query_as::<_, StreamSummary>(
-                    r#"
-                    SELECT
-                        s.stream_id,
-                        s.env_id,
-                        COALESCE(
-                            json_group_array(DISTINCT LOWER(HEX(p.project_id))),
-                            '[]'
-                        ) as project_ids,
-                        COALESCE(
-                            json_group_array(DISTINCT p.name),
-                            '[]'
-                        ) as project_names,
-                        s.started_at as start_time,
-                        CAST(s.total_runs AS INTEGER) as total_runs,
-                        CAST(s.total_events AS INTEGER) as total_events,
-                        s.last_activity_at,
-                        (
-                            SELECT e.event_type
-                            FROM event e
-                            WHERE e.stream_id = s.stream_id AND e.env_id = s.env_id
-                            ORDER BY e.created_at DESC
-                            LIMIT 1
-                        ) as latest_event_type,
-                        (
-                            SELECT COALESCE(
-                                json_extract(e.event_data, '$.fn'),
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
-                                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
-                            )
-                            FROM run latest_run
-                            LEFT JOIN event e ON latest_run.event_id = e.event_id
-                            WHERE latest_run.stream_id = s.stream_id AND latest_run.env_id = s.env_id
-                            ORDER BY latest_run.start_time DESC
-                            LIMIT 1
-                        ) as latest_run_fn
-                    FROM stream s
-                    LEFT JOIN run r ON s.stream_id = r.stream_id
-                    LEFT JOIN build b ON r.build_id = b.build_id
-                    LEFT JOIN project p ON b.project_id = p.project_id
-                    WHERE s.stream_id = ?
-                    GROUP BY s.stream_id, s.env_id, s.started_at, s.last_activity_at, s.total_runs, s.total_events
-                    "#,
-                )
-                .bind(stream_id)
-                .fetch_one(sqlite_pool)
-                .await
-                .map_err(|e| match e {
-                    sqlx::Error::RowNotFound => StreamError::NotFound,
-                    other => StreamError::Database(other),
-                })?;
+                let query = format!(
+                    "WITH page_streams AS (SELECT rowid AS seq, * FROM stream WHERE stream_id = ?) {SUMMARIES_SQLITE}"
+                );
+                let stream = sqlx::query_as::<_, StreamSummary>(sqlx::AssertSqlSafe(query))
+                    .bind(stream_id)
+                    .fetch_one(sqlite_pool)
+                    .await
+                    .map_err(|e| match e {
+                        sqlx::Error::RowNotFound => StreamError::NotFound,
+                        other => StreamError::Database(other),
+                    })?;
                 Ok(stream)
             }
         }
@@ -789,7 +707,7 @@ impl StreamSummary {
 
     /// Get streams by environment with filters (time_range, search).
     ///
-    /// `time_range_cutoff` is the earliest `created_at` to include; pass
+    /// `time_range_cutoff` is the earliest start to include; pass
     /// `None` for "all time". Compute via [`crate::time_range::parse_time_range_cutoff`].
     pub async fn get_streams_by_env_filtered(
         db: &crate::db::DatabasePool,
@@ -802,125 +720,45 @@ impl StreamSummary {
     ) -> Result<Vec<StreamSummary>, StreamError> {
         let limit = limit.unwrap_or(50);
         let offset = offset.unwrap_or(0);
+        let id_search = IdSearch::parse(search_term);
 
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
+                let mut param_count = 1 + usize::from(project_id.is_some());
                 let mut query = String::from(
-                    r#"
-                    WITH page_streams AS (
-                        SELECT
-                            s.stream_id,
-                            s.env_id,
-                            s.started_at,
-                            s.total_runs,
-                            s.total_events,
-                            s.last_activity_at,
-                            s.created_at
-                        FROM stream s
-                        WHERE s.env_id = $1
-                    "#,
+                    "WITH page_streams AS (SELECT s.* FROM stream s WHERE s.env_id = $1",
                 );
-
-                let mut param_count = 1;
-
                 if project_id.is_some() {
-                    param_count += 1;
-                    query.push_str(&format!(
-                        r#"
-                        AND EXISTS (
-                            SELECT 1
-                            FROM run project_run
-                            JOIN build project_build ON project_run.build_id = project_build.build_id
-                            WHERE project_run.stream_id = s.stream_id
-                              AND project_run.env_id = s.env_id
-                              AND project_build.project_id = ${}
-                        )
-                        "#,
-                        param_count
-                    ));
+                    query.push_str(&format!(" AND {STREAM_HAS_PROJECT} $2)"));
                 }
 
                 if time_range_cutoff.is_some() {
                     param_count += 1;
-                    query.push_str(&format!(" AND s.created_at >= ${}", param_count));
+                    query.push_str(&format!(" AND s.started_at >= ${}", param_count));
                 }
-
-                let id_search = IdSearch::parse(search_term);
 
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
                 {
-                    let base = param_count + 1;
-                    query.push_str(&format!(" AND s.stream_id = ${}", base));
                     param_count += 1;
-                } else if let Some(search) = &id_search
-                    && search.is_short_id()
-                {
-                    // Short ID detected (12 hex chars): pattern match on UUID suffix
-                    let base = param_count + 1;
-                    query.push_str(&format!(" AND CAST(s.stream_id AS TEXT) ILIKE ${}", base));
-                    param_count += 1;
+                    query.push_str(&format!(" AND s.stream_id = ${}", param_count));
                 } else if id_search.is_some() {
-                    // General text search on stream_id
-                    let base = param_count + 1;
-                    query.push_str(&format!(" AND CAST(s.stream_id AS TEXT) ILIKE ${}", base));
+                    // A short ID (12 hex chars) by its UUID suffix, or any text
                     param_count += 1;
+                    query.push_str(&format!(
+                        " AND CAST(s.stream_id AS TEXT) ILIKE ${}",
+                        param_count
+                    ));
                 }
 
-                param_count += 1;
-                let limit_param = param_count;
-                param_count += 1;
-                let offset_param = param_count;
-
                 query.push_str(&format!(
-                    " ORDER BY s.created_at DESC LIMIT ${} OFFSET ${}) ",
-                    limit_param, offset_param
+                    " ORDER BY s.started_at DESC NULLS LAST, s.stream_id DESC \
+                     LIMIT ${} OFFSET ${})",
+                    param_count + 1,
+                    param_count + 2
                 ));
 
-                query.push_str(
-                    r#"
-                    SELECT
-                        ps.stream_id,
-                        ps.env_id,
-                        COALESCE(
-                            jsonb_agg(DISTINCT p.project_id) FILTER (WHERE p.project_id IS NOT NULL),
-                            '[]'::jsonb
-                        ) as project_ids,
-                        COALESCE(
-                            jsonb_agg(DISTINCT p.name) FILTER (WHERE p.name IS NOT NULL),
-                            '[]'::jsonb
-                        ) as project_names,
-                        ps.started_at as start_time,
-                        ps.total_runs::bigint,
-                        ps.total_events::bigint,
-                        ps.last_activity_at,
-                        (
-                            SELECT e.event_type
-                            FROM event e
-                            WHERE e.stream_id = ps.stream_id AND e.env_id = ps.env_id
-                            ORDER BY e.created_at DESC
-                            LIMIT 1
-                        ) as latest_event_type,
-                        (
-                            SELECT COALESCE(
-                                e.event_data->>'fn',
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
-                                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
-                            )
-                            FROM run latest_run
-                            LEFT JOIN event e ON latest_run.event_id = e.event_id
-                            WHERE latest_run.stream_id = ps.stream_id AND latest_run.env_id = ps.env_id
-                            ORDER BY latest_run.start_time DESC
-                            LIMIT 1
-                        ) as latest_run_fn
-                    FROM page_streams ps
-                    LEFT JOIN run r ON ps.stream_id = r.stream_id
-                    LEFT JOIN build b ON r.build_id = b.build_id
-                    LEFT JOIN project p ON b.project_id = p.project_id
-                    GROUP BY ps.stream_id, ps.env_id, ps.started_at, ps.last_activity_at, ps.total_runs, ps.total_events, ps.created_at
-                    ORDER BY ps.created_at DESC
-                    "#,
-                );
+                query.push_str(SUMMARIES_PG);
 
                 let mut db_query =
                     sqlx::query_as::<_, StreamSummary>(sqlx::AssertSqlSafe(query.as_str()))
@@ -951,43 +789,25 @@ impl StreamSummary {
                 Ok(streams)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                let since = if time_range_cutoff.is_some() {
+                    format!(" AND {}", since_clause("s.created_at"))
+                } else {
+                    String::new()
+                };
+                let from_runs = match project_id {
+                    Some(project_id) if id_search.is_none() => {
+                        crate::db::run::project_has_few_runs(sqlite_pool, project_id).await?
+                    }
+                    _ => false,
+                };
                 let mut query = String::from(
-                    r#"
-                    WITH page_streams AS (
-                        SELECT
-                            s.stream_id,
-                            s.env_id,
-                            s.started_at,
-                            s.total_runs,
-                            s.total_events,
-                            s.last_activity_at,
-                            s.created_at
-                        FROM stream s
-                        WHERE s.env_id = ?
-                    "#,
+                    "WITH page_streams AS (SELECT s.rowid AS seq, s.* FROM stream s \
+                     WHERE s.env_id = ?",
                 );
-
                 if project_id.is_some() {
-                    query.push_str(
-                        r#"
-                        AND EXISTS (
-                            SELECT 1
-                            FROM run project_run
-                            JOIN build project_build ON project_run.build_id = project_build.build_id
-                            WHERE project_run.stream_id = s.stream_id
-                              AND project_run.env_id = s.env_id
-                              AND project_build.project_id = ?
-                        )
-                        "#,
-                    );
+                    query.push_str(&project_streams_sqlite(from_runs));
                 }
-
-                if time_range_cutoff.is_some() {
-                    query.push_str(" AND ");
-                    query.push_str(&since_clause("s.created_at"));
-                }
-
-                let id_search = IdSearch::parse(search_term);
+                query.push_str(&since);
 
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
@@ -1003,52 +823,11 @@ impl StreamSummary {
                     query.push_str(" AND LOWER(HEX(s.stream_id)) LIKE ?");
                 }
 
-                query.push_str(" ORDER BY s.created_at DESC LIMIT ? OFFSET ?) ");
+                // `created_at` has whole seconds here. The rowid settles ties, so
+                // that both ways to read a page put them in the same order.
+                query.push_str(" ORDER BY s.created_at DESC, s.rowid DESC LIMIT ? OFFSET ?)");
 
-                query.push_str(
-                    r#"
-                    SELECT
-                        ps.stream_id,
-                        ps.env_id,
-                        COALESCE(
-                            json_group_array(DISTINCT LOWER(HEX(p.project_id))),
-                            '[]'
-                        ) as project_ids,
-                        COALESCE(
-                            json_group_array(DISTINCT p.name),
-                            '[]'
-                        ) as project_names,
-                        ps.started_at as start_time,
-                        CAST(ps.total_runs AS INTEGER) as total_runs,
-                        CAST(ps.total_events AS INTEGER) as total_events,
-                        ps.last_activity_at,
-                        (
-                            SELECT e.event_type
-                            FROM event e
-                            WHERE e.stream_id = ps.stream_id AND e.env_id = ps.env_id
-                            ORDER BY e.created_at DESC
-                            LIMIT 1
-                        ) as latest_event_type,
-                        (
-                            SELECT COALESCE(
-                                json_extract(e.event_data, '$.fn'),
-                                (SELECT c.function_name FROM call c WHERE c.run_id = latest_run.run_id AND c.parent_call_id IS NULL ORDER BY COALESCE(c.line, 0) > 0 DESC, c.start_time DESC, c.call_id DESC LIMIT 1),
-                                (SELECT t.function_name FROM task t WHERE t.run_id = latest_run.run_id LIMIT 1)
-                            )
-                            FROM run latest_run
-                            LEFT JOIN event e ON latest_run.event_id = e.event_id
-                            WHERE latest_run.stream_id = ps.stream_id AND latest_run.env_id = ps.env_id
-                            ORDER BY latest_run.start_time DESC
-                            LIMIT 1
-                        ) as latest_run_fn
-                    FROM page_streams ps
-                    LEFT JOIN run r ON ps.stream_id = r.stream_id
-                    LEFT JOIN build b ON r.build_id = b.build_id
-                    LEFT JOIN project p ON b.project_id = p.project_id
-                    GROUP BY ps.stream_id, ps.env_id, ps.started_at, ps.last_activity_at, ps.total_runs, ps.total_events, ps.created_at
-                    ORDER BY ps.created_at DESC
-                    "#,
-                );
+                query.push_str(SUMMARIES_SQLITE);
 
                 let mut db_query =
                     sqlx::query_as::<_, StreamSummary>(sqlx::AssertSqlSafe(query.as_str()))
@@ -1056,6 +835,9 @@ impl StreamSummary {
 
                 if let Some(project_id) = project_id {
                     db_query = db_query.bind(project_id);
+                    if from_runs {
+                        db_query = db_query.bind(env_id);
+                    }
                 }
 
                 if let Some(cutoff) = time_range_cutoff {
@@ -1096,6 +878,7 @@ impl StreamSummary {
         time_range_cutoff: Option<chrono::DateTime<chrono::Utc>>,
         search_term: Option<&str>,
     ) -> Result<i64, StreamError> {
+        let id_search = IdSearch::parse(search_term);
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 let mut query = String::from(
@@ -1110,27 +893,13 @@ impl StreamSummary {
 
                 if project_id.is_some() {
                     param_count += 1;
-                    query.push_str(&format!(
-                        r#"
-                        AND EXISTS (
-                            SELECT 1
-                            FROM run project_run
-                            JOIN build project_build ON project_run.build_id = project_build.build_id
-                            WHERE project_run.stream_id = s.stream_id
-                              AND project_run.env_id = s.env_id
-                              AND project_build.project_id = ${}
-                        )
-                        "#,
-                        param_count
-                    ));
+                    query.push_str(&format!(" AND {STREAM_HAS_PROJECT} $2)"));
                 }
 
                 if time_range_cutoff.is_some() {
                     param_count += 1;
-                    query.push_str(&format!(" AND s.created_at >= ${}", param_count));
+                    query.push_str(&format!(" AND s.started_at >= ${}", param_count));
                 }
-
-                let id_search = IdSearch::parse(search_term);
 
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
@@ -1189,26 +958,13 @@ impl StreamSummary {
                 );
 
                 if project_id.is_some() {
-                    query.push_str(
-                        r#"
-                        AND EXISTS (
-                            SELECT 1
-                            FROM run project_run
-                            JOIN build project_build ON project_run.build_id = project_build.build_id
-                            WHERE project_run.stream_id = s.stream_id
-                              AND project_run.env_id = s.env_id
-                              AND project_build.project_id = ?
-                        )
-                        "#,
-                    );
+                    query.push_str(&project_streams_sqlite(id_search.is_none()));
                 }
 
                 if time_range_cutoff.is_some() {
                     query.push_str(" AND ");
                     query.push_str(&since_clause("s.created_at"));
                 }
-
-                let id_search = IdSearch::parse(search_term);
 
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
@@ -1227,6 +983,9 @@ impl StreamSummary {
 
                 if let Some(project_id) = project_id {
                     db_query = db_query.bind(project_id);
+                    if id_search.is_none() {
+                        db_query = db_query.bind(env_id);
+                    }
                 }
 
                 if let Some(cutoff) = time_range_cutoff {

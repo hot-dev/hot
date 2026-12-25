@@ -398,6 +398,96 @@ mod tests {
         assert_eq!(health.unwrap()[0].total_runs, 2);
     }
 
+    /// The windows and counts that keep a run by its age, type and status.
+    #[tokio::test]
+    async fn run_counts_leave_out_task_runs_and_older_ones() {
+        use crate::db::{
+            agent::AgentStats,
+            run::{Run, RunScope, RunType},
+        };
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("DELETE FROM run").execute(pool).await.unwrap();
+        // (minutes ago, status, type): inside and outside a 24-hour window.
+        let runs = [
+            (1, 2, RunType::Call),
+            (23 * 60 + 58, 3, RunType::Event),
+            (24 * 60 + 2, 2, RunType::Event),
+            (30 * 60, 4, RunType::Call),
+            (5, 2, RunType::Task),
+            (6, 1, RunType::Task),
+        ];
+        for rfc3339 in [true, false] {
+            for (minutes, status, run_type) in &runs {
+                let at = Utc::now() - chrono::Duration::minutes(*minutes);
+                let at = if rfc3339 {
+                    at.to_rfc3339()
+                } else {
+                    at.format("%Y-%m-%d %H:%M:%S").to_string()
+                };
+                sqlx::query(
+                    "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, start_time, stop_time, status_id, agent_type) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, '::demo/Agent')",
+                )
+                .bind(uuid::Uuid::now_v7())
+                .bind(data.env_id)
+                .bind(data.stream_id)
+                .bind(data.build_id)
+                .bind(run_type.as_id())
+                .bind(at)
+                .bind(*status as i16)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+
+        let env = &data.env_id;
+        let stats = AgentStats::get_agent_run_stats(&db, env, "::demo/Agent", 24)
+            .await
+            .unwrap();
+        assert_eq!((stats.total_runs, stats.ok_runs, stats.err_runs), (8, 4, 2));
+        let stats = AgentStats::get_agent_run_stats(&db, env, "::demo/Other", 24)
+            .await
+            .unwrap();
+        assert_eq!((stats.total_runs, stats.avg_duration_ms), (0, None));
+
+        let counts = Run::get_all_status_counts_by_env(&db, env).await.unwrap();
+        assert_eq!(
+            [
+                counts.total,
+                counts.running,
+                counts.succeeded,
+                counts.failed,
+                counts.cancelled
+            ],
+            [8, 0, 4, 2, 2]
+        );
+        let count = async |project: Option<&uuid::Uuid>,
+                           statuses: Option<&[&str]>,
+                           search: Option<&str>| {
+            let scope = RunScope {
+                project_id: project,
+                ..RunScope::default()
+            };
+            Run::get_filtered_count_by_env(&db, env, statuses, None, None, scope, search)
+                .await
+                .unwrap()
+        };
+        let (project, other) = (Some(&data.project_id), uuid::Uuid::now_v7());
+        assert_eq!(count(None, None, None).await, 8);
+        assert_eq!(count(None, Some(&["failed"][..]), None).await, 2);
+        assert_eq!(count(project, None, None).await, 8);
+        assert_eq!(count(Some(&other), None, None).await, 0);
+        // The search reads the project's name.
+        assert_eq!(count(None, None, Some("test-proj")).await, 8);
+        assert_eq!(count(project, None, Some("test-proj")).await, 8);
+        assert_eq!(count(None, None, Some("nothing-like-it")).await, 0);
+    }
+
     #[test]
     fn test_from_conf_defaults() {
         let conf = Val::map_empty();

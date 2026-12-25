@@ -124,6 +124,129 @@ async fn cancel_requests_and_mcp_tasks_stay_in_their_env(
     Ok(())
 }
 
+/// A stream subscription's poll reads the versions of the stream's newest runs
+/// and tasks, and by ID the rows it reports. Both must give what reading every
+/// row gives, and nothing of another environment.
+async fn a_streams_rows_by_id_match_its_newest_rows(
+    admin: &sqlx::PgPool,
+    [a, b]: [&db::DatabasePool; 2],
+    env_a: Uuid,
+    build_a: Uuid,
+    user: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use db::run::{RunHead, RunType};
+    use db::task::{StreamTaskVersion, TaskVersion};
+    use db::{Event, Run, Stream, Task};
+    let stream = Uuid::now_v7();
+    let event = Uuid::now_v7();
+    Stream::create_or_get_stream(a, stream, env_a).await?;
+    let now = chrono::Utc::now();
+    let call = serde_json::json!({"fn": "::rls/called"});
+    Event::insert_event(
+        a, &event, &env_a, &stream, "hot:call", &call, now, &user, None,
+    )
+    .await?;
+    let mut origin = None;
+    for i in 1..=5i64 {
+        let run = Uuid::now_v7();
+        // Not in ID order, and the last one is the newest.
+        let start = now + chrono::Duration::seconds(i * 4 % 7);
+        Run::insert_run(
+            a,
+            &run,
+            &env_a,
+            &stream,
+            Some(&build_a),
+            RunType::Event.as_id(),
+            origin.as_ref(),
+            &user,
+            Some(start),
+            None,
+        )
+        .await?;
+        let task = Uuid::now_v7();
+        Task::insert(
+            a,
+            &task,
+            &env_a,
+            &stream,
+            &build_a,
+            Some(&run),
+            "::rls/job",
+            Some(&serde_json::json!({"text": "héllo 💥"})),
+            None,
+            "code",
+            60_000,
+            Some(&user),
+        )
+        .await?;
+        if i % 2 == 0 {
+            Run::fail_run(a, &run, "böom 💥").await?;
+            assert!(Task::mark_running(a, &task).await?);
+        }
+        origin = Some(run);
+    }
+    sqlx::query("UPDATE hot.run SET event_id=$1 WHERE run_id=$2")
+        .bind(event)
+        .bind(origin)
+        .execute(admin)
+        .await?;
+
+    for limit in [1, 4, 100] {
+        let runs = Run::get_runs_by_stream(a, &stream, &env_a, Some(limit), None).await?;
+        assert_eq!(runs.len() as i64, limit.min(5));
+        assert_eq!(runs[0].event_fn.as_deref(), Some("::rls/called"));
+        let expected: Vec<RunHead> = runs
+            .iter()
+            .map(|run| RunHead {
+                run_id: run.run_id,
+                origin_run_id: run.origin_run_id,
+                run_type_id: run.run_type_id,
+                stop_time: run.stop_time,
+                retry_attempt: run.retry_attempt,
+            })
+            .collect();
+        let heads = Run::get_heads_by_stream(a, &stream, &env_a, limit).await?;
+        assert_eq!(heads, expected);
+        let ids: Vec<Uuid> = heads.iter().map(|head| head.run_id).collect();
+        let by_id = Run::get_runs_by_ids(a, &ids).await?;
+        assert_eq!(format!("{by_id:?}"), format!("{runs:?}"));
+        assert!(Run::get_runs_by_ids(b, &ids).await?.is_empty());
+
+        let tasks = Task::get_by_stream(a, &stream, &env_a, Some(limit)).await?;
+        assert_eq!(tasks.len() as i64, limit.min(5));
+        let expected: Vec<StreamTaskVersion> = tasks
+            .iter()
+            .map(|task| StreamTaskVersion {
+                task_id: task.task_id,
+                version: TaskVersion::from(task),
+            })
+            .collect();
+        let versions = Task::get_versions_by_stream(a, &stream, &env_a, limit).await?;
+        assert_eq!(versions, expected);
+        let ids: Vec<Uuid> = versions.iter().map(|task| task.task_id).collect();
+        let by_id = Task::get_by_ids(a, &ids).await?;
+        assert_eq!(format!("{by_id:?}"), format!("{tasks:?}"));
+        assert!(Task::get_by_ids(b, &ids).await?.is_empty());
+    }
+    let heads = Run::get_heads_by_stream(b, &stream, &env_a, 100).await?;
+    assert!(heads.is_empty());
+    let versions = Task::get_versions_by_stream(b, &stream, &env_a, 100).await?;
+    assert!(versions.is_empty());
+    assert_eq!(Stream::get_env_id(a, stream).await?, Some(env_a));
+    assert_eq!(Stream::get_env_id(b, stream).await?, None);
+
+    for sql in [
+        "DELETE FROM hot.task WHERE stream_id=$1",
+        "UPDATE hot.run SET origin_run_id=NULL WHERE stream_id=$1",
+        "DELETE FROM hot.run WHERE stream_id=$1",
+        "DELETE FROM hot.event WHERE stream_id=$1",
+    ] {
+        sqlx::query(sql).bind(stream).execute(admin).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn scoped_pool_enforces_isolation_under_a_restricted_login()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2847,6 +2970,8 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
         plan_tx.rollback().await?;
     }
 
+    a_streams_rows_by_id_match_its_newest_rows(&admin, [&db_a, &db_b], env_a, build_a, user)
+        .await?;
     sqlx::query("DELETE FROM hot.task WHERE task_id=$1")
         .bind(queued_task)
         .execute(&admin)

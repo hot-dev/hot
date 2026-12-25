@@ -467,13 +467,26 @@ impl Build {
     }
 
     pub fn runtime_version_error_message(&self) -> Option<String> {
-        if !self.is_bundle() {
+        Self::runtime_version_error(
+            self.build_type_id,
+            self.engine_version.as_deref(),
+            self.hot_std_version.as_deref(),
+        )
+    }
+
+    /// As `runtime_version_error_message`, from a build's columns.
+    pub fn runtime_version_error(
+        build_type_id: i16,
+        engine_version: Option<&str>,
+        hot_std_version: Option<&str>,
+    ) -> Option<String> {
+        if build_type_id != Self::BUILD_TYPE_BUNDLE {
             return None;
         }
 
         crate::version::check_runtime_version_compatibility(
-            self.engine_version.as_deref(),
-            self.hot_std_version.as_deref(),
+            engine_version,
+            hot_std_version,
             crate::version::current_runtime_version(),
         )
         .error

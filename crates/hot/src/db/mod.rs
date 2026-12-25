@@ -8,9 +8,9 @@ use uuid::Uuid;
 
 /// Decode fleet reads one row at a time. A malformed legacy JSON column must
 /// not stop reconciliation or scheduling for every other tenant.
-pub(crate) async fn collect_decodable_page<T>(
+pub(crate) async fn collect_decodable<T>(
     mut rows: impl futures::Stream<Item = Result<T, sqlx::Error>> + Unpin,
-) -> Result<(Vec<T>, usize), sqlx::Error> {
+) -> Result<Vec<T>, sqlx::Error> {
     use futures::StreamExt;
     let mut decoded = Vec::new();
     let mut count = 0;
@@ -24,12 +24,7 @@ pub(crate) async fn collect_decodable_page<T>(
             Err(error) => return Err(error),
         }
     }
-    Ok((decoded, count))
-}
-pub(crate) async fn collect_decodable<T>(
-    rows: impl futures::Stream<Item = Result<T, sqlx::Error>> + Unpin,
-) -> Result<Vec<T>, sqlx::Error> {
-    Ok(collect_decodable_page(rows).await?.0)
+    Ok(decoded)
 }
 
 /// Whether `error` is the database failing to answer, which says nothing
@@ -262,8 +257,8 @@ pub use org_note::{OrgNote, OrgNoteError};
 pub use project::{Project, ProjectError};
 pub use run::{Run, RunError, RunStatus, RunStatusParseError};
 pub use schedule::{
-    AT_SCHEDULE_PREFIX, RECURRING_SCHEDULE_FORMS, Schedule, ScheduleError,
-    ScheduleIntervalValidation, SchedulePolicy, ScheduleType, ScheduleWithProject,
+    AT_SCHEDULE_PREFIX, DueSchedule, RECURRING_SCHEDULE_FORMS, RecurringSchedule, Schedule,
+    ScheduleError, ScheduleIntervalValidation, SchedulePolicy, ScheduleType, ScheduleWithProject,
     normalize_recurring_schedule_expression, parse_cron, parse_schedule_expression,
     parse_schedule_expression_at, validate_recurring_schedule_interval,
 };
@@ -1262,20 +1257,38 @@ const MIN_POSTGRES_VERSION_NUM: u32 = MIN_POSTGRES_MAJOR * 10_000;
 const MIGRATION_LOCK_RETRIES: u32 = 5;
 /// Indexes that `-- no-transaction` migrations build concurrently.
 const CONCURRENT_INDEXES: &[&str] = &[
+    "run_build_start_time_idx",
+    "run_env_agent_start_time_idx",
+    "file_env_updated_at_idx",
+    "alert_org_created_at_idx",
     "call_env_start_time_size_idx",
     "event_outbox_due_idx",
     "event_env_event_time_idx",
     "event_stream_event_time_idx",
     "email_queue_sending_idx",
     "blob_ref_call_active_idx",
+    "idx_task_env_status_created_at",
+    "run_stream_start_time_idx",
+    "idx_task_queued_created_at",
+    "idx_store_map_entry_key_hash",
 ];
 /// Taken around every migrator's work, and only ever polled for.
 const MIGRATOR_LOCK: i64 = 0x484f_545f_4d49_4752;
 const MIGRATOR_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-async fn set_lock_timeout(conn: &mut sqlx::PgConnection, ms: i64) -> Result<(), sqlx::Error> {
-    conn.execute(sqlx::AssertSqlSafe(format!("set lock_timeout = {ms}")))
-        .await?;
+/// The timeouts for migrations of one kind. `reset` returns to the statement
+/// timeout that the role, the database or the URI set, if any.
+async fn set_migration_timeouts(
+    conn: &mut sqlx::PgConnection,
+    no_tx: bool,
+    lock_timeout_ms: i64,
+) -> Result<(), sqlx::Error> {
+    let timeouts = if no_tx {
+        "set lock_timeout = 0; set statement_timeout = 0".to_string()
+    } else {
+        format!("set lock_timeout = {lock_timeout_ms}; reset statement_timeout")
+    };
+    conn.execute(sqlx::AssertSqlSafe(timeouts)).await?;
     Ok(())
 }
 
@@ -1301,13 +1314,15 @@ async fn clear_interrupted_index_builds(conn: &mut sqlx::PgConnection) -> Result
 
 /// A concurrent index build blocks no traffic, but it waits for every older
 /// transaction, including read-only ones, and a lock timeout there would throw
-/// away the finished build. So migrations marked `-- no-transaction` run without one.
+/// away the finished build. So migrations marked `-- no-transaction` run without
+/// one, and without a statement timeout, which would cancel a long build or
+/// backfill and isn't retried.
 async fn run_pending_migrations(
     migrator: &sqlx::migrate::Migrator,
     conn: &mut sqlx::PgConnection,
     lock_timeout_ms: i64,
 ) -> Result<(), sqlx::migrate::MigrateError> {
-    set_lock_timeout(conn, 0).await?;
+    set_migration_timeouts(conn, true, lock_timeout_ms).await?;
     clear_interrupted_index_builds(conn).await?;
     let ledger = no_ledger_yet(sqlx::query_as(LEDGER_QUERY).fetch_all(&mut *conn).await)?;
     // Consecutive migrations of a kind share a run, under the timeout for that kind.
@@ -1324,18 +1339,18 @@ async fn run_pending_migrations(
     for (through, no_tx) in runs {
         if no_tx && ledger.iter().all(|(version, _)| *version != through) {
             tracing::info!(
-                "Rebuilding an index through migration {through:03}. Traffic keeps running, but \
-                 this reads the whole table and waits for older transactions to finish"
+                "Running migrations through {through:03} while traffic keeps running. This may \
+                 read a whole table and wait for older transactions to finish"
             );
         }
-        set_lock_timeout(conn, if no_tx { 0 } else { lock_timeout_ms }).await?;
+        set_migration_timeouts(conn, no_tx, lock_timeout_ms).await?;
         // `run_to` takes `Acquire`, whose future isn't `Send`, and `hot app` runs
         // this on a spawned task.
         migrator
             .run_direct(Some(through), &mut *conn, false)
             .await?;
     }
-    set_lock_timeout(conn, lock_timeout_ms).await?;
+    set_migration_timeouts(conn, false, lock_timeout_ms).await?;
     Ok(())
 }
 

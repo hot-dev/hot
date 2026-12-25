@@ -195,40 +195,115 @@ impl ScheduleLog {
         Ok(log_id)
     }
 
-    /// Get the last execution time for a schedule
-    /// Returns the most recent scheduled_time from the log
-    pub async fn get_last_execution_time(
+    /// Record that a schedule's event is in the queue: nothing owes its
+    /// enqueue any more, the execution is logged, and a `spent` schedule, a
+    /// one-time one, is inactive. All of it or none, so an execution that
+    /// isn't logged is still owed.
+    pub async fn record_execution(
         db: &crate::db::DatabasePool,
         schedule_id: &Uuid,
-    ) -> Result<Option<DateTime<Utc>>, ScheduleLogError> {
+        event_id: &Uuid,
+        scheduled_time: DateTime<Utc>,
+        is_backfill: bool,
+        spent: bool,
+    ) -> Result<(), ScheduleLogError> {
+        let log_id = Uuid::now_v7();
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
-                Self::get_last_execution_time_postgres(pool, schedule_id).await
+                sqlx::query(
+                    "WITH settled AS (
+                         UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL
+                         WHERE event_id = $3 AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)
+                     ), spent AS (
+                         UPDATE schedule SET active = false, deactivated_at = $6
+                         WHERE schedule_id = $2 AND active = true AND $7
+                     )
+                     INSERT INTO schedule_log (log_id, schedule_id, event_id, scheduled_time, is_backfill)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(log_id)
+                .bind(schedule_id)
+                .bind(event_id)
+                .bind(scheduled_time)
+                .bind(is_backfill)
+                .bind(Utc::now())
+                .bind(spent)
+                .execute(pool)
+                .await?;
             }
             crate::db::DatabasePool::Sqlite(pool) => {
-                Self::get_last_execution_time_sqlite(pool, schedule_id).await
+                let mut tx = pool.begin().await?;
+                sqlx::query("UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = ? AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)")
+                    .bind(event_id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "INSERT OR IGNORE INTO schedule_log (log_id, schedule_id, event_id, scheduled_time, is_backfill)
+                     VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(log_id)
+                .bind(schedule_id)
+                .bind(event_id)
+                .bind(scheduled_time)
+                .bind(if is_backfill { 1 } else { 0 })
+                .execute(&mut *tx)
+                .await?;
+                if spent {
+                    sqlx::query("UPDATE schedule SET active = 0, deactivated_at = ? WHERE schedule_id = ? AND active = 1")
+                        .bind(Utc::now())
+                        .bind(schedule_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// When each of `schedule_ids` last executed: the most recent
+    /// scheduled_time from the log. One that never did has none.
+    pub async fn get_last_execution_times(
+        db: &crate::db::DatabasePool,
+        schedule_ids: &[Uuid],
+    ) -> Result<AHashMap<Uuid, DateTime<Utc>>, ScheduleLogError> {
+        if schedule_ids.is_empty() {
+            return Ok(AHashMap::new());
+        }
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => {
+                let times: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+                    "SELECT s.schedule_id, l.scheduled_time
+                     FROM unnest($1::uuid[]) AS s(schedule_id)
+                     CROSS JOIN LATERAL (
+                         SELECT scheduled_time
+                         FROM schedule_log
+                         WHERE schedule_id = s.schedule_id
+                         ORDER BY scheduled_time DESC
+                         LIMIT 1
+                     ) l",
+                )
+                .bind(schedule_ids)
+                .fetch_all(pool)
+                .await?;
+                Ok(times.into_iter().collect())
+            }
+            crate::db::DatabasePool::Sqlite(pool) => {
+                let mut times = AHashMap::new();
+                for schedule_id in schedule_ids {
+                    if let Some(time) =
+                        Self::get_last_execution_time_sqlite(pool, schedule_id).await?
+                    {
+                        times.insert(*schedule_id, time);
+                    }
+                }
+                Ok(times)
             }
         }
     }
 
-    async fn get_last_execution_time_postgres(
-        pool: &crate::db::ScopedPgPool,
-        schedule_id: &Uuid,
-    ) -> Result<Option<DateTime<Utc>>, ScheduleLogError> {
-        let result: Option<(DateTime<Utc>,)> = sqlx::query_as(
-            "SELECT scheduled_time
-             FROM schedule_log
-             WHERE schedule_id = $1
-             ORDER BY scheduled_time DESC
-             LIMIT 1",
-        )
-        .bind(schedule_id)
-        .fetch_optional(pool)
-        .await?;
-
-        Ok(result.map(|(time,)| time))
-    }
-
+    /// The most recent scheduled_time from the log
     async fn get_last_execution_time_sqlite(
         pool: &Pool<Sqlite>,
         schedule_id: &Uuid,
@@ -443,9 +518,9 @@ mod tests {
                 }
 
                 // Test query
-                match ScheduleLog::get_last_execution_time(&db, &schedule_id).await {
-                    Ok(time) => {
-                        println!("✅ Query succeeded: {:?}", time);
+                match ScheduleLog::get_last_execution_times(&db, &[schedule_id]).await {
+                    Ok(times) => {
+                        println!("✅ Query succeeded: {:?}", times);
                     }
                     Err(e) => {
                         println!("⚠️  Query failed (expected without schema): {}", e);

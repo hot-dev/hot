@@ -13,6 +13,7 @@ mod postgres_advisory_lock;
 mod postgres_queue_correctness;
 mod postgres_rls;
 mod postgres_upgrade;
+mod project_listings;
 mod queue_conformance;
 mod schema_parity;
 mod sqlite_upgrade;

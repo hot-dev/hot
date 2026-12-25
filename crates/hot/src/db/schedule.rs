@@ -614,6 +614,66 @@ pub struct ScheduleWithProject {
     pub project_name: String,
 }
 
+/// The one-time schedules due by `$1`, in every environment or in `$2`.
+///
+/// MATERIALIZED makes the plan start from the due schedules, which
+/// `idx_schedule_active_run_at` finds, and look up the builds of those. Left to
+/// choose, PostgreSQL walks every org's builds first, and this runs every second.
+#[doc(hidden)]
+pub const DUE_AT_SCHEDULES_PG: &str = "WITH due AS MATERIALIZED (SELECT * FROM schedule WHERE active = true AND run_at <= $1)
+     SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at, p.env_id, p.project_id, b.created_by_user_id AS build_created_by_user_id
+     FROM due s
+     JOIN build b ON s.build_id = b.build_id
+     JOIN project p ON b.project_id = p.project_id
+     JOIN env qe ON qe.env_id=p.env_id JOIN org qo ON qo.org_id=qe.org_id JOIN org qr ON qr.org_id=CASE WHEN qo.parent_org_id IS NULL THEN qo.org_id ELSE qo.parent_org_id END
+     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active'
+     AND b.deployed = true
+     AND b.runtime_status = 'ready'
+     AND b.active = true
+     AND p.active = true
+     AND ($2::uuid IS NULL OR qe.env_id=$2)
+     ORDER BY s.run_at";
+
+/// `DUE_AT_SCHEDULES_PG` for SQLite, which binds the environment twice. Without
+/// statistics SQLite would take the index on `active` alone, and read every
+/// active schedule.
+const DUE_AT_SCHEDULES_SQLITE: &str = "WITH due AS MATERIALIZED (SELECT * FROM schedule INDEXED BY idx_schedule_active_run_at WHERE active = 1 AND run_at <= ?)
+     SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at, p.env_id, p.project_id, b.created_by_user_id AS build_created_by_user_id
+     FROM due s
+     JOIN build b ON s.build_id = b.build_id
+     JOIN project p ON b.project_id = p.project_id
+     JOIN env qe ON qe.env_id=p.env_id JOIN org qo ON qo.org_id=qe.org_id JOIN org qr ON qr.org_id=CASE WHEN qo.parent_org_id IS NULL THEN qo.org_id ELSE qo.parent_org_id END
+     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active'
+     AND b.deployed = 1
+     AND b.runtime_status = 'ready'
+     AND b.active = 1
+     AND p.active = 1
+     AND (? IS NULL OR qe.env_id=?)
+     ORDER BY s.run_at";
+
+/// A one-time schedule that came due, with the owners of the event it fires.
+#[derive(Debug, Clone, FromRow)]
+pub struct DueSchedule {
+    #[sqlx(flatten)]
+    pub schedule: Schedule,
+    pub env_id: Uuid,
+    pub project_id: Uuid,
+    pub build_created_by_user_id: Uuid,
+}
+
+/// A recurring schedule of a deployed build, with what the scheduler checks
+/// before it runs one: the account whose plan limits it, and the Hot version
+/// its build was made with.
+#[derive(Debug, Clone, FromRow)]
+pub struct RecurringSchedule {
+    #[sqlx(flatten)]
+    pub schedule: Schedule,
+    pub org_id: Uuid,
+    pub build_type_id: i16,
+    pub engine_version: Option<String>,
+    pub hot_std_version: Option<String>,
+}
+
 impl Schedule {
     /// Get schedule by ID
     pub async fn get_schedule(
@@ -1973,72 +2033,43 @@ impl Schedule {
         Ok(())
     }
 
-    /// Get all schedules for deployed builds (only for active projects)
-    pub async fn get_schedules_for_deployed_builds(
+    /// Every recurring schedule the scheduler runs. One statement reads them
+    /// all, so the set is of one moment: a schedule that a deployment moves
+    /// between two pages would read as removed.
+    pub async fn get_recurring_schedules_for_environment(
         db: &crate::db::DatabasePool,
-        limit: Option<i64>,
-        offset: Option<i64>,
-    ) -> Result<Vec<Schedule>, ScheduleError> {
-        Self::get_schedules_for_environment(db, limit, offset, None).await
-    }
-
-    pub async fn get_schedules_for_environment(
-        db: &crate::db::DatabasePool,
-        limit: Option<i64>,
-        offset: Option<i64>,
         env_id: Option<Uuid>,
-    ) -> Result<Vec<Schedule>, ScheduleError> {
-        Ok(
-            Self::get_schedules_page_for_environment(db, limit, offset, env_id)
-                .await?
-                .0,
-        )
-    }
-
-    pub async fn get_schedules_page_for_environment(
-        db: &crate::db::DatabasePool,
-        limit: Option<i64>,
-        offset: Option<i64>,
-        env_id: Option<Uuid>,
-    ) -> Result<(Vec<Schedule>, usize), ScheduleError> {
-        let limit = limit.unwrap_or(1000); // Default to a large number since this is for scheduler sync
-        let offset = offset.unwrap_or(0);
-
+    ) -> Result<Vec<RecurringSchedule>, ScheduleError> {
+        // `run_at` rules out the one-time schedules before the row-level policy
+        // runs on each, which a pattern on `cron` can't. The pattern is for one
+        // whose time the database couldn't read.
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                let schedules = crate::db::collect_decodable_page(sqlx::query_as::<_, Schedule>(
-                    "SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at
+                let schedules = crate::db::collect_decodable(sqlx::query_as::<_, RecurringSchedule>(
+                    "SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at, qe.org_id, b.build_type_id, b.engine_version, b.hot_std_version
                      FROM schedule s
                      JOIN build b ON s.build_id = b.build_id
                      JOIN project p ON b.project_id = p.project_id
                      JOIN env qe ON qe.env_id=p.env_id JOIN org qo ON qo.org_id=qe.org_id JOIN org qr ON qr.org_id=CASE WHEN qo.parent_org_id IS NULL THEN qo.org_id ELSE qo.parent_org_id END
-                     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active' AND s.active = true AND b.deployed = true AND b.runtime_status = 'ready' AND b.active = true AND p.active = true
-                     AND ($3::uuid IS NULL OR qe.env_id=$3)
-                     ORDER BY s.cron, s.ns, s.var, s.schedule_id
-                     LIMIT $1 OFFSET $2"
+                     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active' AND s.active = true AND s.run_at IS NULL AND s.cron NOT LIKE '@at:%' AND b.deployed = true AND b.runtime_status = 'ready' AND b.active = true AND p.active = true
+                     AND ($1::uuid IS NULL OR qe.env_id=$1)"
                 )
-                .bind(limit)
-                .bind(offset)
                 .bind(env_id)
                 .fetch(pg_pool)).await?;
                 Ok(schedules)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let schedules = crate::db::collect_decodable_page(sqlx::query_as::<_, Schedule>(
-                    "SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at
+                let schedules = crate::db::collect_decodable(sqlx::query_as::<_, RecurringSchedule>(
+                    "SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at, qe.org_id, b.build_type_id, b.engine_version, b.hot_std_version
                      FROM schedule s
                      JOIN build b ON s.build_id = b.build_id
                      JOIN project p ON b.project_id = p.project_id
                      JOIN env qe ON qe.env_id=p.env_id JOIN org qo ON qo.org_id=qe.org_id JOIN org qr ON qr.org_id=CASE WHEN qo.parent_org_id IS NULL THEN qo.org_id ELSE qo.parent_org_id END
-                     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active' AND s.active = 1 AND b.deployed = 1 AND b.runtime_status = 'ready' AND b.active = 1 AND p.active = 1
-                     AND (? IS NULL OR qe.env_id=?)
-                     ORDER BY s.cron, s.ns, s.var, s.schedule_id
-                     LIMIT ? OFFSET ?"
+                     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active' AND s.active = 1 AND s.run_at IS NULL AND s.cron NOT LIKE '@at:%' AND b.deployed = 1 AND b.runtime_status = 'ready' AND b.active = 1 AND p.active = 1
+                     AND (? IS NULL OR qe.env_id=?)"
                 )
                 .bind(env_id)
                 .bind(env_id)
-                .bind(limit)
-                .bind(offset)
                 .fetch(sqlite_pool)).await?;
                 Ok(schedules)
             }
@@ -2050,7 +2081,7 @@ impl Schedule {
     pub async fn get_due_at_schedules(
         db: &crate::db::DatabasePool,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ScheduleWithProject>, ScheduleError> {
+    ) -> Result<Vec<DueSchedule>, ScheduleError> {
         Self::get_due_at_schedules_for_environment(db, now, None).await
     }
 
@@ -2058,60 +2089,28 @@ impl Schedule {
         db: &crate::db::DatabasePool,
         now: DateTime<Utc>,
         env_id: Option<Uuid>,
-    ) -> Result<Vec<ScheduleWithProject>, ScheduleError> {
-        let now_str = now.to_rfc3339();
-        let at_prefix = format!("{}%", AT_SCHEDULE_PREFIX);
-
+    ) -> Result<Vec<DueSchedule>, ScheduleError> {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                // For Postgres: extract the datetime from @at: prefix and compare
-                // cron format: @at:2024-01-15T10:30:00Z
-                let schedules = crate::db::collect_decodable(sqlx::query_as::<_, ScheduleWithProject>(
-                    "SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at, p.project_id, p.name as project_name
-                     FROM schedule s
-                     JOIN build b ON s.build_id = b.build_id
-                     JOIN project p ON b.project_id = p.project_id
-                     JOIN env qe ON qe.env_id=p.env_id JOIN org qo ON qo.org_id=qe.org_id JOIN org qr ON qr.org_id=CASE WHEN qo.parent_org_id IS NULL THEN qo.org_id ELSE qo.parent_org_id END
-                     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active' AND s.active = true
-                       AND b.deployed = true
-                       AND b.runtime_status = 'ready'
-                       AND b.active = true
-                       AND p.active = true
-                       AND s.cron LIKE $1
-                       AND CAST(SUBSTRING(s.cron FROM 5) AS TIMESTAMPTZ) <= $2
-                     AND ($3::uuid IS NULL OR qe.env_id=$3)
-                     ORDER BY CAST(SUBSTRING(s.cron FROM 5) AS TIMESTAMPTZ)"
+                let schedules = crate::db::collect_decodable(
+                    sqlx::query_as::<_, DueSchedule>(DUE_AT_SCHEDULES_PG)
+                        .bind(now)
+                        .bind(env_id)
+                        .fetch(pg_pool),
                 )
-                .bind(&at_prefix)
-                .bind(now)
-                .bind(env_id)
-                .fetch(pg_pool)).await?;
+                .await?;
                 Ok(schedules)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                // For SQLite: use SUBSTR to extract datetime and compare as text
-                // This works because ISO 8601 format is lexicographically sortable
-                let schedules = crate::db::collect_decodable(sqlx::query_as::<_, ScheduleWithProject>(
-                    "SELECT s.schedule_id, s.build_id, s.cron, s.ns, s.var, s.meta, s.value, s.file, s.line, s.\"column\", s.position, s.active, s.created_at, s.deactivated_at, p.project_id, p.name as project_name
-                     FROM schedule s
-                     JOIN build b ON s.build_id = b.build_id
-                     JOIN project p ON b.project_id = p.project_id
-                     JOIN env qe ON qe.env_id=p.env_id JOIN org qo ON qo.org_id=qe.org_id JOIN org qr ON qr.org_id=CASE WHEN qo.parent_org_id IS NULL THEN qo.org_id ELSE qo.parent_org_id END
-                     WHERE qe.active=true AND qo.active=true AND qr.active=true AND qo.lifecycle_state='active' AND qr.lifecycle_state='active' AND s.active = 1
-                       AND b.deployed = 1
-                       AND b.runtime_status = 'ready'
-                       AND b.active = 1
-                       AND p.active = 1
-                       AND s.cron LIKE ?
-                       AND SUBSTR(s.cron, 5) <= ?
-                     AND (? IS NULL OR qe.env_id=?)
-                     ORDER BY SUBSTR(s.cron, 5)"
+                let schedules = crate::db::collect_decodable(
+                    sqlx::query_as::<_, DueSchedule>(DUE_AT_SCHEDULES_SQLITE)
+                        // The one text form 053's triggers store.
+                        .bind(now.format("%Y-%m-%dT%H:%M:%S%.3f+00:00").to_string())
+                        .bind(env_id)
+                        .bind(env_id)
+                        .fetch(sqlite_pool),
                 )
-                .bind(&at_prefix)
-                .bind(&now_str)
-                .bind(env_id)
-                .bind(env_id)
-                .fetch(sqlite_pool)).await?;
+                .await?;
                 Ok(schedules)
             }
         }
@@ -3295,7 +3294,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scheduler_pages_past_corrupt_rows_and_rejects_deep_writes() {
+    async fn scheduler_reads_past_corrupt_rows_and_rejects_deep_writes() {
         let db = crate::db::test_db().await;
         let data = crate::db::insert_test_data(&db).await.unwrap();
         let crate::db::DatabasePool::Sqlite(pool) = &db else {
@@ -3333,16 +3332,12 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        let (rows, raw) = Schedule::get_schedules_page_for_environment(&db, Some(1), Some(0), None)
+        let rows = Schedule::get_recurring_schedules_for_environment(&db, None)
             .await
             .unwrap();
-        assert!(rows.is_empty());
-        assert_eq!(raw, 1);
-        let (rows, raw) = Schedule::get_schedules_page_for_environment(&db, Some(1), Some(1), None)
-            .await
-            .unwrap();
-        assert_eq!(raw, 1);
-        assert_eq!(rows[0].schedule_id, good);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].schedule.schedule_id, good);
+        assert_eq!(rows[0].org_id, data.org_id);
         let deep = (0..130).fold(serde_json::json!(0), |value, _| serde_json::json!([value]));
         assert!(
             Schedule::insert_schedule(
@@ -3369,13 +3364,15 @@ mod tests {
         let db = crate::db::test_db().await;
         let data = crate::db::insert_test_data(&db).await.unwrap();
         let now = Utc::now();
+        let mut schedules = scheduled_functions(
+            &format!("@at:{}", (now - chrono::Duration::minutes(1)).to_rfc3339()),
+            1,
+        );
+        schedules.extend(scheduled_functions("0 * * * * *", 2));
         Schedule::insert_schedules_for_build(
             &db,
             &data.build_id,
-            &scheduled_functions(
-                &format!("@at:{}", (now - chrono::Duration::minutes(1)).to_rfc3339()),
-                1,
-            ),
+            &schedules,
             &crate::lang::compiler::SendTargets::new(),
         )
         .await
@@ -3385,13 +3382,11 @@ mod tests {
             .unwrap();
         for env in [Some(Uuid::now_v7()), Some(data.env_id), None] {
             let expected = usize::from(env.is_none() || env == Some(data.env_id));
-            assert_eq!(
-                Schedule::get_schedules_for_environment(&db, None, None, env)
-                    .await
-                    .unwrap()
-                    .len(),
-                expected
-            );
+            let recurring = Schedule::get_recurring_schedules_for_environment(&db, env)
+                .await
+                .unwrap();
+            assert_eq!(recurring.len(), 2 * expected);
+            assert!(recurring.iter().all(|r| r.schedule.cron == "0 * * * * *"));
             assert_eq!(
                 Schedule::get_due_at_schedules_for_environment(&db, now, env)
                     .await
@@ -3400,6 +3395,142 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Every time a schedule can carry, and whether the poll at `now` fires it.
+    fn one_time_crons(now: DateTime<Utc>) -> Vec<(String, bool)> {
+        use chrono::{Duration, FixedOffset, SecondsFormat};
+        let at = |time: String| format!("{AT_SCHEDULE_PREFIX}{time}");
+        let offset = |hours: i32| FixedOffset::east_opt(hours * 3600).unwrap();
+        let (past, future) = (now - Duration::seconds(2), now + Duration::minutes(2));
+        vec![
+            (at(past.to_rfc3339()), true),
+            (at(future.to_rfc3339()), false),
+            (at(past.to_rfc3339_opts(SecondsFormat::Secs, true)), true),
+            (
+                at(future.to_rfc3339_opts(SecondsFormat::Nanos, true)),
+                false,
+            ),
+            // The clock reads the other way from the instant.
+            (at(past.with_timezone(&offset(9)).to_rfc3339()), true),
+            (at(future.with_timezone(&offset(-9)).to_rfc3339()), false),
+            (at(past.to_rfc3339().to_lowercase()), true),
+            // Past what PostgreSQL can store, and past year 9999.
+            (at("+262000-01-01T00:00:00+00:00".into()), false),
+            (at("+10239-01-01T00:00:00+00:00".into()), false),
+            (at("not a time".into()), false),
+            (at(String::new()), false),
+            ("0 * * * * *".into(), false),
+        ]
+    }
+
+    /// The poll finds exactly the schedules whose time has come, however the
+    /// row was written, and one it can't read stops neither the write nor it.
+    async fn assert_the_poll_reads_every_time(db: &crate::db::DatabasePool, build_id: &Uuid) {
+        let now = Utc::now();
+        let mut due = Vec::new();
+        for (cron, is_due) in one_time_crons(now) {
+            // As a release without `run_at` writes it.
+            let id = Uuid::now_v7();
+            let insert = "INSERT INTO schedule (schedule_id, build_id, cron, ns, var) VALUES ($1, $2, $3, '::app', $4)";
+            match db {
+                crate::db::DatabasePool::Postgres(pool) => {
+                    sqlx::query(insert)
+                        .bind(id)
+                        .bind(build_id)
+                        .bind(&cron)
+                        .bind(id.to_string())
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                }
+                crate::db::DatabasePool::Sqlite(pool) => {
+                    sqlx::query(insert)
+                        .bind(id)
+                        .bind(build_id)
+                        .bind(&cron)
+                        .bind(id.to_string())
+                        .execute(pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            if is_due {
+                due.push(id);
+            }
+        }
+        let poll = async |now| {
+            let mut ids: Vec<Uuid> = Schedule::get_due_at_schedules(db, now)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|found| found.schedule.build_id == *build_id)
+                .map(|found| found.schedule.schedule_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        due.sort();
+        assert_eq!(poll(now).await, due);
+        assert_eq!(poll(now + chrono::Duration::minutes(3)).await.len(), 7);
+
+        // A spent schedule leaves the poll, and comes back with its time.
+        assert!(Schedule::cancel_schedule(db, &due[0]).await.unwrap());
+        assert_eq!(poll(now).await, due[1..]);
+        let restore = "UPDATE schedule SET active = true WHERE schedule_id = $1";
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => {
+                sqlx::query(restore)
+                    .bind(due[0])
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            crate::db::DatabasePool::Sqlite(pool) => {
+                sqlx::query(restore)
+                    .bind(due[0])
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(poll(now).await, due);
+
+        let recurring = Schedule::get_recurring_schedules_for_environment(db, None)
+            .await
+            .unwrap();
+        let recurring: Vec<&str> = recurring
+            .iter()
+            .filter(|r| r.schedule.build_id == *build_id)
+            .map(|r| r.schedule.cron.as_str())
+            .collect();
+        assert_eq!(recurring, ["0 * * * * *"]);
+    }
+
+    #[tokio::test]
+    async fn the_poll_reads_every_time() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        crate::db::Build::deploy_build(&db, &data.build_id, &data.user_id)
+            .await
+            .unwrap();
+        assert_the_poll_reads_every_time(&db, &data.build_id).await;
+
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DUE_AT_SCHEDULES_SQLITE}"
+        )))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|step| step
+                .3
+                .contains("INDEX idx_schedule_active_run_at (run_at<?)")),
+            "{plan:?}"
+        );
     }
 
     #[tokio::test]
@@ -3902,9 +4033,43 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_a_schedule_is_one_call() {
+        let Some((db, [user, org, build])) = postgres_build().await else {
+            return;
+        };
+        assert_a_schedule_is_one_call(&db, &build).await;
+
+        // Arguments past the size of a btree entry still arm.
+        let at = chrono::Utc::now() + chrono::Duration::hours(1);
+        let long = serde_json::json!(["x".repeat(100_000)]);
+        let id = arm_at(&db, &build, at, long.clone()).await;
+        assert_eq!(arm_at(&db, &build, at, long).await, id);
+        Schedule::delete_schedules_by_build(&db, &build)
+            .await
+            .unwrap();
+        crate::db::Build::deploy_build(&db, &build, &user)
+            .await
+            .unwrap();
+        assert_repeating_schedule_at_quota(&db, &build, &org).await;
+        assert_repeats_pass_the_minimum_delay(&db, &build).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_the_poll_reads_every_time() {
+        let Some((db, [user, _, build])) = postgres_build().await else {
+            return;
+        };
+        crate::db::Build::deploy_build(&db, &build, &user)
+            .await
+            .unwrap();
+        assert_the_poll_reads_every_time(&db, &build).await;
+    }
+
+    /// A build of a new environment, as that environment, and its user, org
+    /// and build ids. None without a PostgreSQL to test against.
+    async fn postgres_build() -> Option<(crate::db::DatabasePool, [Uuid; 3])> {
         let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
             eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
-            return;
+            return None;
         };
         let conf = crate::val!({"uri": uri, "schema": "hot", "rls": {"enforce": false}});
         crate::db::run_migrations(&conf).await.unwrap();
@@ -3954,21 +4119,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_a_schedule_is_one_call(&db, &build).await;
-
-        // Arguments past the size of a btree entry still arm.
-        let at = chrono::Utc::now() + chrono::Duration::hours(1);
-        let long = serde_json::json!(["x".repeat(100_000)]);
-        let id = arm_at(&db, &build, at, long.clone()).await;
-        assert_eq!(arm_at(&db, &build, at, long).await, id);
-        Schedule::delete_schedules_by_build(&db, &build)
-            .await
-            .unwrap();
-        crate::db::Build::deploy_build(&db, &build, &user)
-            .await
-            .unwrap();
-        assert_repeating_schedule_at_quota(&db, &build, &org).await;
-        assert_repeats_pass_the_minimum_delay(&db, &build).await;
+        Some((db, [user, org, build]))
     }
 
     #[test]

@@ -116,6 +116,17 @@ pub(crate) fn sqlite_placeholders(len: usize) -> String {
     (0..len).map(|_| "?").collect::<Vec<_>>().join(", ")
 }
 
+/// SQL that keeps the rows whose lookup-table ID is one of `ids`; no IDs keep
+/// no rows.
+pub(crate) fn id_filter(column: &str, ids: impl Iterator<Item = i16>) -> String {
+    let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
+    if ids.is_empty() {
+        "1 = 0".to_string()
+    } else {
+        format!("{column} IN ({})", ids.join(", "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +229,12 @@ mod tests {
         assert_eq!(sqlite_placeholders(3), "?, ?, ?");
         assert_eq!(sqlite_placeholders(1), "?");
         assert_eq!(sqlite_placeholders(0), "");
+    }
+
+    #[test]
+    fn id_filter_lists_ids_and_keeps_nothing_without_any() {
+        assert_eq!(id_filter("t.x", [4].into_iter()), "t.x IN (4)");
+        assert_eq!(id_filter("t.x", [4, 6].into_iter()), "t.x IN (4, 6)");
+        assert_eq!(id_filter("t.x", [].into_iter()), "1 = 0");
     }
 }

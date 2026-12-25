@@ -2020,7 +2020,7 @@ pub async fn list_files_by_env(
                created_at, updated_at, created_by_user_id, updated_by_user_id
         FROM file
         WHERE {}
-        ORDER BY updated_at DESC
+        ORDER BY updated_at DESC, file_id DESC
         LIMIT ${} OFFSET ${}
         "#,
         where_clause,
@@ -2109,7 +2109,7 @@ pub async fn list_files_by_env(
                        created_at, updated_at, created_by_user_id, updated_by_user_id
                 FROM file
                 WHERE {}
-                ORDER BY updated_at DESC
+                ORDER BY updated_at DESC, rowid
                 LIMIT ? OFFSET ?
                 "#,
                 where_clause

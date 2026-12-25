@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{
     blob_store_from_ext, deserialize_clamped_limit, deserialize_clamped_offset,
-    rehydrate_payload_json,
+    rehydrate_payload_json, rehydrate_payloads,
 };
 use crate::{auth::AuthContext, rate_limit};
 
@@ -187,7 +187,7 @@ pub async fn list_runs(
         function: filters.function.as_deref(),
     };
 
-    let runs = Run::get_filtered_runs_by_env(
+    let mut runs = Run::get_filtered_runs_by_env(
         &db,
         &api_key.env_id,
         statuses.as_deref(),
@@ -223,9 +223,11 @@ pub async fn list_runs(
         )
     })?;
 
+    let results = runs.iter_mut().filter_map(|r| r.result.as_mut()).collect();
+    rehydrate_payloads(&db, blob_store.as_ref(), api_key.env_id, results).await;
+
     let mut run_responses: Vec<RunResponse> = Vec::with_capacity(runs.len());
     for r in runs {
-        let result = rehydrate_payload_json(&db, blob_store.as_ref(), r.env_id, r.result).await;
         run_responses.push(RunResponse {
             run_id: r.run_id,
             env_id: r.env_id,
@@ -237,7 +239,7 @@ pub async fn list_runs(
             stop_time: r.stop_time,
             origin_run_id: r.origin_run_id,
             event_id: r.event_id,
-            result,
+            result: r.result,
             project_id: r.project_id,
             project_name: r.project_name,
             retry_attempt: r.retry_attempt,

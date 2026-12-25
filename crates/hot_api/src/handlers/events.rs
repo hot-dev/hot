@@ -19,7 +19,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{ListQueryParams, blob_store_from_ext, rehydrate_payload_json};
+use super::{ListQueryParams, blob_store_from_ext, rehydrate_payload_json, rehydrate_payloads};
 use crate::ApiStateData;
 use crate::access_log::OptionalAccessId;
 use crate::auth::AuthContext;
@@ -888,7 +888,7 @@ pub async fn list_events(
         "Credential does not have read access to events",
     )?;
 
-    let events = Event::get_events_by_env(
+    let mut events = Event::get_events_by_env(
         &db,
         &api_key.env_id,
         Some(params.limit),
@@ -911,12 +911,12 @@ pub async fn list_events(
             )
         })?;
 
+    let payloads = events.iter_mut().map(|e| &mut e.event_data).collect();
+    rehydrate_payloads(&db, blob_store.as_ref(), api_key.env_id, payloads).await;
+
     let mut event_responses: Vec<EventResponse> = Vec::with_capacity(events.len());
     for e in events {
-        let mut event_data =
-            rehydrate_payload_json(&db, blob_store.as_ref(), e.env_id, Some(e.event_data))
-                .await
-                .unwrap_or(serde_json::Value::Null);
+        let mut event_data = e.event_data;
         hot::webhook_url::redact_event_data_json_for_display(&mut event_data);
         event_responses.push(EventResponse {
             event_id: e.event_id,
@@ -1065,14 +1065,15 @@ pub async fn get_event_runs(
         "Credential does not have read access to this event type",
     )?;
 
-    let runs = Event::get_runs_by_event(&db, &event_id, Some(params.limit), Some(params.offset))
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiErrorResponse::internal_error(&e.to_string())),
-            )
-        })?;
+    let mut runs =
+        Event::get_runs_by_event(&db, &event_id, Some(params.limit), Some(params.offset))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiErrorResponse::internal_error(&e.to_string())),
+                )
+            })?;
 
     let total = Event::get_run_count_by_event(&db, &event_id)
         .await
@@ -1083,9 +1084,11 @@ pub async fn get_event_runs(
             )
         })?;
 
+    let results = runs.iter_mut().filter_map(|r| r.result.as_mut()).collect();
+    rehydrate_payloads(&db, blob_store.as_ref(), api_key.env_id, results).await;
+
     let mut run_responses: Vec<RunResponse> = Vec::with_capacity(runs.len());
     for r in runs {
-        let result = rehydrate_payload_json(&db, blob_store.as_ref(), r.env_id, r.result).await;
         run_responses.push(RunResponse {
             run_id: r.run_id,
             env_id: r.env_id,
@@ -1097,7 +1100,7 @@ pub async fn get_event_runs(
             stop_time: r.stop_time,
             origin_run_id: r.origin_run_id,
             event_id: r.event_id,
-            result,
+            result: r.result,
             project_id: r.project_id,
             project_name: r.project_name,
             retry_attempt: r.retry_attempt,

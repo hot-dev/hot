@@ -24,17 +24,23 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const NULLABILITY_ENFORCED_BY_TRIGGER: &[&str] = &["org.active"];
 
 /// Indexes PostgreSQL has and SQLite cannot or need not: trigram search over
-/// store text, and store key text in byte order for prefix reads, which SQLite
-/// reads from its unique key because it stores keys as JSON text.
-const POSTGRES_ONLY_INDEXES: &[&str] =
-    &["idx_store_map_entry_text", "idx_store_map_entry_key_prefix"];
+/// store text, store key text in byte order for prefix reads, and store key
+/// hashes for reads by any other key. SQLite reads both from its unique key
+/// because it stores keys as JSON text.
+const POSTGRES_ONLY_INDEXES: &[&str] = &[
+    "idx_store_map_entry_text",
+    "idx_store_map_entry_key_prefix",
+    "idx_store_map_entry_key_hash",
+];
 
-/// Columns PostgreSQL has and SQLite need not: the text of string store keys,
-/// kept by a trigger, that the prefix index orders (SQLite compares the JSON
-/// key text itself), and the task changes counted during a period recount
-/// (SQLite holds its writer lock across the recount, so there are none).
+/// Columns PostgreSQL has and SQLite need not: the text of string store keys
+/// and the hash of the others, kept by a trigger, that store reads look up
+/// (SQLite compares the JSON key text itself), and the task changes counted
+/// during a period recount (SQLite holds its writer lock across the recount,
+/// so there are none).
 const POSTGRES_ONLY_COLUMNS: &[&str] = &[
     "store_map_entry.key_text",
+    "store_map_entry.key_hash",
     "usage_task.rollover_period",
     "usage_task.rollover_compute_units",
     "usage_task.rollover_duration_ms",

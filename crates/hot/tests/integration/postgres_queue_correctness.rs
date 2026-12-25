@@ -1514,6 +1514,20 @@ async fn postgres_run_listing_narrows_by_project_stream_and_function() {
 }
 
 #[tokio::test]
+async fn postgres_task_status_filters_and_polls_match_sqlite() {
+    let _schema_guard = POSTGRES_SCHEMA_TEST_LOCK.lock().await;
+    let Some((db, schema)) = postgres_db().await else {
+        return;
+    };
+    let data = db::insert_test_data(&db)
+        .await
+        .expect("test data should insert");
+    crate::task_integration::check_task_status_filters(&db, &data).await;
+    crate::task_integration::check_get_finished_in_env(&db, &data).await;
+    drop_schema(&db, &schema).await;
+}
+
+#[tokio::test]
 async fn postgres_concurrent_run_inserts_do_not_violate_run_env_ownership_idx() {
     use hot::db::run::{Run, RunStatus, RunType, UnstartedRun};
     use std::sync::Arc;

@@ -7,7 +7,9 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
-use sqlx::FromRow;
+use sqlx::postgres::PgRow;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{FromRow, QueryBuilder, Sqlite};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -114,7 +116,8 @@ pub async fn get_object_by_hash(
     }
 }
 
-/// Insert a new blob object in `pending` status.
+/// Insert a new blob object in `pending` status, or return the row a
+/// concurrent writer of the same content inserted first.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_pending_object(
     db: &DatabasePool,
@@ -137,10 +140,11 @@ pub async fn insert_pending_object(
                      blob_object_id, org_id, env_id, hash_alg, hash, size, content_type, \
                      storage_backend, storage_path, status, created_at, last_referenced_at \
                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}', $10, $10) \
+                 ON CONFLICT DO NOTHING \
                  RETURNING {OBJECT_COLUMNS}",
                 object_status::PENDING
             );
-            Ok(
+            let inserted =
                 sqlx::query_as::<_, BlobObjectRecord>(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(blob_object_id)
                     .bind(org_id)
@@ -152,16 +156,19 @@ pub async fn insert_pending_object(
                     .bind(storage_backend)
                     .bind(storage_path)
                     .bind(now)
-                    .fetch_one(pool)
-                    .await?,
-            )
+                    .fetch_optional(pool)
+                    .await?;
+            if let Some(object) = inserted {
+                return Ok(object);
+            }
         }
         DatabasePool::Sqlite(pool) => {
             let query = format!(
                 "INSERT INTO blob_object ( \
                      blob_object_id, org_id, env_id, hash_alg, hash, size, content_type, \
                      storage_backend, storage_path, status, created_at, last_referenced_at \
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)",
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?) \
+                 ON CONFLICT DO NOTHING",
                 object_status::PENDING
             );
             sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
@@ -178,11 +185,58 @@ pub async fn insert_pending_object(
                 .bind(now)
                 .execute(pool)
                 .await?;
-            get_object_by_id(db, blob_object_id)
-                .await?
-                .ok_or(BlobDbError::ObjectNotFound)
         }
     }
+    get_object_by_hash(db, org_id, env_id, hash_alg, hash)
+        .await?
+        .ok_or(BlobDbError::ObjectNotFound)
+}
+
+/// The rows `select`, which ends at the column to match, finds for `ids`.
+async fn select_by_ids<T>(
+    db: &DatabasePool,
+    select: &str,
+    ids: &[Uuid],
+) -> Result<Vec<T>, BlobDbError>
+where
+    T: for<'r> FromRow<'r, PgRow> + for<'r> FromRow<'r, SqliteRow> + Send + Unpin,
+{
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    match db {
+        DatabasePool::Postgres(pool) => {
+            let query = format!("{select} = ANY($1)");
+            Ok(sqlx::query_as::<_, T>(sqlx::AssertSqlSafe(query.as_str()))
+                .bind(ids)
+                .fetch_all(pool)
+                .await?)
+        }
+        DatabasePool::Sqlite(pool) => {
+            let mut rows = Vec::with_capacity(ids.len());
+            // Each id takes one of a statement's 32,766 parameters.
+            for ids in ids.chunks(1000) {
+                let mut query = QueryBuilder::<Sqlite>::new(select);
+                query.push(" IN (");
+                let mut values = query.separated(", ");
+                for id in ids {
+                    values.push_bind(*id);
+                }
+                query.push(")");
+                rows.extend(query.build_query_as::<T>().fetch_all(pool).await?);
+            }
+            Ok(rows)
+        }
+    }
+}
+
+/// The objects among `ids` that exist, in no particular order.
+pub async fn get_objects_by_ids(
+    db: &DatabasePool,
+    ids: &[Uuid],
+) -> Result<Vec<BlobObjectRecord>, BlobDbError> {
+    let select = format!("SELECT {OBJECT_COLUMNS} FROM blob_object WHERE blob_object_id");
+    select_by_ids(db, &select, ids).await
 }
 
 pub async fn get_object_by_id(
@@ -395,6 +449,15 @@ pub async fn get_ref_by_id(
             )
         }
     }
+}
+
+/// The refs among `ids` that exist, in no particular order.
+pub async fn get_refs_by_ids(
+    db: &DatabasePool,
+    ids: &[Uuid],
+) -> Result<Vec<BlobRefRecord>, BlobDbError> {
+    let select = format!("SELECT {REF_COLUMNS} FROM blob_ref WHERE blob_ref_id");
+    select_by_ids(db, &select, ids).await
 }
 
 /// Count active refs pointing at an object.
