@@ -6,7 +6,12 @@ use std::process::{Command, Output, Stdio};
 const ENGINES: &[(&str, &str)] = &[("HOT_JIT", "off"), ("HOT_JIT_THRESHOLD", "1")];
 
 /// Runs `program` as a file, recording it in a database of its own.
-fn run_recorded(dir: &Path, program: &str, engine: (&str, &str)) -> (Output, Vec<(i64, String)>) {
+fn run_recorded(
+    dir: &Path,
+    program: &str,
+    engine: (&str, &str),
+    emitter: &str,
+) -> (Output, Vec<(i64, String)>) {
     std::fs::write(dir.join("run.hot"), program).unwrap();
     std::fs::write(dir.join("hot.hot"), "::hot::conf ns\n").unwrap();
     let home = dir.join(".test-hot-home");
@@ -15,7 +20,14 @@ fn run_recorded(dir: &Path, program: &str, engine: (&str, &str)) -> (Output, Vec
     std::os::unix::fs::symlink(pkg.canonicalize().unwrap(), home.join("pkg")).unwrap();
     let uri = format!("sqlite:{}", dir.join("records.db").display());
     let output = Command::new(env!("CARGO_BIN_EXE_hot"))
-        .args(["run", "run.hot", "--emitter.type", "db", "--db.uri", &uri])
+        .args([
+            "run",
+            "run.hot",
+            "--emitter.type",
+            emitter,
+            "--db.uri",
+            &uri,
+        ])
         .current_dir(dir)
         .env("HOT_HOME", &home)
         .env("NO_COLOR", "1")
@@ -42,7 +54,7 @@ fn assert_ends(body: &str, code: Option<i32>, status: hot::db::RunStatus, says: 
     for engine in ENGINES {
         let dir = tempfile::tempdir().unwrap();
         let program = format!("::app ns\nf fn (n: Int): Any {{ {body} }}\nf(3)\n");
-        let (output, runs) = run_recorded(dir.path(), &program, *engine);
+        let (output, runs) = run_recorded(dir.path(), &program, *engine, "db");
         let shown = format!(
             "{engine:?} {body}: {runs:?}\n{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -70,6 +82,20 @@ fn an_exit_records_the_end_of_its_run() {
         assert_ends(flow, Some(3), Failed, "Process exited with code 3");
     }
     assert_ends("parallel { a exit(0) b add(n, 1) }", Some(0), Succeeded, "");
+}
+
+/// The run's row is opened for `hot run` itself, so it has an end without an
+/// emitter to write one.
+#[test]
+fn an_exit_ends_a_run_that_has_no_emitter() {
+    use hot::db::RunStatus::{Failed, Succeeded};
+    for (code, status) in [(3, Failed), (0, Succeeded)] {
+        let dir = tempfile::tempdir().unwrap();
+        let program = format!("::app ns\nexit({code})\n");
+        let (output, runs) = run_recorded(dir.path(), &program, ENGINES[0], "none");
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(runs, [(i64::from(status.as_id()), String::new())]);
+    }
 }
 
 #[test]

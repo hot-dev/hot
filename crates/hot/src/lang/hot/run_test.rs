@@ -11938,12 +11938,22 @@ plain fn (): Any { v 5 ::hot::meta/get(v) }
 param fn (v: Int): Any { ::hot::meta/get(v) }
 later fn (): Any { v meta ["x"] 5 first(map([1], (i) { ::hot::meta/get(v) })) }
 own fn (): Any { first(map([1], (i) { w meta ["y"] i ::hot::meta/get(w) })) }
-all fn (): Vec { [noted(), plain().type, param(7).name, later(), own()] }
+by-name fn (v: Int): Any { ::hot::meta/get("v") }
+meta-of ::hot::meta/get
+aliased fn (n: Int): Any { v add(n, 1) meta-of("v") }
+tagged meta ["z"] fn (): Int { 1 }
+typed fn (): Any { ::hot::meta/get({"$type": "::hot::type/Fn", "$val": "::t/tagged"}) }
+all fn (): Vec {
+    [
+        noted(), plain().type, param(7).name, later(), own(),
+        by-name(7).name, aliased(7).name, typed(),
+    ]
+}
 first(map(range(3), (i) { all() }))
 "#;
         assert_eq!(
             same_in_every_jit_mode(source),
-            Ok(val!([{"doc": "a note"}, "Int", "v", ["x"], ["y"]]))
+            Ok(val!([{"doc": "a note"}, "Int", "v", ["x"], ["y"], "v", "v", ["z"]]))
         );
     }
 
@@ -12005,6 +12015,7 @@ at fn (s: Any): Vec { [s.line, s.column] }
     at(source(split)), at(source("::t/aside")), at(source("aside")),
     at(source(aside)), at(source("::t/none")), at(source("no-such-name")),
     source(::hot::str/split).line, source("::t/split").line,
+    at(source({"$type": "::hot::type/Fn", "$val": "::t/aside"})),
 ]
 "#;
         let value = compile_and_run_with_std_ast(source).expect("the program runs");
@@ -12016,6 +12027,7 @@ at fn (s: Any): Vec { [s.line, s.column] }
         assert_eq!(found[4], val!([(Val::Null), (Val::Null)]));
         assert_eq!(found[4], found[5]);
         assert_ne!(found[6], found[7]);
+        assert_eq!(found[8], found[1], "a typed function names one too");
     }
 
     // Compiled `add` and the like refused a numeric newtype's value, which

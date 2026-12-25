@@ -235,6 +235,7 @@ const EXIT_RECORD_BOUND: std::time::Duration = std::time::Duration::from_secs(30
 /// Record the run's end, and write out what it has emitted and published:
 /// the process is about to end, wherever in the run this was called.
 fn record_exit(vm: &mut crate::lang::runtime::vm::VirtualMachine, exit_code: i32) {
+    use crate::db::run::{Run, RunError, RunStatus};
     use crate::lang::emitter::EngineEvent;
     use std::sync::atomic::{AtomicBool, Ordering};
     // Branches of a `parallel` may exit at once. The first ends the process
@@ -249,23 +250,46 @@ fn record_exit(vm: &mut crate::lang::runtime::vm::VirtualMachine, exit_code: i32
     });
     let emitter = vm.get_emitter().clone();
     let publisher = vm.get_event_publisher().clone();
+    // The run's row, which the command line opens whether or not there is an
+    // emitter to close it.
+    let run = vm.get_database_pool().zip(
+        vm.get_execution_context()
+            .as_ref()
+            .and_then(|context| Some((context.env_id?, context.run_id))),
+    );
+    let status = match failure {
+        Some(_) => RunStatus::Failed,
+        None => RunStatus::Succeeded,
+    };
     if let (Some(emitter), Some(context)) = (&emitter, vm.get_execution_context()) {
         emitter.emit(match failure {
             Some(failure) => EngineEvent::run_fail(context, failure),
             None => EngineEvent::run_stop(context, Val::Null),
         });
     }
-    if emitter.is_none() && publisher.is_none() {
+    if emitter.is_none() && publisher.is_none() && run.is_none() {
         return;
     }
     let written = crate::lang::hot::native_io::block_on_release(EXIT_RECORD_BOUND, async {
-        if let Some(emitter) = &emitter {
-            emitter.shutdown().await?;
-        }
-        match &publisher {
+        // Each is tried whether or not the one before it worked.
+        let emitted = match &emitter {
+            Some(emitter) => emitter.shutdown().await,
+            None => Ok(()),
+        };
+        let published = match &publisher {
             Some(publisher) => publisher.shutdown().await,
             None => Ok(()),
-        }
+        };
+        let finished = match &run {
+            Some((db, (env_id, run_id))) => {
+                match Run::finish_if_running(db, env_id, run_id, &status).await {
+                    Err(RunError::NotFound) => Ok(()),
+                    finished => finished.map_err(|error| error.to_string()),
+                }
+            }
+            None => Ok(()),
+        };
+        emitted.and(published).and(finished)
     });
     match written {
         Some(Ok(())) => {}

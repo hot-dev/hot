@@ -3,8 +3,7 @@
 //! These functions provide access to metadata attached to variables and functions
 
 use crate::lang::hot::r#type::HotResult;
-use crate::val::Val;
-use crate::val::ValIndexMap;
+use crate::val::{Val, ValIndexMap, tagged_type_name};
 use crate::validate_args;
 
 /// Meta written with names (`clock-from: found-at`, `cites: [::text/s4]`)
@@ -20,11 +19,18 @@ fn resolved_meta(vm: &mut crate::lang::runtime::vm::VirtualMachine, meta: &Val) 
 }
 
 /// The name a value refers to a function or variable by: a string's text, a
-/// function's name, or that of a reference that hasn't been resolved.
+/// function's name, or that of a reference that hasn't been resolved or of a
+/// `::hot::type/Fn`.
 fn referenced_name(value: &Val) -> Option<String> {
     use crate::lang::ast::{AstNode, NsPathPart, Ref, Value};
     let boxed = match value {
         Val::Str(name) => return Some((**name).to_owned()),
+        Val::Map(map) if tagged_type_name(map) == Some("::hot::type/Fn") => {
+            return match map.get(&Val::from("$val")) {
+                Some(Val::Str(name)) => Some((**name).to_owned()),
+                _ => None,
+            };
+        }
         Val::Box(boxed) => boxed.as_any(),
         _ => return None,
     };
@@ -270,16 +276,6 @@ pub fn get(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
             map.insert(Val::from("type"), Val::from(type_name.to_string()));
             return HotResult::Ok(Val::map(map));
         }
-    }
-
-    // Support typed Fn input: {"$type": "::hot::type/Fn", "$val": "::ns::path/func"}
-    if let Val::Map(m) = input
-        && let Some(Val::Str(tn)) = m.get(&Val::from("$type"))
-        && &**tn == "::hot::type/Fn"
-        && let Some(Val::Str(func_name)) = m.get(&Val::from("$val"))
-    {
-        // Recurse as if we were given a string function name
-        return get(vm, &[Val::from(func_name.clone())]);
     }
 
     HotResult::Ok(Val::Null)
