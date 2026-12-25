@@ -1442,7 +1442,9 @@ pub async fn run_with_stream_pubsub(
     .with_consumer_name(admin_task_consumer_name.clone())
     .with_read_batch_size(queue_claim_max)
     .with_orphan_idle_ms(task_orphan_idle_ms)
-    .with_startup_window(task_startup_window);
+    .with_startup_window(task_startup_window)
+    // The box waker, reconciler, reaper and janitor use the claimer's handle.
+    .with_dedicated_blocking_reads();
 
     // Verify queue connectivity with a quick health check. Mirrors hot_worker's
     // pre-startup ping — fails fast on misconfigured Redis URI / TLS / cluster
@@ -3247,7 +3249,8 @@ const BOX_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 /// are already on their way back to a worker.
 const BOX_WAKE_CANDIDATES: i64 = 16;
 
-/// When the last timed retry given to each account's waiting boxes is due.
+/// When the last timed retry given to each account's waiting boxes is due, by
+/// the organization that holds the account's limits.
 static BOX_WAIT_TURNS: std::sync::LazyLock<
     parking_lot::Mutex<HashMap<Uuid, tokio::time::Instant>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -3272,17 +3275,17 @@ pub(crate) fn box_room_changed(task_id: Uuid) {
 /// [`BOX_WAIT_MAX`].
 fn next_box_wait(
     turns: &mut HashMap<Uuid, tokio::time::Instant>,
-    org_id: Uuid,
+    account: Uuid,
     now: tokio::time::Instant,
     min: std::time::Duration,
 ) -> std::time::Duration {
     turns.retain(|_, turn| *turn > now);
     let wait = turns
-        .get(&org_id)
+        .get(&account)
         .map_or(min, |last| *last - now + BOX_WAIT_SPACING)
         .min(BOX_WAIT_MAX)
         .max(min);
-    turns.insert(org_id, now + wait);
+    turns.insert(account, now + wait);
     wait
 }
 
@@ -3314,22 +3317,28 @@ fn queue_scoped(db: &DatabasePool) -> DatabasePool {
     })
 }
 
-/// The reason a claim of this box would be deferred now, if its account is at
-/// a limit that its own running tasks free. Read-only, so a box can be sent
-/// back to the queue before it takes a slot, a budget or a data volume. `None`
-/// decides nothing: the claim admits or refuses the box.
+/// An account, and the limit it is at that its own running tasks free.
+struct AccountLimit {
+    account: Uuid,
+    reason: String,
+}
+
+/// The limit a claim of this box would be deferred for now, if any. Read-only,
+/// so a box can be sent back to the queue before it takes a slot, a budget or a
+/// data volume. `None` decides nothing: the claim admits or refuses the box.
 async fn box_account_limit(
     db: &DatabasePool,
     task_id: &Uuid,
     env_id: Uuid,
     reserve: impl FnOnce(&hot::db::features::Features) -> hot::db::task::TaskQuotaReservation,
-) -> Option<String> {
+) -> Option<AccountLimit> {
     let db = queue_scoped(db);
     match tokio::time::timeout(DB_CALL_TIMEOUT, Task::container_capacity(&db, &env_id)).await {
         Ok(Ok(capacity)) => match capacity.check(&reserve(&capacity.features())) {
-            Err(hot::db::TaskError::AccountLimit(reason)) => {
-                Some(account_limit_deferral(task_id, &reason))
-            }
+            Err(hot::db::TaskError::AccountLimit(reason)) => Some(AccountLimit {
+                account: capacity.account(),
+                reason: account_limit_deferral(task_id, &reason),
+            }),
             _ => None,
         },
         Ok(Err(e)) => {
@@ -3353,10 +3362,9 @@ async fn defer_at_account_limit(
     db: &DatabasePool,
     task_queue: &ProcessingQueue<TaskRequest>,
     task_id: &Uuid,
-    org_id: Uuid,
+    AccountLimit { account, reason }: AccountLimit,
     held_until: Option<chrono::DateTime<chrono::Utc>>,
     worker_conf: &Val,
-    reason: String,
 ) -> QueueInfrastructureError {
     let min = std::time::Duration::from_millis(
         worker_conf
@@ -3366,7 +3374,7 @@ async fn defer_at_account_limit(
     .max(QUOTA_RETRY_MIN_BACKOFF);
     if matches!(task_queue, ProcessingQueue::Redis(_)) {
         let now = tokio::time::Instant::now();
-        let backoff = next_box_wait(&mut BOX_WAIT_TURNS.lock(), org_id, now, min);
+        let backoff = next_box_wait(&mut BOX_WAIT_TURNS.lock(), account, now, min);
         return QueueInfrastructureError::new(reason, backoff).with_wake_key(task_id.to_string());
     }
     // No other queue can wake a waiting message, so its timed retries are the
@@ -3440,8 +3448,17 @@ async fn wake_waiting_box(
         let Some(oldest) = waiting.first() else {
             return Ok(());
         };
-        let capacity = Task::container_capacity(&db, &oldest.env_id).await?;
-        for waiting_id in boxes_with_room(&capacity, &waiting, box_defaults) {
+        let with_room = match Task::container_capacity(&db, &oldest.env_id).await {
+            Ok(capacity) => boxes_with_room(&capacity, &waiting, box_defaults),
+            // Not known, as while the usage counters are still on the account's
+            // last billing period: the claim of a woken box moves them, and
+            // decides.
+            Err(e) => {
+                tracing::debug!(task_id = %task_id, "Box capacity check failed; leaving it to a claim: {}", e);
+                waiting.iter().map(|waiting| waiting.task_id).collect()
+            }
+        };
+        for waiting_id in with_room {
             if task_queue.wake_deferred(&waiting_id.to_string()).await? {
                 tracing::debug!(task_id = %waiting_id, "Woke a box waiting at its account's limit");
                 break;
@@ -3992,7 +4009,7 @@ async fn process_task_inner(
     // reported at once, whatever the account is running.
     let waited = task.task_type == "container" && task.timing.is_some();
     if waited
-        && let Some(reason) = box_account_limit(&db, &task_id, env_id, |features| {
+        && let Some(limit) = box_account_limit(&db, &task_id, env_id, |features| {
             let args = task.args.as_ref().unwrap_or(&serde_json::Value::Null);
             box_reservation(&box_limits::BoxLimits::resolve_with_defaults(
                 features,
@@ -4007,10 +4024,9 @@ async fn process_task_inner(
                 &db,
                 &task_queue,
                 &task_id,
-                env_info.org_id,
+                limit,
                 task.next_retry_at,
                 &worker_conf,
-                reason,
             )
             .await,
         ));
@@ -5416,13 +5432,11 @@ async fn process_container_task(
     let reservation = box_reservation(&limits);
     // A box that waited passed this check on its way here.
     if !waited
-        && let Some(oid) = org_id
         && boxes_can_wait(&features)
-        && let Some(reason) = box_account_limit(&db, &task_id, env_id, |_| reservation).await
+        && let Some(limit) = box_account_limit(&db, &task_id, env_id, |_| reservation).await
     {
         return Err(Box::new(
-            defer_at_account_limit(&db, &task_queue, &task_id, oid, None, &worker_conf, reason)
-                .await,
+            defer_at_account_limit(&db, &task_queue, &task_id, limit, None, &worker_conf).await,
         ));
     }
 
@@ -5585,17 +5599,19 @@ async fn process_container_task(
                 && is_account_limit_deferral(&e)
             {
                 drop(resource_guard);
+                let account = tokio::time::timeout(
+                    DB_CALL_TIMEOUT,
+                    hot::db::Org::billing_owner_id_for(&db, &oid),
+                )
+                .await
+                .map_or(oid, |owner| owner.unwrap_or(oid));
+                let limit = AccountLimit {
+                    account,
+                    reason: e.to_string(),
+                };
                 return Err(Box::new(
-                    defer_at_account_limit(
-                        &db,
-                        &task_queue,
-                        &task_id,
-                        oid,
-                        None,
-                        &worker_conf,
-                        e.to_string(),
-                    )
-                    .await,
+                    defer_at_account_limit(&db, &task_queue, &task_id, limit, None, &worker_conf)
+                        .await,
                 ));
             }
             return Err(Box::new(e));
@@ -12689,7 +12705,7 @@ mod tests {
             .await
             .unwrap()
         );
-        assert_eq!(limit().await, None);
+        assert!(limit().await.is_none());
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -12929,16 +12945,185 @@ mod tests {
         assert_eq!(with_room().await.first(), Some(&tasks[1]));
     }
 
-    /// When a box ends, the account's longest waiting box comes back from its
-    /// backoff, one per freed slot, and none while the account is at its limit.
-    #[tokio::test]
-    async fn a_freed_slot_wakes_the_longest_waiting_box() {
+    async fn redis_client_or_skip() -> Option<redis::Client> {
         let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".to_string());
         let client = redis::Client::open(url).unwrap();
         if client.get_multiplexed_async_connection().await.is_err() {
             eprintln!("skipping: Redis not available");
-            return;
+            return None;
         }
+        Some(client)
+    }
+
+    /// An account's organizations share its limits, so their waiting boxes
+    /// share its timed retries too.
+    #[tokio::test]
+    async fn waiting_boxes_of_an_accounts_organizations_take_turns() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE org SET org_type = 'organization', features = ? WHERE org_id = ?")
+            .bind(r#"{"runs_per_month":-1,"box_concurrent_tasks":1,"compute_units_per_month":-1}"#)
+            .bind(data.org_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let (child, child_env) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO org (org_id,parent_org_id,name,slug,org_type,created_by_user_id) VALUES (?,?,'Child',?,'organization',?)")
+            .bind(child).bind(data.org_id).bind(child.to_string()).bind(data.user_id).execute(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO env (env_id,org_id,name,created_by_user_id) VALUES (?,?,'development',?)",
+        )
+        .bind(child_env)
+        .bind(child)
+        .bind(data.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let reservation = hot::db::task::TaskQuotaReservation {
+            compute_units: 60,
+            duration_ms: 60_000,
+        };
+        let (_, mut running, _, _, _) = make_task_request_and_row();
+        running.env_id = data.env_id;
+        running.build_id = data.build_id;
+        running.task_type = "container".to_string();
+        insert_test_task(&db, &running).await;
+        assert!(matches!(
+            claim_task_for_execution(
+                &db,
+                &running.task_id,
+                "worker-test",
+                std::time::Duration::ZERO,
+                reservation
+            )
+            .await
+            .unwrap(),
+            TaskClaim::Claimed
+        ));
+        // Nothing here reaches Redis.
+        let queue: ProcessingQueue<TaskRequest> =
+            ProcessingQueue::Redis(Box::new(hot::queue::streams::RedisStreamQueue::new(
+                redis::Client::open("redis://127.0.0.1/").unwrap(),
+                "test-box-turns".to_string(),
+            )));
+        let mut backoffs = Vec::new();
+        for env_id in [data.env_id, child_env] {
+            let task_id = Uuid::now_v7();
+            let limit = box_account_limit(&db, &task_id, env_id, |_| reservation)
+                .await
+                .expect("the account is at its limit");
+            let deferred =
+                defer_at_account_limit(&db, &queue, &task_id, limit, None, &val!({})).await;
+            backoffs.push(deferred.backoff().as_secs_f64().round());
+        }
+        assert_eq!(backoffs, [5.0, 6.0]);
+    }
+
+    /// While the account's usage counters are still on its last billing period,
+    /// nothing says what it has room for. A box is woken all the same: its
+    /// claim moves the counters. Needs `HOT_TEST_POSTGRES_URI`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_box_is_woken_in_a_new_billing_period() {
+        let Some(client) = redis_client_or_skip().await else {
+            return;
+        };
+        let Some((db, raw, ended)) = postgres_task("hot_task_new_period").await else {
+            return;
+        };
+        sqlx::query("UPDATE hot.org SET features = $1")
+            .bind(serde_json::json!({
+                "runs_per_month": -1,
+                "box_concurrent_tasks": 1,
+                "compute_units_per_month": -1,
+            }))
+            .execute(&raw)
+            .await
+            .unwrap();
+        let (_, mut task, _, _, _) = make_task_request_and_row();
+        task.env_id = ended.env_id;
+        task.stream_id = ended.stream_id;
+        task.build_id = ended.build_id;
+        task.task_type = "container".to_string();
+        insert_test_task(&db, &task).await;
+        Task::set_timing(&db, &task.task_id, &serde_json::json!({}))
+            .await
+            .unwrap();
+        let queue_name = format!("test-box-period-{}", Uuid::now_v7());
+        let queue: ProcessingQueue<TaskRequest> = ProcessingQueue::Redis(Box::new(
+            hot::queue::streams::RedisStreamQueue::new(client.clone(), queue_name.clone()),
+        ));
+        queue
+            .enqueue(synthesize_task_request_from_row(&task))
+            .await
+            .unwrap();
+        let lease = queue.claim_blocking().await.unwrap().expect("claimed");
+        let _ = lease
+            .process(|_| async {
+                Err::<(), Box<dyn std::error::Error + Send + Sync>>(Box::new(
+                    QueueInfrastructureError::new("waits", BOX_WAIT_MAX)
+                        .with_wake_key(task.task_id.to_string()),
+                ))
+            })
+            .await;
+
+        sqlx::query(
+            "INSERT INTO hot.usage_task (env_id, org_id, period_start) \
+             SELECT env_id, org_id, now() - interval '60 days' FROM hot.env WHERE env_id = $1 \
+             ON CONFLICT (env_id) DO UPDATE SET period_start = excluded.period_start",
+        )
+        .bind(task.env_id)
+        .execute(&raw)
+        .await
+        .unwrap();
+        let capacity =
+            || async { Task::container_capacity(&queue_scoped(&db), &task.env_id).await };
+        assert!(capacity().await.is_err());
+
+        let defaults = box_limits::BoxDefaults::default();
+        wake_waiting_box(&db, &queue, &defaults, &ended.task_id).await;
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(2), queue.claim_blocking())
+            .await
+            .ok()
+            .and_then(|claim| claim.unwrap());
+        assert!(woken.is_some(), "the box still waits out its backoff");
+        assert!(matches!(
+            claim_task_for_execution(
+                &db,
+                &task.task_id,
+                "worker-test",
+                std::time::Duration::ZERO,
+                hot::db::task::TaskQuotaReservation {
+                    compute_units: 60,
+                    duration_ms: 60_000,
+                }
+            )
+            .await
+            .unwrap(),
+            TaskClaim::Claimed
+        ));
+        assert!(capacity().await.is_ok());
+
+        let key = format!("{{{queue_name}}}");
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let _: redis::RedisResult<()> = redis::cmd("DEL")
+            .arg(&key)
+            .arg(format!("{key}:delayed"))
+            .arg(format!("{key}:delayed:entries"))
+            .arg(format!("{key}:delayed:wake:{}", task.task_id))
+            .query_async(&mut conn)
+            .await;
+    }
+
+    /// When a box ends, the account's longest waiting box comes back from its
+    /// backoff, one per freed slot, and none while the account is at its limit.
+    #[tokio::test]
+    async fn a_freed_slot_wakes_the_longest_waiting_box() {
+        let Some(client) = redis_client_or_skip().await else {
+            return;
+        };
         let db = hot::db::test_db().await;
         let data = hot::db::insert_test_data(&db).await.unwrap();
         let DatabasePool::Sqlite(pool) = &db else {
@@ -13010,10 +13195,12 @@ mod tests {
                             &db,
                             &queue,
                             &task_id,
-                            data.org_id,
+                            AccountLimit {
+                                account: data.org_id,
+                                reason: account_limit_deferral(&task_id, "test"),
+                            },
                             None,
                             &conf,
-                            account_limit_deferral(&task_id, "test"),
                         )
                         .await,
                     ))

@@ -52,6 +52,7 @@ pub struct TaskQuotaReservation {
 /// What an account's limits and usage leave for a container, as read once by
 /// [`Task::container_capacity`].
 pub struct ContainerCapacity {
+    account: Uuid,
     plan: Option<Value>,
     overrides: Option<Value>,
     is_free: bool,
@@ -59,6 +60,12 @@ pub struct ContainerCapacity {
 }
 
 impl ContainerCapacity {
+    /// The organization that the limits and the usage belong to: the
+    /// environment's own, or its parent.
+    pub fn account(&self) -> Uuid {
+        self.account
+    }
+
     pub fn features(&self) -> Features {
         claim_features(self.plan.as_ref(), self.overrides.as_ref())
     }
@@ -177,7 +184,7 @@ impl Task {
                 usage_required(plan.as_ref(), overrides.as_ref(), is_free, true)
             };
         let now = Utc::now();
-        let (overrides, plan, plan_id, usage) = match db {
+        let (account, overrides, plan, plan_id, usage) = match db {
             DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 let (org_id, root_id): (Uuid, Uuid) = sqlx::query_as(OWNERS)
@@ -205,7 +212,7 @@ impl Task {
                     (0, 0, 0, 0, 0)
                 };
                 tx.commit().await?;
-                (overrides, plan_features, plan_id, usage)
+                (root_id, overrides, plan_features, plan_id, usage)
             }
             DatabasePool::Sqlite(pool) => {
                 let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -236,10 +243,11 @@ impl Task {
                     (0, 0, 0, 0, 0)
                 };
                 tx.commit().await?;
-                (overrides, plan_features, plan_id, usage)
+                (root_id, overrides, plan_features, plan_id, usage)
             }
         };
         Ok(ContainerCapacity {
+            account,
             is_free: plan_id.as_deref() == Some("hot-free"),
             plan,
             overrides,
