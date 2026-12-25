@@ -707,6 +707,10 @@ pub struct SpilledPayload {
 #[derive(Default)]
 pub struct RemaskedBlobs(AHashMap<(Uuid, String), RemaskedBlob>);
 
+/// How large a masked leaf may be to take its reference's place in a payload,
+/// which then stays about as large as it was.
+const MAX_LEAF_IN_PLACE: usize = 1024;
+
 enum RemaskedBlob {
     Unchanged,
     /// Small enough to be stored in the payload.
@@ -1501,14 +1505,13 @@ impl BlobStore {
         mask: &RecordMask<'_>,
     ) -> Result<RemaskedBlob, BlobError> {
         let bytes = self.read_object(object).await?;
-        let threshold = self.config.spill_threshold_bytes;
         let (text, encoding) = if encoding == ENCODING_JSON {
             let json = String::from_utf8(bytes)
                 .map_err(|_| BlobError::InvalidRef("json blob is not valid UTF-8".to_string()))?;
             let Some(masked) = mask.remask_json(&json) else {
                 return Ok(RemaskedBlob::Unchanged);
             };
-            if masked.len() < threshold {
+            if masked.len() <= MAX_LEAF_IN_PLACE {
                 return decode_leaf(ENCODING_JSON, masked.into_bytes()).map(RemaskedBlob::Inline);
             }
             (masked, ENCODING_JSON)
@@ -1519,7 +1522,9 @@ impl BlobStore {
                 return Ok(RemaskedBlob::Unchanged);
             }
             match masked {
-                Val::Str(text) if text.len() >= threshold => ((*text).to_string(), ENCODING_STRING),
+                Val::Str(text) if text.len() > MAX_LEAF_IN_PLACE => {
+                    ((*text).to_string(), ENCODING_STRING)
+                }
                 masked => return Ok(RemaskedBlob::Inline(masked)),
             }
         };
@@ -1537,6 +1542,19 @@ impl BlobStore {
     pub async fn release_ref(&self, blob_ref_id: Uuid, scope: BlobScope) -> Result<(), BlobError> {
         let db = self.scoped_db(&scope);
         blob_db::deactivate_ref(&db, blob_ref_id).await?;
+        Ok(())
+    }
+
+    /// [`Self::release_ref`] for a reference a call's payload had. A payload can
+    /// hold a map shaped like another source's, which is left alone.
+    pub async fn release_call_ref(
+        &self,
+        blob_ref_id: Uuid,
+        call_id: Uuid,
+        scope: BlobScope,
+    ) -> Result<(), BlobError> {
+        let db = self.scoped_db(&scope);
+        blob_db::deactivate_call_ref(&db, blob_ref_id, call_id).await?;
         Ok(())
     }
 

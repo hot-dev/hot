@@ -561,6 +561,44 @@ pub async fn deactivate_ref(db: &DatabasePool, blob_ref_id: Uuid) -> Result<u64,
     }
 }
 
+/// Deactivate one reference if it was recorded for a payload of `call_id`.
+pub async fn deactivate_call_ref(
+    db: &DatabasePool,
+    blob_ref_id: Uuid,
+    call_id: Uuid,
+) -> Result<u64, BlobDbError> {
+    let now = Utc::now();
+    let call_id = call_id.to_string();
+    match db {
+        DatabasePool::Postgres(pool) => {
+            let result = sqlx::query(
+                "UPDATE blob_ref SET active = false, deactivated_at = $1 \
+                 WHERE blob_ref_id = $2 AND source_id = $3 AND active = true \
+                 AND source_kind IN ('call_args', 'call_return', 'call_flow')",
+            )
+            .bind(now)
+            .bind(blob_ref_id)
+            .bind(call_id)
+            .execute(pool)
+            .await?;
+            Ok(result.rows_affected())
+        }
+        DatabasePool::Sqlite(pool) => {
+            let result = sqlx::query(
+                "UPDATE blob_ref SET active = 0, deactivated_at = ? \
+                 WHERE blob_ref_id = ? AND source_id = ? AND active = 1 \
+                 AND source_kind IN ('call_args', 'call_return', 'call_flow')",
+            )
+            .bind(now)
+            .bind(blob_ref_id)
+            .bind(call_id)
+            .execute(pool)
+            .await?;
+            Ok(result.rows_affected())
+        }
+    }
+}
+
 /// One batch of [`deactivate_call_refs_older_than`] on PostgreSQL: `$1` now,
 /// `$2` the org, `$3` the cutoff, `$4` the batch size. Public so the plan
 /// tests check this statement and not a copy.

@@ -975,6 +975,10 @@ impl<'a> RecordMask<'a> {
     /// differs from what it does.
     pub fn remask_json(&self, json: &str) -> Option<String> {
         let masked = self.mask_json(json)?;
+        // Only JSON that a database has written its own way needs reading.
+        if masked == json {
+            return None;
+        }
         let same = matches!(
             (
                 serde_json::from_str::<serde_json::Value>(json),

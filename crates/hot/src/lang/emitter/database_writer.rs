@@ -8,6 +8,7 @@
 /// - Ensures graceful shutdown with full data persistence
 use crate::blob::{
     BLOB_REF_TYPE, BlobError, BlobScope, BlobStore, RemaskedBlobs, SpillSource, SpilledPayload,
+    blob_refs_in_json,
 };
 use crate::db::{DatabasePool, DatabaseScope, current_database_scope};
 use crate::lang::emitter::postgres_safety::{sanitize_json_for_jsonb, sanitize_text_for_postgres};
@@ -395,6 +396,7 @@ pub enum DatabaseWrite {
     /// this one.
     ReleaseBlobs {
         execution_context: Box<ExecutionContext>,
+        call_id: Uuid,
         blob_refs: Vec<Uuid>,
         blob_store: Arc<BlobStore>,
     },
@@ -436,6 +438,9 @@ const REMASK_RETRY_DELAYS: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(200),
     std::time::Duration::from_millis(400),
 ];
+
+/// A call, and a blob reference its row had.
+type ReplacedBlob = (Uuid, Uuid);
 
 /// Where a run's calls keep their large values.
 fn blob_scope(ctx: &ExecutionContext) -> Option<BlobScope> {
@@ -1026,12 +1031,20 @@ impl DatabaseWriter {
                     } => (execution_context, blob_store),
                     DatabaseWrite::ReleaseBlobs {
                         execution_context,
+                        call_id,
                         blob_refs,
                         blob_store,
                     } => {
                         let run_id = execution_context.run_id;
-                        if let Err(error) =
-                            Self::release_blobs(&blob_store, &execution_context, blob_refs).await
+                        let Some(pool) = &remask_pool else { continue };
+                        if let Err(error) = Self::release_replaced_blobs(
+                            pool,
+                            &blob_store,
+                            &execution_context,
+                            call_id,
+                            blob_refs,
+                        )
+                        .await
                         {
                             tracing::error!(
                                 run_id = %run_id,
@@ -1064,26 +1077,74 @@ impl DatabaseWriter {
         }
     }
 
-    /// Release blob references that no row has any more, through a brief
-    /// database failure.
+    /// Release blob references that no row has any more. Those that fail stay
+    /// in `replaced`.
     async fn release_blobs(
         store: &BlobStore,
         ctx: &ExecutionContext,
-        blob_refs: Vec<Uuid>,
+        replaced: &mut Vec<ReplacedBlob>,
     ) -> Result<(), BlobError> {
         let Some(scope) = blob_scope(ctx) else {
             return Ok(());
         };
-        let mut delays = REMASK_RETRY_DELAYS.into_iter();
-        for blob_ref in blob_refs {
-            while let Err(error) = store.release_ref(blob_ref, scope).await {
-                let Some(delay) = delays.next() else {
-                    return Err(error);
-                };
-                tokio::time::sleep(delay).await;
+        let mut result = Ok(());
+        for (call_id, blob_ref) in std::mem::take(replaced) {
+            if let Err(error) = store.release_call_ref(blob_ref, call_id, scope).await {
+                replaced.push((call_id, blob_ref));
+                result = Err(error);
             }
         }
-        Ok(())
+        result
+    }
+
+    /// Release the blobs a call's row referred to before it was written again,
+    /// through a brief database failure. When that write failed, the row still
+    /// refers to them: they stay, for the pass that masks the row to release.
+    async fn release_replaced_blobs(
+        pool: &DatabasePool,
+        store: &BlobStore,
+        ctx: &ExecutionContext,
+        call_id: Uuid,
+        blob_refs: Vec<Uuid>,
+    ) -> Result<(), RemaskError> {
+        const SELECT: &str = "SELECT call_id, CAST(args AS TEXT), CAST(return_value AS TEXT), \
+             CAST(flow AS TEXT), error FROM call WHERE call_id = $1";
+        let mut replaced: Vec<_> = blob_refs.into_iter().map(|id| (call_id, id)).collect();
+        let mut delays = REMASK_RETRY_DELAYS.into_iter();
+        loop {
+            let row = match pool {
+                DatabasePool::Postgres(pg) => {
+                    sqlx::query_as::<_, CallPayloads>(SELECT)
+                        .bind(call_id)
+                        .fetch_optional(pg)
+                        .await
+                }
+                DatabasePool::Sqlite(sqlite) => {
+                    sqlx::query_as::<_, CallPayloads>(SELECT)
+                        .bind(call_id)
+                        .fetch_optional(sqlite)
+                        .await
+                }
+            };
+            let result = match row {
+                Ok(row) => {
+                    if let Some((_, args, return_value, flow, _)) = row {
+                        for json in [args, return_value, flow].into_iter().flatten() {
+                            let held = blob_refs_in_json(&json);
+                            replaced.retain(|(_, id)| !held.contains(id));
+                        }
+                    }
+                    let released = Self::release_blobs(store, ctx, &mut replaced).await;
+                    released.map_err(RemaskError::Blob)
+                }
+                Err(error) => Err(error.into()),
+            };
+            let Err(error) = result else { return Ok(()) };
+            let Some(delay) = delays.next() else {
+                return Err(error);
+            };
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Mask a run's written calls, through a brief database failure: nothing
@@ -1095,28 +1156,41 @@ impl DatabaseWriter {
         ctx: &ExecutionContext,
         blobs: Option<&BlobStore>,
     ) -> Result<(), RemaskError> {
-        for delay in REMASK_RETRY_DELAYS {
-            match Self::remask_calls(pool, ctx, blobs).await {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    tracing::warn!(
-                        run_id = %ctx.run_id,
-                        "DatabaseWriter: Masking a run's written calls failed, retrying: {error}"
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-            }
+        // Kept from one try to the next: a row that has been written again no
+        // longer names what it referred to.
+        let mut replaced = Vec::new();
+        let mut delays = REMASK_RETRY_DELAYS.into_iter();
+        loop {
+            let masked = Self::remask_calls(pool, ctx, blobs, &mut replaced).await;
+            let released = match blobs {
+                Some(store) => Self::release_blobs(store, ctx, &mut replaced).await,
+                None => Ok(()),
+            };
+            let Err(error) = masked.and(released.map_err(RemaskError::Blob)) else {
+                return Ok(());
+            };
+            let Some(delay) = delays.next() else {
+                return Err(error);
+            };
+            tracing::warn!(
+                run_id = %ctx.run_id,
+                "DatabaseWriter: Masking a run's written calls failed, retrying: {error}"
+            );
+            tokio::time::sleep(delay).await;
         }
-        Self::remask_calls(pool, ctx, blobs).await
     }
 
     /// Mask what a run's call rows hold with all it has registered, the values
     /// they keep in blob storage included. Rows are read in pages, and only
     /// those that change are written. A blob that fails doesn't stop the rest.
+    /// The references those rows no longer have are added to `released`, for the
+    /// caller to release: a blob left with none can't be read, and is then
+    /// collected.
     async fn remask_calls(
         pool: &DatabasePool,
         ctx: &ExecutionContext,
         blobs: Option<&BlobStore>,
+        released: &mut Vec<ReplacedBlob>,
     ) -> Result<(), RemaskError> {
         const PAGE: i64 = 200;
         const SELECT: &str = "SELECT call_id, CAST(args AS TEXT), CAST(return_value AS TEXT), \
@@ -1232,13 +1306,7 @@ impl DatabaseWriter {
                         .await?;
                     }
                 }
-                // Nothing refers to these any more: a blob left with no
-                // reference can't be read, and is then collected.
-                if let Some((store, _)) = &blobs
-                    && let Err(error) = Self::release_blobs(store, ctx, replaced).await
-                {
-                    blob_error.get_or_insert(error);
-                }
+                released.extend(replaced.into_iter().map(|blob_ref| (call_id, blob_ref)));
             }
             if !full_page {
                 break;

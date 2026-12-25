@@ -1096,6 +1096,7 @@ impl DatabaseEngineEventEmitterProcessor {
             {
                 self.writer.write(DatabaseWrite::ReleaseBlobs {
                     execution_context: Box::new(execution_context),
+                    call_id: batch.call_id,
                     blob_refs,
                     blob_store: blob_store.clone(),
                 });
@@ -3268,6 +3269,154 @@ mod tests {
         assert!(args.contains(&blob_ref.id.to_string()), "{args}");
         let (bytes, _) = store.read_ref_bytes(blob_ref.id, &scope).await.unwrap();
         assert_eq!(bytes, text.into_bytes());
+    }
+
+    /// A row that is written again lets go of the blobs its call stored, and
+    /// of no other it was passed a reference to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_written_again_releases_only_its_own_blobs() {
+        let db = crate::db::test_db().await;
+        let ctx = persisted_execution_context(&db).await;
+        let (store, _dir) = test_blob_store(&db);
+        let scope = BlobScope {
+            org_id: ctx.org_id.unwrap(),
+            env_id: ctx.env_id,
+            run_id: None,
+        };
+        let anothers = store
+            .spill_large_val(
+                Val::from("z".repeat(3000)),
+                scope,
+                SpillSource::TaskArgs,
+                Some("a-task"),
+            )
+            .await
+            .unwrap();
+        let blob_ref = crate::blob::BlobRefVal::from_val(&anothers)
+            .unwrap()
+            .unwrap();
+        let emitter = DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+            db.clone(),
+            Some(store.clone()),
+        );
+        emitter.emit(EngineEvent::run_start(&ctx));
+        let call = Uuid::now_v7();
+        let text = format!("{LATE_SECRET} {}", "y".repeat(3000));
+        let arg = crate::val!({"doc": anothers, "text": text});
+        emitter.emit(start_event(&ctx, call, None, arg));
+        emitter.flush_async().await.unwrap();
+
+        // Masks the reference itself too, so the row no longer holds it.
+        ctx.secret_values.register(&Val::from(LATE_SECRET));
+        ctx.secret_values
+            .register(&Val::from(blob_ref.id.to_string()));
+        emitter.flush_async().await.unwrap();
+
+        let args = stored_call(&db, call).await.0.unwrap();
+        assert!(!args.contains(&blob_ref.id.to_string()), "{args}");
+        let (held, unheld) = stored_blobs(&db, &store, &ctx).await;
+        assert!(held.contains(&"z".repeat(3000)), "the task still holds it");
+        assert_eq!(unheld, 1, "the call's own is let go of");
+        emitter.shutdown().await.unwrap();
+    }
+
+    /// A blob that couldn't be released is tried again after its row no longer
+    /// names it, and reported if that never works.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_blob_is_released_or_its_run_reports_it() {
+        for (failures, recovers) in [(2, true), (4, false)] {
+            let db = crate::db::test_db().await;
+            let ctx = persisted_execution_context(&db).await;
+            let (store, _dir) = test_blob_store(&db);
+            let emitter = DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                db.clone(),
+                Some(store.clone()),
+            );
+            emitter.emit(EngineEvent::run_start(&ctx));
+            let call = Uuid::now_v7();
+            let text = format!("{LATE_SECRET} {}", "y".repeat(3000));
+            emitter.emit(start_event(&ctx, call, None, text));
+            emitter.emit(stop_event(&ctx, call, "done", None));
+            emitter.flush_async().await.unwrap();
+            let crate::db::DatabasePool::Sqlite(pool) = &db else {
+                panic!("test_db should return SQLite");
+            };
+            for statement in [
+                "CREATE TABLE failures (remaining INTEGER)",
+                &format!("INSERT INTO failures VALUES ({failures})"),
+                "CREATE TRIGGER fail_releases BEFORE UPDATE OF active ON blob_ref \
+                 WHEN (SELECT remaining FROM failures) > 0 \
+                 BEGIN UPDATE failures SET remaining = remaining - 1; \
+                 SELECT RAISE(FAIL, 'not now'); END",
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+
+            ctx.secret_values.register(&Val::from(LATE_SECRET));
+            let flushed = emitter.flush_async().await;
+            let args = stored_call(&db, call).await.0.unwrap();
+            assert!(!args.contains(LATE_SECRET), "{args}");
+            let (held, _) = stored_blobs(&db, &store, &ctx).await;
+            let released = held.iter().all(|blob| !blob.contains(LATE_SECRET));
+            assert_eq!(released, recovers, "{failures} failures");
+            assert_eq!(flushed.is_ok(), released, "{failures}: {flushed:?}");
+            let _ = emitter.shutdown().await;
+        }
+    }
+
+    /// When a call couldn't be written again, its row still refers to what the
+    /// write before stored. That stays readable until the row is masked, which a
+    /// brief failure only delays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_keeps_the_blobs_its_row_refers_to() {
+        for brief in [false, true] {
+            let db = crate::db::test_db().await;
+            let ctx = persisted_execution_context(&db).await;
+            let (store, _dir) = test_blob_store(&db);
+            let emitter = DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                db.clone(),
+                Some(store.clone()),
+            );
+            emitter.emit(EngineEvent::run_start(&ctx));
+            let call = Uuid::now_v7();
+            let text = format!("{LATE_SECRET} {}", "y".repeat(3000));
+            emitter.emit(start_event(&ctx, call, None, text));
+            emitter.flush_async().await.unwrap();
+            let before = stored_call(&db, call).await.0.unwrap();
+
+            block_call_updates(&db).await;
+            ctx.secret_values.register(&Val::from(LATE_SECRET));
+            let unblocking = brief.then(|| {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    unblock_call_updates(&db).await;
+                })
+            });
+            emitter.flush_async().await.unwrap_err();
+            if let Some(unblocking) = unblocking {
+                unblocking.await.unwrap();
+            }
+            let after = stored_call(&db, call).await.0.unwrap();
+            assert_eq!(after == before, !brief, "{after}");
+            let (held, unheld) = stored_blobs(&db, &store, &ctx).await;
+            let readable = held.iter().any(|blob| blob.contains(LATE_SECRET));
+            assert_eq!(readable, !brief, "only a row that names it holds it");
+            // What the row refers to can be read.
+            let scope = BlobScope {
+                org_id: ctx.org_id.unwrap(),
+                env_id: ctx.env_id,
+                run_id: None,
+            };
+            let referred = crate::blob::blob_refs_in_json(&after);
+            assert_eq!(referred.len(), 1, "{after}");
+            store.read_ref_bytes(referred[0], &scope).await.unwrap();
+            assert_eq!(unheld, i64::from(brief));
+            let _ = emitter.shutdown().await;
+        }
     }
 
     /// Calls can't be updated until this trigger is dropped.
