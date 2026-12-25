@@ -138,6 +138,8 @@ struct WrittenRun {
 struct OpenCall {
     batch: CallEngineEventBatch,
     generation: u64,
+    /// The references to blob storage its row was written with.
+    blob_refs: Vec<Uuid>,
 }
 
 /// Represents a batched call event that can be start-only, stop-only, or combined
@@ -721,13 +723,15 @@ impl DatabaseEngineEventEmitterProcessor {
     /// large leaves, or all of it if that wouldn't leave little enough inline.
     /// Masking MUST precede spill so secret bytes never reach blob storage.
     /// Observability path: on spill failure, fall back to the masked inline
-    /// JSON, unless it's too large to store at all.
+    /// JSON, unless it's too large to store at all. The references the payload
+    /// has to blob storage are added to `blob_refs`.
     async fn finalize_call_payload(
         blob_store: &Option<Arc<BlobStore>>,
         payload: Option<CallPayload>,
         ctx: &ExecutionContext,
         source: SpillSource,
         source_id: &str,
+        blob_refs: &mut Vec<Uuid>,
     ) -> Option<RecordJson> {
         let json = match payload? {
             CallPayload::Json(json) => {
@@ -746,8 +750,11 @@ impl DatabaseEngineEventEmitterProcessor {
             CallPayload::Large(value) => {
                 Self::finalize_large_payload(blob_store, value, ctx, source, source_id).await
             }
-        };
-        json.map(RecordJson::from)
+        }?;
+        if blob_store.is_some() {
+            blob_refs.extend(crate::blob::blob_refs_in_json(&json));
+        }
+        Some(RecordJson::from(json))
     }
 
     /// What [`Self::finalize_masked_json`] makes of `masked` when all of it
@@ -906,7 +913,12 @@ impl DatabaseEngineEventEmitterProcessor {
     /// Put back the calls whose rows were masked before their run registered
     /// a secret, as their args were passed, to be masked and written again.
     /// Writing `args` and `flow` again replaces them: see the writer's UPSERT.
-    fn reopen_stale_calls(&mut self, target_run: Option<Uuid>) {
+    /// Returns the blob references those rows have, by run and call.
+    fn reopen_stale_calls(
+        &mut self,
+        target_run: Option<Uuid>,
+    ) -> AHashMap<(Uuid, Uuid), Vec<Uuid>> {
+        let mut replaced = AHashMap::new();
         let mut done = Vec::new();
         for (key, open) in &self.open_calls {
             if let Some(target) = target_run
@@ -918,6 +930,9 @@ impl DatabaseEngineEventEmitterProcessor {
             let stopped = pending.as_ref().is_some_and(|b| b.stop_time.is_some());
             let stale = open.batch.execution_context.secret_values.generation() != open.generation;
             if stale {
+                if !open.blob_refs.is_empty() {
+                    replaced.insert(*key, open.blob_refs.clone());
+                }
                 match pending {
                     Some(batch) => {
                         batch.args = open.batch.args.clone();
@@ -935,6 +950,7 @@ impl DatabaseEngineEventEmitterProcessor {
         for key in done {
             self.open_calls.remove(&key);
         }
+        replaced
     }
 
     /// Flush pending call events (all runs when `target_run` is `None`, or only
@@ -950,7 +966,7 @@ impl DatabaseEngineEventEmitterProcessor {
     /// Masking reads the run's registry now, not a snapshot from the event, so
     /// every record in this flush sees every secret registered so far.
     async fn flush_pending_calls(&mut self, target_run: Option<Uuid>) {
-        self.reopen_stale_calls(target_run);
+        let mut replaced_refs = self.reopen_stale_calls(target_run);
         let mut sorted_batches: Vec<CallEngineEventBatch> = match target_run {
             None => std::mem::take(&mut self.pending_calls)
                 .into_iter()
@@ -997,17 +1013,20 @@ impl DatabaseEngineEventEmitterProcessor {
                     OpenCall {
                         batch: batch.clone(),
                         generation: batch.execution_context.secret_values.generation(),
+                        blob_refs: Vec::new(),
                     },
                 );
             }
 
             // Mask secrets, then spill large leaves (mask-before-spill)
+            let mut blob_refs = Vec::new();
             let args = Self::finalize_call_payload(
                 &self.blob_store,
                 batch.args,
                 &batch.execution_context,
                 SpillSource::CallArgs,
                 &call_id_str,
+                &mut blob_refs,
             )
             .await;
 
@@ -1017,6 +1036,7 @@ impl DatabaseEngineEventEmitterProcessor {
                 &batch.execution_context,
                 SpillSource::CallReturn,
                 &call_id_str,
+                &mut blob_refs,
             )
             .await;
 
@@ -1026,6 +1046,7 @@ impl DatabaseEngineEventEmitterProcessor {
                 &batch.execution_context,
                 SpillSource::CallFlow,
                 &call_id_str,
+                &mut blob_refs,
             )
             .await;
 
@@ -1037,6 +1058,15 @@ impl DatabaseEngineEventEmitterProcessor {
                 let masked = mask.mask_text(&error).into_owned();
                 sanitize_text_for_postgres(&masked).into_owned()
             });
+
+            let key = (batch.execution_context.run_id, batch.call_id);
+            let released = replaced_refs.remove(&key).map(|mut replaced| {
+                replaced.retain(|blob_ref| !blob_refs.contains(blob_ref));
+                (batch.execution_context.clone(), replaced)
+            });
+            if let Some(open) = self.open_calls.get_mut(&key) {
+                open.blob_refs = blob_refs;
+            }
 
             self.writer.write(DatabaseWrite::Call {
                 execution_context: Box::new(batch.execution_context),
@@ -1058,6 +1088,18 @@ impl DatabaseEngineEventEmitterProcessor {
                 stop_time: batch.stop_time,
                 duration_us: batch.duration_us,
             });
+            // What the row referred to until now, which its run's later
+            // secrets are readable in.
+            if let Some((execution_context, blob_refs)) = released
+                && !blob_refs.is_empty()
+                && let Some(blob_store) = &self.blob_store
+            {
+                self.writer.write(DatabaseWrite::ReleaseBlobs {
+                    execution_context: Box::new(execution_context),
+                    blob_refs,
+                    blob_store: blob_store.clone(),
+                });
+            }
         }
 
         let ended = match target_run {
@@ -1103,6 +1145,7 @@ impl DatabaseEngineEventEmitterProcessor {
                 run.remask_interval = (run.remask_interval * 2).min(MAX_REMASK_INTERVAL);
                 self.writer.write(DatabaseWrite::RemaskCalls {
                     execution_context: Box::new(run.execution_context.clone()),
+                    blob_store: self.blob_store.clone(),
                 });
             }
         }
@@ -2857,7 +2900,7 @@ mod tests {
         ctx: &ExecutionContext,
         call_id: Uuid,
         parent: Option<Uuid>,
-        arg: &str,
+        arg: impl Into<Val>,
     ) -> EngineEvent {
         EngineEvent::call_start(
             ctx,
@@ -2867,7 +2910,7 @@ mod tests {
             "::hot::test/call".to_string(),
             "run/test".to_string(),
             usize::from(parent.is_some()),
-            vec![Val::from(arg)],
+            vec![arg.into()],
             None,
             chrono::Utc::now(),
             None,
@@ -2877,13 +2920,13 @@ mod tests {
     fn stop_event(
         ctx: &ExecutionContext,
         call_id: Uuid,
-        result: &str,
+        result: impl Into<Val>,
         error: Option<&str>,
     ) -> EngineEvent {
         EngineEvent::call_stop(
             ctx,
             call_id,
-            Some(Val::from(result)),
+            Some(result.into()),
             error.map(str::to_string),
             chrono::Utc::now(),
             10,
@@ -2905,13 +2948,18 @@ mod tests {
         emitter.emit(EngineEvent::run_start(&execution_context));
         let parent = Uuid::now_v7();
         let child = Uuid::now_v7();
-        emitter.emit(start_event(&execution_context, parent, None, &bearer));
+        emitter.emit(start_event(
+            &execution_context,
+            parent,
+            None,
+            bearer.as_str(),
+        ));
         emitter.flush_async().await.unwrap();
         emitter.emit(start_event(
             &execution_context,
             child,
             Some(parent),
-            &bearer,
+            bearer.as_str(),
         ));
         emitter.flush_async().await.unwrap();
         let written = stored_call(&db, parent).await.0.unwrap();
@@ -3049,6 +3097,177 @@ mod tests {
         assert!(!args.unwrap().contains(LATE_SECRET));
         assert!(!return_value.unwrap().contains(LATE_SECRET));
         emitter.shutdown().await.unwrap();
+    }
+
+    /// The bytes of every object in blob storage that a reference still holds,
+    /// and how many objects none holds.
+    async fn stored_blobs(
+        db: &crate::db::DatabasePool,
+        store: &crate::blob::BlobStore,
+        ctx: &ExecutionContext,
+    ) -> (Vec<String>, i64) {
+        let crate::db::DatabasePool::Sqlite(pool) = db else {
+            panic!("test_db should return SQLite");
+        };
+        let refs: Vec<(Uuid,)> =
+            sqlx::query_as("SELECT blob_ref_id FROM blob_ref WHERE active = 1")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let scope = BlobScope {
+            org_id: ctx.org_id.unwrap(),
+            env_id: ctx.env_id,
+            run_id: None,
+        };
+        let mut held = Vec::new();
+        for (blob_ref,) in refs {
+            let (bytes, _) = store.read_ref_bytes(blob_ref, &scope).await.unwrap();
+            held.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        let (unheld,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM blob_object o WHERE NOT EXISTS \
+             (SELECT 1 FROM blob_ref r WHERE r.blob_object_id = o.blob_object_id AND r.active = 1)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (held, unheld)
+    }
+
+    /// Values large enough for blob storage are spilled as their calls are
+    /// written. A secret registered after that is masked in what was stored,
+    /// as it is in the rows, however the value was stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_registered_later_masks_values_already_spilled() {
+        let filler = "x".repeat(3000);
+        let text = format!("{filler} key={LATE_SECRET} {filler}");
+        // With how many objects hold it. A value stored whole is stored with
+        // the args it is among, and apart as what a call returns.
+        let values = [
+            ("a string", Val::from(text.clone()), 1),
+            (
+                "a string in a map",
+                crate::val!({"body": text.clone(), "n": 1}),
+                1,
+            ),
+            ("bytes", Val::bytes(text.clone().into_bytes()), 1),
+            (
+                "a whole value of small parts",
+                many_small_rows(40_000, &format!("a cell {LATE_SECRET}")),
+                2,
+            ),
+        ];
+        for (what, value, objects) in values {
+            let db = crate::db::test_db().await;
+            let ctx = persisted_execution_context(&db).await;
+            let (store, _dir) = test_blob_store(&db);
+            let emitter = DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                db.clone(),
+                Some(store.clone()),
+            );
+            emitter.emit(EngineEvent::run_start(&ctx));
+            // Two calls are passed the value, and one returns it.
+            let calls = [Uuid::now_v7(), Uuid::now_v7()];
+            for call in calls {
+                emitter.emit(start_event(&ctx, call, None, value.clone()));
+            }
+            emitter.emit(stop_event(&ctx, calls[0], value.clone(), None));
+            // One the secret isn't in, to stay as it is.
+            let other = Uuid::now_v7();
+            emitter.emit(start_event(&ctx, other, None, "y".repeat(3000)));
+            emitter.flush_async().await.unwrap();
+            let (held, _) = stored_blobs(&db, &store, &ctx).await;
+            assert_eq!(held.len(), 4, "{what}");
+            let holding = held.iter().filter(|blob| blob.contains(LATE_SECRET));
+            assert_eq!(holding.count(), 3, "{what}");
+            let before = stored_call(&db, other).await.0;
+
+            ctx.secret_values.register(&Val::from(LATE_SECRET));
+            emitter.flush_async().await.unwrap();
+
+            let (held, unheld) = stored_blobs(&db, &store, &ctx).await;
+            assert!(
+                held.iter().all(|blob| !blob.contains(LATE_SECRET)),
+                "{what}"
+            );
+            assert_eq!(
+                unheld, objects,
+                "{what}: what was readable is left to be collected"
+            );
+            assert_eq!(stored_call(&db, other).await.0, before, "{what}");
+            let (args, returned, _) = stored_call(&db, calls[0]).await;
+            let scope = BlobScope {
+                org_id: ctx.org_id.unwrap(),
+                env_id: ctx.env_id,
+                run_id: None,
+            };
+            let budget = crate::blob::RehydrateBudget::from_config(store.config());
+            let mask = RecordMask::new(&ctx.secret_values, &ctx.secret_value_hashes);
+            let masked = serde_json::to_value(mask.mask_val(value.clone())).unwrap();
+            for (json, expected) in [
+                (args, serde_json::json!([masked.clone()])),
+                (returned, masked.clone()),
+                (
+                    stored_call(&db, calls[1]).await.0,
+                    serde_json::json!([masked]),
+                ),
+            ] {
+                let json: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+                let read = store.rehydrate_json(json, scope, budget).await.unwrap();
+                assert_eq!(read, expected, "{what}");
+            }
+
+            // Another pass finds nothing left to change.
+            ctx.secret_values
+                .register(&Val::from("another-late-secret"));
+            emitter.emit(EngineEvent::run_stop(&ctx, Val::Null));
+            emitter.shutdown().await.unwrap();
+            assert_eq!(stored_blobs(&db, &store, &ctx).await.1, objects, "{what}");
+        }
+    }
+
+    /// A recorded value shaped like a reference to another call's blob doesn't
+    /// have that blob masked, or let go of, for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn masking_again_touches_only_a_calls_own_blobs() {
+        let db = crate::db::test_db().await;
+        let ctx = persisted_execution_context(&db).await;
+        let (store, _dir) = test_blob_store(&db);
+        let scope = BlobScope {
+            org_id: ctx.org_id.unwrap(),
+            env_id: ctx.env_id,
+            run_id: None,
+        };
+        let text = format!("{LATE_SECRET} {}", "z".repeat(3000));
+        let anothers = store
+            .spill_large_val(
+                Val::from(text.clone()),
+                scope,
+                SpillSource::TaskArgs,
+                Some("a-task"),
+            )
+            .await
+            .unwrap();
+        let blob_ref = crate::blob::BlobRefVal::from_val(&anothers)
+            .unwrap()
+            .unwrap();
+
+        let emitter = DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+            db.clone(),
+            Some(store.clone()),
+        );
+        emitter.emit(EngineEvent::run_start(&ctx));
+        let call = Uuid::now_v7();
+        emitter.emit(start_event(&ctx, call, None, anothers));
+        emitter.flush_async().await.unwrap();
+        ctx.secret_values.register(&Val::from(LATE_SECRET));
+        emitter.emit(EngineEvent::run_stop(&ctx, Val::Null));
+        emitter.shutdown().await.unwrap();
+
+        let args = stored_call(&db, call).await.0.unwrap();
+        assert!(args.contains(&blob_ref.id.to_string()), "{args}");
+        let (bytes, _) = store.read_ref_bytes(blob_ref.id, &scope).await.unwrap();
+        assert_eq!(bytes, text.into_bytes());
     }
 
     /// Calls can't be updated until this trigger is dropped.
@@ -3348,6 +3567,7 @@ mod tests {
             ctx,
             SpillSource::CallArgs,
             "call",
+            &mut Vec::new(),
         )
         .await;
         (stored.unwrap().text().into_owned(), shares)

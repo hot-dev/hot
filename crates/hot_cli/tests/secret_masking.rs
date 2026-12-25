@@ -35,6 +35,10 @@ const MARKED_AFTER_WRITE: &str = "SENTINEL-MARKED-AFTER-WRITE-JJJJJ";
 const HMAC_KEY: &str = "SENTINEL-HMAC-KEY-KKKKK";
 const HMAC_BYTES_KEY: &str = "SENTINEL-HMAC-BYTES-KEY-LLLLL";
 const PBKDF2_PASSWORD: &str = "SENTINEL-PBKDF2-PASSWORD-MMMMM";
+/// The part to look for of a value that JSON has to escape.
+const QUOTED: &str = "SENTINEL-QUOTED-NNNNN";
+/// In a value large enough to be kept in blob storage, before it is marked.
+const SPILLED: &str = "SENTINEL-SPILLED-OOOOO";
 const SIGNING_INPUT: &str = "header.payload";
 const RSA_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrYPuXclov+8mi
@@ -88,6 +92,8 @@ const SENTINELS: &[&str] = &[
     HMAC_KEY,
     HMAC_BYTES_KEY,
     PBKDF2_PASSWORD,
+    QUOTED,
+    SPILLED,
 ];
 
 /// Programs that end in an Err, which a failure's message has to render.
@@ -124,6 +130,7 @@ composed fn (key: Str): Vec {
         helper(`Basic ${basic-url}`),
         helper(`q=${query}&r=1`),
         helper(`{"nested":"${key}"}`),
+        helper(to-json({body: to-json({nested: to-json([key])})})),
         is-err(api-call(key)),
     ]
 }
@@ -201,6 +208,8 @@ all fn (): Vec {
         set-declared(),
         marked("SENTINEL-MARKED-77777"),
         marked-late("SENTINEL-MARKED-LATE-88888"),
+        marked("SENTINEL-QUOTED-NNNNN \"in quotes\" and\non two lines"),
+        marked-after-spill(),
         marked-map({nested: {value: "SENTINEL+SPECIAL/VALUE=99999 x&y"}}),
         mint().token_type,
         with-opts("https://example.com", {"api-key": "SENTINEL-OPTS-KEY-BBBBB"}),
@@ -220,6 +229,14 @@ marked-after-write fn (): Int {
     wait-for-a-flush()
     ::hot::ctx/mark-secret(key)
     length(key)
+}
+
+marked-after-spill fn (): Int {
+    key "SENTINEL-SPILLED-OOOOO"
+    text passes(`${join(map(range(0, 30000), (i) { "filler" }), " ")} ${key}`)
+    wait-for-a-flush()
+    ::hot::ctx/mark-secret(key)
+    length(text)
 }
 
 // Tokens anyone could rebuild from their parts, with nothing marked.
@@ -542,6 +559,49 @@ async fn scan_sqlite(uri: &str, needles: &[String]) -> (Vec<String>, Vec<String>
     (found, calls)
 }
 
+/// The path of each object in blob storage, and whether a reference holds it.
+const BLOB_OBJECTS: &str = "SELECT storage_path, EXISTS (SELECT 1 FROM blob_ref r \
+     WHERE r.blob_object_id = o.blob_object_id AND r.active) FROM blob_object o";
+
+/// No object that a reference holds may hold any of `needles`. One that held
+/// a secret before it was marked is left, for the cleanup to delete.
+fn assert_blobs_are_masked(dir: &Path, objects: &[(String, bool)], needles: &[String], what: &str) {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            // The packages are linked, and hold none.
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    let (mut held, mut left) = (Vec::new(), Vec::new());
+    for (storage_path, is_held) in objects {
+        let file = files
+            .iter()
+            .find(|file| file.ends_with(storage_path))
+            .unwrap_or_else(|| panic!("no file for {storage_path} among {files:?}"));
+        let text = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
+        for needle in found_in(&text, needles) {
+            let found = format!("{storage_path} has {needle}");
+            if *is_held {
+                held.push(found);
+            } else {
+                left.push(found);
+            }
+        }
+    }
+    assert_nothing_found(&held, what);
+    assert!(
+        left.iter().any(|found| found.contains(SPILLED)),
+        "{what}: a value should be spilled before its secret is marked: {left:?}"
+    );
+}
+
 async fn scan_postgres(uri: &str, schema: &str, needles: &[String]) -> (Vec<String>, Vec<String>) {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -685,6 +745,11 @@ async fn sentinels_reach_no_column_of_any_table_on_sqlite() {
         let (found, calls) = scan_sqlite(&uri, &needles).await;
         assert_nothing_found(&found, &what);
         assert_records_are_useful(&calls, &what);
+        let pool = sqlx::SqlitePool::connect(&uri).await.unwrap();
+        let objects: Vec<(String, bool)> =
+            sqlx::query_as(BLOB_OBJECTS).fetch_all(&pool).await.unwrap();
+        pool.close().await;
+        assert_blobs_are_masked(dir.path(), &objects, &needles, &what);
     }
 }
 
@@ -856,10 +921,23 @@ async fn sentinels_reach_no_column_of_any_table_on_postgres() {
         dir.path().join("src/ctxfile.hot"),
     )
     .unwrap();
+    let blob_store = std::sync::Arc::new(hot::blob::BlobStore::new(
+        std::sync::Arc::new(db.clone()),
+        std::sync::Arc::new(hot::file_storage::LocalFileStorage::new(
+            dir.path().join("blobs"),
+        )),
+        hot::blob::BlobConfig {
+            mode: hot::blob::BlobMode::Service,
+            ..Default::default()
+        },
+    ));
     for jit in ["off", "on"] {
         let what = format!("postgres, jit {jit}");
         let emitter = std::sync::Arc::new(
-            hot::lang::emitter::database::DatabaseEngineEventEmitter::new_with_pool(db.clone()),
+            hot::lang::emitter::database::DatabaseEngineEventEmitter::new_with_pool_and_blob_store(
+                db.clone(),
+                Some(blob_store.clone()),
+            ),
         );
         let path = dir.path().to_path_buf();
         let (run_db, run_fixture, run_base) = (db.clone(), fixture.clone(), base.clone());
@@ -900,6 +978,14 @@ async fn sentinels_reach_no_column_of_any_table_on_postgres() {
         let (found, calls) = scan_postgres(&uri, "hot", &needles).await;
         assert_nothing_found(&found, &what);
         assert_records_are_useful(&calls, &what);
+        let pool = sqlx::PgPool::connect(&uri).await.unwrap();
+        let query = BLOB_OBJECTS.replace(" blob_", " hot.blob_");
+        let objects: Vec<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_blobs_are_masked(dir.path(), &objects, &needles, &what);
     }
 
     sqlx::query(sqlx::AssertSqlSafe(format!(
