@@ -2132,11 +2132,14 @@ const KATA_CLEANUP_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// devmapper snapshot and CNI network are reclaimed *before* the container
 /// record is deleted, so a sweep cut short (the worker dies mid-sweep)
 /// leaves the record for startup recovery (`list_orphan_containers`) to
-/// retry the whole teardown. A step that fails or times out does not stop
-/// the record's deletion; startup sweeps find those leftovers on their own:
-/// `remove_orphan_snapshots` for box snapshots, `cni::cleanup_stale` for
-/// network state. The task kill/delete steps come first because the
-/// snapshot device stays busy while the task holds it.
+/// retry the whole teardown. The record also stays unless the task's record
+/// is gone: containerd deletes a container's record even while its VM runs,
+/// and then can't find the VM to stop it, so a box without a record has
+/// stopped. No other step that fails or times out keeps the record; startup
+/// sweeps find those leftovers on their own: `remove_orphan_snapshots` for box
+/// snapshots, `cni::cleanup_stale` for network state. The task kill/delete
+/// steps come first because the snapshot device stays busy while the task
+/// holds it.
 #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
 const KATA_CLEANUP_STEP_ORDER: [&str; 6] = [
     "task-kill",
@@ -2291,12 +2294,17 @@ mod kata {
     /// `NotFound` is the common, expected case — the timeout sweep also
     /// probes setup-retry container ids that never existed — so it stays at
     /// debug; any other error is a real failure naming the resource left
-    /// behind.
-    fn log_cleanup_outcome<T>(container_id: &str, resource: &str, result: Result<T, Status>) {
+    /// behind. Returns whether the resource is gone.
+    fn log_cleanup_outcome<T>(
+        container_id: &str,
+        resource: &str,
+        result: Result<T, Status>,
+    ) -> bool {
         match result {
-            Ok(_) => {}
+            Ok(_) => true,
             Err(status) if status.code() == Code::NotFound => {
                 tracing::debug!(container_id, resource, "kata.cleanup.not_found");
+                true
             }
             Err(status) => {
                 tracing::warn!(
@@ -2305,6 +2313,7 @@ mod kata {
                     error = %status,
                     "kata.cleanup.step_failed — resource may be leaked until worker restart"
                 );
+                false
             }
         }
     }
@@ -2807,7 +2816,8 @@ finally:
         ///
         /// Safe to call on a container whose task has already exited or
         /// whose snapshot is missing — every step is best-effort and ignores
-        /// "not found" errors.
+        /// "not found" errors. The container record stays if the task may still
+        /// run (see `KATA_CLEANUP_STEP_ORDER`), so call this again then.
         ///
         /// Each step is individually bounded by `KATA_CLEANUP_STEP_TIMEOUT`:
         /// a step that wedges or fails logs the resource class it may have
@@ -2820,63 +2830,16 @@ finally:
         /// next worker startup, and the startup snapshot and CNI sweeps
         /// catch what a failed step left behind.
         pub async fn cleanup_orphan(&self, container_id: &str) {
-            let mut tasks = TasksClient::new(self.channel.clone());
-            let mut containers = ContainersClient::new(self.channel.clone());
-            let mut snapshots = SnapshotsClient::new(self.channel.clone());
-
-            let [kill, task_record, snapshot, cni, container_record, io_fifos] =
-                KATA_CLEANUP_STEP_ORDER;
-
-            // Kill the task first if it's still alive — DeleteTask returns an
-            // error on a still-running task in some containerd versions, and
-            // the snapshot device stays busy while the task holds it.
-            bounded_cleanup_step(container_id, kill, async {
-                let _ = self.kill_task(&mut tasks, container_id).await;
-            })
-            .await;
-
-            bounded_cleanup_step(container_id, task_record, async {
-                let req = with_namespace!(
-                    DeleteTaskRequest {
-                        container_id: container_id.to_string(),
-                    },
-                    NAMESPACE
-                );
-                log_cleanup_outcome(container_id, task_record, tasks.delete(req).await);
-            })
-            .await;
-
-            bounded_cleanup_step(container_id, snapshot, async {
-                let req = with_namespace!(
-                    RemoveSnapshotRequest {
-                        snapshotter: SNAPSHOTTER.to_string(),
-                        key: container_id.to_string(),
-                    },
-                    NAMESPACE
-                );
-                log_cleanup_outcome(container_id, snapshot, snapshots.remove(req).await);
-            })
-            .await;
-
-            bounded_cleanup_step(container_id, cni, crate::cni::teardown(container_id)).await;
-
-            bounded_cleanup_step(container_id, container_record, async {
-                let req = with_namespace!(
-                    DeleteContainerRequest {
-                        id: container_id.to_string(),
-                    },
-                    NAMESPACE
-                );
-                log_cleanup_outcome(container_id, container_record, containers.delete(req).await);
-            })
-            .await;
-
-            bounded_cleanup_step(container_id, io_fifos, async {
-                let stdout_fifo = format!("{}/{}-stdout.fifo", KATA_IO_DIR, container_id);
-                let stderr_fifo = format!("{}/{}-stderr.fifo", KATA_IO_DIR, container_id);
-                let _ = tokio::fs::remove_file(&stdout_fifo).await;
-                let _ = tokio::fs::remove_file(&stderr_fifo).await;
-            })
+            let stdout_fifo = format!("{}/{}-stdout.fifo", KATA_IO_DIR, container_id);
+            let stderr_fifo = format!("{}/{}-stderr.fifo", KATA_IO_DIR, container_id);
+            self.cleanup(
+                &mut TasksClient::new(self.channel.clone()),
+                &mut ContainersClient::new(self.channel.clone()),
+                &mut SnapshotsClient::new(self.channel.clone()),
+                container_id,
+                Some((&stdout_fifo, &stderr_fifo)),
+                Some(container_id),
+            )
             .await;
         }
 
@@ -4243,6 +4206,7 @@ finally:
             Ok(())
         }
 
+        /// One sweep over what a box holds, in `KATA_CLEANUP_STEP_ORDER`.
         async fn cleanup(
             &self,
             tasks: &mut TasksClient<Channel>,
@@ -4252,10 +4216,6 @@ finally:
             io_fifos: Option<(&str, &str)>,
             cni_id: Option<&str>,
         ) {
-            // Follow the same bounded `KATA_CLEANUP_STEP_ORDER` as
-            // `cleanup_orphan`: stop the VM and reclaim snapshot + CNI BEFORE
-            // deleting the containerd `Container` record, so a sweep cut
-            // short is retried from the record on the next worker restart.
             let [
                 kill,
                 task_record,
@@ -4270,6 +4230,7 @@ finally:
             })
             .await;
 
+            let mut stopped = false;
             bounded_cleanup_step(container_id, task_record, async {
                 let task_req = with_namespace!(
                     DeleteTaskRequest {
@@ -4277,7 +4238,8 @@ finally:
                     },
                     NAMESPACE
                 );
-                log_cleanup_outcome(container_id, task_record, tasks.delete(task_req).await);
+                let deleted = tasks.delete(task_req).await;
+                stopped = log_cleanup_outcome(container_id, task_record, deleted);
             })
             .await;
 
@@ -4297,20 +4259,22 @@ finally:
                 bounded_cleanup_step(container_id, cni, crate::cni::teardown(cni_id)).await;
             }
 
-            bounded_cleanup_step(container_id, container_record, async {
-                let container_req = with_namespace!(
-                    DeleteContainerRequest {
-                        id: container_id.to_string(),
-                    },
-                    NAMESPACE
-                );
-                log_cleanup_outcome(
-                    container_id,
-                    container_record,
-                    containers.delete(container_req).await,
-                );
-            })
-            .await;
+            if stopped {
+                bounded_cleanup_step(container_id, container_record, async {
+                    let container_req = with_namespace!(
+                        DeleteContainerRequest {
+                            id: container_id.to_string(),
+                        },
+                        NAMESPACE
+                    );
+                    log_cleanup_outcome(
+                        container_id,
+                        container_record,
+                        containers.delete(container_req).await,
+                    );
+                })
+                .await;
+            }
 
             if let Some((stdout_fifo, stderr_fifo)) = io_fifos {
                 bounded_cleanup_step(container_id, io_fifos_step, async {
