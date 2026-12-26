@@ -2078,12 +2078,10 @@ pub(crate) fn same_box(a: &str, b: &str) -> bool {
 #[cfg(feature = "kata")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn network_id(container_id: &str, task_id: Option<&str>) -> String {
-    let first = container_id_for_trace(task_id);
-    if same_box(&first, container_id) {
-        first
-    } else {
-        container_id.to_string()
-    }
+    task_id
+        .map(|task_id| container_id_for_trace(Some(task_id)))
+        .filter(|first| same_box(first, container_id))
+        .unwrap_or_else(|| container_id.to_string())
 }
 
 /// Whether `key` has the shape of a box container id: a

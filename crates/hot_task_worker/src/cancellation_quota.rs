@@ -964,7 +964,8 @@ mod tests {
                         "Containers/List" => Some(runtime.task.map_or_else(Vec::new, |task| {
                             let value = field(2, task.to_string().as_bytes());
                             let label = [field(1, b"hot.dev/task-id"), value].concat();
-                            field(1, &[field(1, b"left"), field(2, &label)].concat())
+                            let id = runtime.id.as_deref().unwrap_or("left");
+                            field(1, &[field(1, id.as_bytes()), field(2, &label)].concat())
                         })),
                         "Snapshots/Remove" => {
                             runtime.snapshot_removed = true;
