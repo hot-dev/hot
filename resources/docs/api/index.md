@@ -1678,6 +1678,9 @@ event: run:fail
 data: {"type":"run:fail","run":{"run_id":"A","status":"pending_retry","retry_attempt":1,...},"retry_run_id":"B"}
 ```
 
+If the run is [cancelled](#cancel-run) while it waits for its retry, `run:cancel`
+for the same run follows and no retry does.
+
 `stream:complete` does not mean the stream's runs are done. A subscription
 ends 5 minutes after it opens whatever the stream is doing, and it does not end
 earlier when a run finishes. Subscribe again to keep following the stream, or

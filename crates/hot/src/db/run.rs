@@ -137,6 +137,7 @@ pub struct RunHead {
     pub run_id: Uuid,
     pub origin_run_id: Option<Uuid>,
     pub run_type_id: i16,
+    pub status_id: i16,
     pub stop_time: Option<DateTime<Utc>>,
     pub retry_attempt: i16,
 }
@@ -147,10 +148,10 @@ pub struct RunHead {
 // on `env_id`.
 #[doc(hidden)]
 pub const HEADS_BY_STREAM_PG: &str = "\
-    SELECT run_id, origin_run_id, run_type_id, stop_time, retry_attempt FROM run \
+    SELECT run_id, origin_run_id, run_type_id, status_id, stop_time, retry_attempt FROM run \
     WHERE stream_id = $1 AND env_id = $2 ORDER BY start_time DESC LIMIT $3";
 const HEADS_BY_STREAM_SQLITE: &str = "\
-    SELECT run_id, origin_run_id, run_type_id, stop_time, retry_attempt FROM run \
+    SELECT run_id, origin_run_id, run_type_id, status_id, stop_time, retry_attempt FROM run \
     WHERE stream_id = ? AND +env_id = ? ORDER BY start_time DESC LIMIT ?";
 
 /// What a handler run written by an earlier delivery of the same event means
@@ -614,6 +615,31 @@ impl Run {
             }
         };
         version.ok_or(RunError::NotFound)
+    }
+
+    /// Why the run was cancelled, if it was.
+    pub async fn cancellation_reason(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+    ) -> Result<Option<String>, RunError> {
+        let query = "SELECT result FROM run WHERE run_id = $1 AND status_id = $2";
+        macro_rules! result {
+            ($pool:expr) => {
+                sqlx::query_scalar(query)
+                    .bind(run_id)
+                    .bind(RunStatus::Cancelled.as_id())
+                    .fetch_optional($pool)
+                    .await?
+            };
+        }
+        let result: Option<Option<serde_json::Value>> = match db {
+            crate::db::DatabasePool::Postgres(pool) => result!(pool),
+            crate::db::DatabasePool::Sqlite(pool) => result!(pool),
+        };
+        Ok(result.map(|result| {
+            let reason = result.as_ref().and_then(|r| r["$val"]["msg"].as_str());
+            reason.unwrap_or_default().to_string()
+        }))
     }
 
     /// Get count of runs
@@ -4640,6 +4666,7 @@ mod tests {
                     run_id: run.run_id,
                     origin_run_id: run.origin_run_id,
                     run_type_id: run.run_type_id,
+                    status_id: run.status_id,
                     stop_time: run.stop_time,
                     retry_attempt: run.retry_attempt,
                 })
