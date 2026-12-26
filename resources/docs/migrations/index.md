@@ -36,6 +36,49 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.29 to 3.0.30 {#upgrading-from-3-0-29-to-3-0-30}
+
+**Migrations 048 to 067.** Run `hot db migrate` with the 3.0.30 CLI, and let it finish, before you start the 3.0.30 binaries. They fail on a database without these migrations.
+
+- **048 to 050** add the tables `oauth_client`, `oauth_grant`, `cancel_request` and `mcp_task`, with row-level security on PostgreSQL. They start empty.
+- **051 to 062** replace indexes on `run`, `task`, `file` and `alert`, and give one-time schedules an indexed due time. On PostgreSQL the index builds run outside a transaction with `CONCURRENTLY`, so writes don't wait. 054 makes writes to `schedule` wait for a moment.
+- **063** rewrites the read policies of eight tables so that a statement looks up its scope once, not once for each row. Each policy allows the same rows as before. Every table is changed on its own, with a lock timeout of 5 seconds.
+- **064 to 067** index store entries by a hash of their key. 065 fills in the hash for existing entries whose key isn't a string, a thousand at a time.
+
+If a migration is interrupted, run `hot db migrate` again. It drops an index that wasn't finished and builds it anew. With 3 million runs the whole set took 17 seconds.
+
+On SQLite, `hot db migrate` makes the same changes where they apply.
+
+The [3.0.30 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.30) list every change.
+
+**What to check in your MCP clients:**
+
+- **Clients that only speak HTTP+SSE** (protocol version 2024-11-05) can't connect any more. Update them to one that speaks Streamable HTTP. Remove `mcp.http-sse.session-timeout` from your configuration; it is ignored.
+- **Clients that read errors from the body.** A tool that the credential may not call is now an HTTP `403`. It was a `200` with a JSON-RPC error.
+- **Clients that disconnect early.** With protocol version 2026-07-28 that cancels the call and stops its run.
+
+**What to check in your API clients:**
+
+- **Status of cancelled tasks.** The run of a task cancelled with `::hot::task/cancel` ends as `cancelled`. It was `failed`.
+- **Subscriptions.** `run:cancel` can follow a `run:fail` whose status is `pending_retry`. The Hot SDKs handle it.
+
+**What to check in your code:**
+
+- **Typed options.** `TcpOptions`, `ReadOptions`, `TlsOptions`, `WsOptions` and the `retry` of `TaskOptions` were ignored when passed as a typed value. They now apply, so a timeout may be shorter or longer than what you have seen, and a task may be retried. `TlsOptions({mode: "insecure"})` turns certificate checks off, as documented.
+- **An enum called by its own name,** as in `Result(v)`. It halts in interpreted code too. Use a variant, such as `ok(v)`.
+- **Webhooks that return a string with a non-JSON `Content-Type`.** The string is sent as written. If you strip the quotes on the other side, stop doing that.
+- **Handlers around the MCP client.** In `hot.dev/mcp` 1.6.0 a failed request to list or read something returns an Err. It stopped the run.
+- **Calls to Claude without a token limit.** With `anthropic` 1.5.0 they can produce up to 8,192 tokens, so they can cost more. Set `max_tokens` to keep a lower limit.
+
+**What to check on your machine:**
+
+- **A key in both `hot/ctx.hot` and the database.** `hot run`, `hot eval` and `hot repl` now take the one from the database.
+
+**What to check in a self-hosted installation:**
+
+- For MCP tools with `auth: "hot"` or an identity provider, set `HOT_API_URL` and `HOT_APP_URL` to the addresses that people and clients use, on both the App and the API. An identity provider on a private network must be on your [network allowlist](/docs/configuration/network).
+- If you restore a dump taken before migration 067 with triggers off, see the note in [PostgreSQL configuration](/docs/configuration/postgres).
+
 ## Upgrading from Hot 3.0.28 to 3.0.29 {#upgrading-from-3-0-28-to-3-0-29}
 
 **No database migrations.** 3.0.29 runs on a 3.0.28 database as is. Replace the binaries and restart.

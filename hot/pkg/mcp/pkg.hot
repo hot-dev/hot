@@ -3,7 +3,7 @@
 hot.pkg.mcp {
   name: "hot.dev/mcp",
   version: "1.6.0",
-  hot-min-version: "3.0.2",
+  hot-min-version: "3.0.30",
   description: "MCP 2026-07-28 and legacy client with discovery, tools, resources, prompts, subscriptions, multi-round input, SSE streaming, OAuth sign-in, and an AI tool bridge.",
   author: "Hot Dev",
   email: "support@hot.dev",

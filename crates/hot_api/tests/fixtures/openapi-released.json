@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "3.0.29"
+    "version": "3.0.30"
   },
   "paths": {
     "/status": {
@@ -624,6 +624,20 @@
           "Env"
         ],
         "operationId": "subscribe_to_env_doc",
+        "parameters": [
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "The last event ID an earlier connection received. Missed events are sent first",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Environment SSE events",
@@ -3568,6 +3582,75 @@
         ]
       }
     },
+    "/v1/runs/{run_id}/cancel": {
+      "post": {
+        "tags": [
+          "Runs"
+        ],
+        "description": "Ask for a run to stop (`run:<run_id>` with `update`). A running one stops shortly after, one that waits for its next retry at once.",
+        "operationId": "cancel_run_doc",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "description": "Run UUID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Optional",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "The run as it is now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_RunResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run has already ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/runs/{run_id}/subscribe": {
       "get": {
         "tags": [
@@ -4077,6 +4160,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "The last event ID an earlier connection received. Missed `stream:data` is sent first",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -4201,6 +4296,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "The last event ID an earlier connection received. Missed `stream:data` is sent first",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -4254,6 +4361,18 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "The last event ID an earlier connection received. Missed `stream:data` is sent first",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],
@@ -7250,6 +7369,19 @@
           }
         }
       },
+      "CancelRunRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Shown as the reason the run ended. At most 500 characters.",
+            "default": null
+          }
+        }
+      },
       "ContextVariableResponse": {
         "type": "object",
         "required": [
@@ -8010,6 +8142,26 @@
                 "type": "string",
                 "enum": [
                   "task:complete"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Sent first to a client that reconnects with `Last-Event-ID` when some\nevents since then are no longer available.",
+            "required": [
+              "env_id",
+              "type"
+            ],
+            "properties": {
+              "env_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "env:gap"
                 ]
               }
             }
@@ -9085,6 +9237,26 @@
                 "type": "string",
                 "enum": [
                   "stream:data"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Sent first to a client that reconnects with `Last-Event-ID` when some\n`stream:data` since then is no longer available.",
+            "required": [
+              "stream_id",
+              "type"
+            ],
+            "properties": {
+              "stream_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "stream:gap"
                 ]
               }
             }
