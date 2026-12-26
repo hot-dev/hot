@@ -165,6 +165,49 @@ mod tests {
         assert_eq!(call_events(false), 0);
     }
 
+    /// Branches of a flow that halt together end the run, and once.
+    #[test]
+    fn branches_that_halt_together_end_the_run() {
+        for (branch, says) in [
+            ("deep(1)", "recursion"),
+            (
+                r#"call-lib(::hot::exec/fail, ["a branch fails"])"#,
+                "a branch fails",
+            ),
+        ] {
+            let code = format!(
+                "deep fn (n) {{ [deep(n)] }}\nr parallel {{ a {branch} b {branch} c {branch} }}\nr"
+            );
+            for threshold in [1i64, 100] {
+                let conf =
+                    crate::val!({"engine": {"threads": 4i64}, "jit": {"threshold": threshold}});
+                for _ in 0..5 {
+                    let test_emitter = Arc::new(TestEmitter::new());
+                    let execution_context = ExecutionContext::new(
+                        Uuid::now_v7(),
+                        Uuid::now_v7(),
+                        crate::db::run::RunType::Run.as_id(),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    let engine = Engine::new_with_emitter(test_emitter.clone(), execution_context);
+                    let _ = engine.eval_code(&code, &[], &[], Some(&conf), None);
+                    let ends: Vec<_> = test_emitter
+                        .get_run_events()
+                        .into_iter()
+                        .filter(|event| event.event_type != "run:start")
+                        .collect();
+                    assert_eq!(ends.len(), 1, "{branch}: {ends:?}");
+                    assert_eq!(ends[0].event_type, "run:fail");
+                    let data = format!("{:?}", ends[0].event_data);
+                    assert!(data.contains(says), "{branch}: {data}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_multiple_executions_emit_separate_run_events() {
         // Create a test emitter to capture events

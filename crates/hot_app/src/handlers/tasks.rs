@@ -145,12 +145,10 @@ pub async fn task_detail_handler(
         return Err(not_found());
     }
 
-    crate::handlers::rehydrate_opt_json_for_session(blob_store.as_ref(), &session, &mut task.args)
-        .await;
-    crate::handlers::rehydrate_opt_json_for_session(
+    crate::handlers::rehydrate_tasks_for_display(
         blob_store.as_ref(),
         &session,
-        &mut task.result,
+        std::slice::from_mut(&mut task),
     )
     .await;
 

@@ -1986,6 +1986,11 @@ pub struct NamespaceRegistry {
     pub namespaces: IndexMap<String, NamespaceInfo>,
     /// Quick lookup for test functions
     pub test_functions: Vec<String>, // Fully qualified names like "::hot::test::walk/test-untype-simple"
+    /// For each `VariableInfo::name`, the position of the first variable that
+    /// has it: its namespace's in `namespaces`, then its own in that
+    /// namespace's `variables`. Built on first use, dropped by a change.
+    #[serde(skip)]
+    first_named: std::sync::OnceLock<AHashMap<String, (usize, usize)>>,
 }
 
 impl Default for NamespaceRegistry {
@@ -2000,6 +2005,7 @@ impl NamespaceRegistry {
         Self {
             namespaces: IndexMap::new(),
             test_functions: Vec::new(),
+            first_named: std::sync::OnceLock::new(),
         }
     }
 
@@ -2031,6 +2037,7 @@ impl NamespaceRegistry {
         var_info: VariableInfo,
     ) {
         self.add_namespace(namespace_path.to_string());
+        self.first_named.take();
         if let Some(namespace) = self.namespaces.get_mut(namespace_path) {
             // If this is a test function, add it to the quick lookup
             if matches!(var_info.var_type, VariableType::Function)
@@ -2092,6 +2099,39 @@ impl NamespaceRegistry {
             "variable '{name}' of '{namespace_path}' is filed under another key"
         );
         found
+    }
+
+    /// The first variable, in declaration order, that `name` names: written
+    /// as the variable's `name` is, or as `<namespace>/<name>`. An import's
+    /// `name` is its target's, so an import may come before the variable it
+    /// imports.
+    pub fn find_variable(&self, name: &str) -> Option<&VariableInfo> {
+        let first_named = self.first_named.get_or_init(|| {
+            let mut first_named = AHashMap::new();
+            for (ns_index, namespace) in self.namespaces.values().enumerate() {
+                for (index, variable) in namespace.variables.values().enumerate() {
+                    if !first_named.contains_key(&variable.name) {
+                        first_named.insert(variable.name.clone(), (ns_index, index));
+                    }
+                }
+            }
+            first_named
+        });
+        let in_namespace = name.match_indices('/').filter_map(|(slash, _)| {
+            let (ns_index, _, namespace) = self.namespaces.get_full(&name[..slash])?;
+            let (variables, name) = (&namespace.variables, &name[slash + 1..]);
+            // A short name is filed under itself (see `has_variable_named`).
+            let index = if name.starts_with("::") {
+                variables.values().position(|v| v.name == name)?
+            } else {
+                let (index, _, variable) = variables.get_full(name)?;
+                (variable.name == name).then_some(index)?
+            };
+            Some((ns_index, index))
+        });
+        let (ns_index, index) = in_namespace.chain(first_named.get(name).copied()).min()?;
+        let (_, namespace) = self.namespaces.get_index(ns_index)?;
+        Some(namespace.variables.get_index(index)?.1)
     }
 
     /// Get all variables in a namespace
@@ -2763,11 +2803,16 @@ impl BytecodeProgram {
                 // A boxed value hashes as its type name alone, which put
                 // every lambda and thunk of a program in one bucket: each
                 // new one was compared, instruction by instruction, with all
-                // before it. A lambda hashes by its own contents here.
+                // before it. A lambda hashes by its own contents here, and by
+                // its namespace, which `Hash` leaves out: a short thunk
+                // (`{ null }`) is the same in every namespace that writes it.
                 match v {
                     crate::val::Val::Box(boxed) => {
                         match boxed.as_any().downcast_ref::<LambdaInfo>() {
-                            Some(lambda) => lambda.hash(&mut hasher),
+                            Some(lambda) => {
+                                lambda.defining_namespace.hash(&mut hasher);
+                                lambda.hash(&mut hasher);
+                            }
                             None => v.hash(&mut hasher),
                         }
                     }
@@ -3097,6 +3142,103 @@ pub struct CompilationStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thunk_shares_a_constant_only_within_its_namespace() {
+        let thunk = |namespace: usize, result: RegisterId| {
+            let lambda = LambdaInfo::from(LambdaParts {
+                parameters: vec![],
+                instructions: vec![Instruction::Return { value: result }],
+                register_count: 1,
+                moves: Vec::new(),
+                capture_vars: vec![],
+                closure_env: AHashMap::new(),
+                defining_namespace: format!("::n{namespace}"),
+                is_lazy_param: true,
+                structural_hash_cache: Default::default(),
+                defining_frame: None,
+                result_params: Vec::new(),
+                overloads: None,
+            });
+            Constant::Val(crate::val::Val::Box(Box::new(lambda)))
+        };
+        let mut program = BytecodeProgram::new();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            for namespace in 0..50 {
+                ids.push(program.add_constant(thunk(namespace, 0)));
+                ids.push(program.add_constant(thunk(namespace, 1)));
+            }
+        }
+        assert_eq!(ids, (0..100).chain(0..100).collect::<Vec<_>>());
+        // Each is found without being compared with the other namespaces'.
+        let longest = program.constant_index.values().map(Vec::len).max();
+        assert_eq!(longest, Some(1));
+    }
+
+    #[test]
+    fn find_variable_is_the_first_a_scan_finds() {
+        // Every variable in order, called `name` alone or after its namespace.
+        fn scan<'a>(registry: &'a NamespaceRegistry, name: &str) -> Option<&'a VariableInfo> {
+            registry.namespaces.iter().find_map(|(path, namespace)| {
+                namespace
+                    .variables
+                    .values()
+                    .find(|v| v.name == name || format!("{}/{}", path, v.name) == name)
+            })
+        }
+
+        // Namespace, the key a variable is filed under, and its name.
+        let declared = [
+            ("::b", "g", "::a/f"),
+            ("::a", "f", "f"),
+            ("::a", "g", "g"),
+            ("::a", "::a/T", "::a/T"),
+            ("::c", "f", "f"),
+            ("::c", "h", "::a/g"),
+            ("::c", "T", "::a/T"),
+            ("::c", "x", "::b"),
+            ("::a::é", "ü-ber", "ü-ber"),
+            ("hot::main", "f", "f"),
+            ("::a", "f", "f"),
+            ("::b", "g", "::c/f"),
+        ];
+        let mut names: Vec<String> = ["", "/", "::", "::a/", "/f", "f/", "::zz/f", "::a/zz"]
+            .map(String::from)
+            .to_vec();
+        for (namespace, key, name) in declared {
+            names.extend([key, name].map(String::from));
+            names.extend([key, name].map(|name| format!("{namespace}/{name}")));
+        }
+
+        let mut registry = NamespaceRegistry::new();
+        registry.add_namespace("::empty".to_string());
+        for (added, (namespace, key, name)) in declared.into_iter().enumerate() {
+            for name in &names {
+                let found = registry.find_variable(name).map(std::ptr::from_ref);
+                let expected = scan(&registry, name).map(std::ptr::from_ref);
+                assert_eq!(found, expected, "'{name}' with {added} variables");
+            }
+            registry.add_variable_with_key(
+                namespace,
+                key,
+                VariableInfo {
+                    name: name.to_string(),
+                    var_type: VariableType::Value,
+                    metadata: None,
+                    function_id: None,
+                },
+            );
+        }
+        for name in &names {
+            let found = registry.find_variable(name).map(std::ptr::from_ref);
+            assert_eq!(
+                found,
+                scan(&registry, name).map(std::ptr::from_ref),
+                "'{name}'"
+            );
+        }
+    }
 
     fn closure(
         family: Option<&Arc<Family>>,

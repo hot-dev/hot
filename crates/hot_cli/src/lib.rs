@@ -1196,7 +1196,7 @@ async fn async_main(providers: CliProviders) {
             run_standalone_service(
                 "scheduler",
                 &conf,
-                run_scheduler(Env::Production, conf.clone()),
+                run_scheduler(Env::Production, conf.clone(), None),
             )
             .await
         }
@@ -1527,6 +1527,7 @@ async fn async_main(providers: CliProviders) {
                         ("cdn", "CDN packages"),
                         ("git", "Git dependencies"),
                         ("docs", "Documentation"),
+                        ("sqlite", "Migrated test database"),
                     ];
                     let mut total_size: u64 = 0;
 
@@ -1538,7 +1539,11 @@ async fn async_main(providers: CliProviders) {
                     println!("{:-<60}", "");
 
                     for (dir_name, description) in cache_subdirs {
-                        let cache_path = cache_root.join(dir_name);
+                        let cache_path = match dir_name {
+                            // One for the whole machine, in a project too.
+                            "sqlite" => cache_paths::get_sqlite_template_cache_dir(),
+                            _ => cache_root.join(dir_name),
+                        };
                         if cache_path.exists() {
                             let size = dir_size(&cache_path);
                             total_size += size;

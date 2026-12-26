@@ -107,10 +107,13 @@ pub fn random_string(args: &[Val]) -> HotResult<Val> {
     // Generate enough random bytes (using rejection sampling for uniformity)
     let rng = SystemRandom::new();
     let mut result = String::with_capacity(length);
-    let mut random_byte = [0u8; 1];
+    let mut buffer = [0u8; 256];
 
     while result.len() < length {
-        if let Err(e) = rng.fill(&mut random_byte) {
+        // One byte for each character still missing: a call to the generator
+        // costs far more than a byte of its output.
+        let random_bytes = &mut buffer[..(length - result.len()).min(256)];
+        if let Err(e) = rng.fill(random_bytes) {
             return HotResult::Err(Val::from(format!(
                 "::hot::random/random-string: Failed to generate random bytes: {:?}",
                 e
@@ -118,9 +121,11 @@ pub fn random_string(args: &[Val]) -> HotResult<Val> {
         }
 
         // Use rejection sampling to avoid modulo bias
-        let idx = random_byte[0] as usize;
-        if idx < (256 / charset_len) * charset_len {
-            result.push(CHARSET[idx % charset_len] as char);
+        for byte in random_bytes {
+            let idx = *byte as usize;
+            if idx < (256 / charset_len) * charset_len {
+                result.push(CHARSET[idx % charset_len] as char);
+            }
         }
     }
 
@@ -230,6 +235,40 @@ mod tests {
                 assert!(s.chars().all(|c| c.is_ascii_alphanumeric()));
             }
             _ => panic!("Expected string"),
+        }
+    }
+
+    /// Lengths under, at and over the buffer the characters are drawn from.
+    #[test]
+    fn test_random_string_lengths_and_characters() {
+        for length in [1, 2, 255, 256, 257, 1000, 1_048_576] {
+            let HotResult::Ok(Val::Str(s)) = random_string(&[Val::Int(length)]) else {
+                panic!("Expected string");
+            };
+            assert_eq!(s.len(), length as usize);
+            assert!(s.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+        assert!(matches!(
+            random_string(&[Val::Int(1_048_577)]),
+            HotResult::Err(_)
+        ));
+    }
+
+    /// Every character is as likely as the others: taking the remainder of
+    /// each byte would give `A` to `H` a quarter more than the rest.
+    #[test]
+    fn test_random_string_is_uniform() {
+        let HotResult::Ok(Val::Str(s)) = random_string(&[Val::Int(1_000_000)]) else {
+            panic!("Expected string");
+        };
+        let mut counts = std::collections::BTreeMap::new();
+        for c in s.chars() {
+            *counts.entry(c).or_insert(0i64) += 1;
+        }
+        assert_eq!(counts.len(), 62);
+        // About 16,129 each, with a standard deviation of 126.
+        for (c, count) in counts {
+            assert!((count - 16_129).abs() < 1_300, "{c}: {count}");
         }
     }
 

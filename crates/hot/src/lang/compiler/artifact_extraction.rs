@@ -46,50 +46,42 @@ fn resolve_alias_target<'a>(
     current_ns: &str,
     value: &'a Value,
 ) -> Option<(&'a Var, &'a Value)> {
+    let (_, var, target) = follow_alias(program, current_ns, value)?;
+    Some((var, target))
+}
+
+/// `resolve_alias_target` with the namespace that declares the callable.
+fn follow_alias<'a>(
+    program: &'a Program,
+    current_ns: &str,
+    value: &'a Value,
+) -> Option<(NsPath, &'a Var, &'a Value)> {
     let mut current = value;
-    let mut current_ns_str = current_ns.to_string();
+    let mut current_ns = NsPath::from_string(current_ns);
 
     for _ in 0..MAX_ALIAS_DEPTH {
-        match current {
+        let name = match current {
             Value::Ref(Ref::Ns(ns_ref)) => {
-                let fn_name = ns_ref.function_name.as_deref()?;
-                let resolved_ns_str =
-                    resolve_ns_alias(program, &current_ns_str, &ns_ref.ns).to_string();
-                let (_, namespace) = program
-                    .namespaces
-                    .iter()
-                    .find(|(p, _)| p.to_string() == resolved_ns_str)?;
-                let (var, val) = namespace
-                    .scope
-                    .vars
-                    .iter()
-                    .find(|(v, _)| v.sym.name() == fn_name)?;
-                if matches!(val, Value::Fn(_) | Value::Lambda(_)) {
-                    return Some((var, val));
-                }
-                current = val;
-                current_ns_str = resolved_ns_str;
+                let name = ns_ref.function_name.as_deref()?;
+                current_ns = resolve_ns_alias(program, &current_ns, &ns_ref.ns);
+                name
             }
-            Value::Ref(Ref::Var(var_ref)) => {
-                // Same-namespace alias, e.g. `aliased base-handler` when
-                // both live in the same `ns`. Look up the symbol in the
-                // current namespace's scope.
-                let (_, namespace) = program
-                    .namespaces
-                    .iter()
-                    .find(|(p, _)| p.to_string() == current_ns_str)?;
-                let (var, val) = namespace
-                    .scope
-                    .vars
-                    .iter()
-                    .find(|(v, _)| v.sym.name() == var_ref.var.sym.name())?;
-                if matches!(val, Value::Fn(_) | Value::Lambda(_)) {
-                    return Some((var, val));
-                }
-                current = val;
-            }
+            // Same-namespace alias, e.g. `aliased base-handler` when
+            // both live in the same `ns`. Look up the symbol in the
+            // current namespace's scope.
+            Value::Ref(Ref::Var(var_ref)) => var_ref.var.sym.name(),
             _ => return None,
+        };
+        let namespace = program.namespaces.get(&current_ns)?;
+        let (var, val) = namespace
+            .scope
+            .vars
+            .iter()
+            .find(|(v, _)| v.sym.name() == name)?;
+        if matches!(val, Value::Fn(_) | Value::Lambda(_)) {
+            return Some((current_ns, var, val));
         }
+        current = val;
     }
     None
 }
@@ -109,50 +101,8 @@ pub(super) fn resolve_alias_target_qualified_name(
     current_ns: &str,
     value: &Value,
 ) -> Option<String> {
-    let mut current = value;
-    let mut current_ns_str = current_ns.to_string();
-
-    for _ in 0..MAX_ALIAS_DEPTH {
-        match current {
-            Value::Ref(Ref::Ns(ns_ref)) => {
-                let fn_name = ns_ref.function_name.as_deref()?;
-                let resolved_ns_str =
-                    resolve_ns_alias(program, &current_ns_str, &ns_ref.ns).to_string();
-                let (_, namespace) = program
-                    .namespaces
-                    .iter()
-                    .find(|(p, _)| p.to_string() == resolved_ns_str)?;
-                let (_, val) = namespace
-                    .scope
-                    .vars
-                    .iter()
-                    .find(|(v, _)| v.sym.name() == fn_name)?;
-                if matches!(val, Value::Fn(_) | Value::Lambda(_)) {
-                    return Some(format!("{}/{}", resolved_ns_str, fn_name));
-                }
-                current = val;
-                current_ns_str = resolved_ns_str;
-            }
-            Value::Ref(Ref::Var(var_ref)) => {
-                let target_name = var_ref.var.sym.name();
-                let (_, namespace) = program
-                    .namespaces
-                    .iter()
-                    .find(|(p, _)| p.to_string() == current_ns_str)?;
-                let (_, val) = namespace
-                    .scope
-                    .vars
-                    .iter()
-                    .find(|(v, _)| v.sym.name() == target_name)?;
-                if matches!(val, Value::Fn(_) | Value::Lambda(_)) {
-                    return Some(format!("{}/{}", current_ns_str, target_name));
-                }
-                current = val;
-            }
-            _ => return None,
-        }
-    }
-    None
+    let (ns, var, _) = follow_alias(program, current_ns, value)?;
+    Some(format!("{}/{}", ns, var.sym.name()))
 }
 
 /// The namespace a function's signature is written in, which decides what
@@ -168,16 +118,13 @@ fn signature_namespace(program: &Program, ns: &str, value: &Value) -> String {
 /// table: if `ns_path` is the LHS of an alias declaration in the
 /// containing namespace, return the RHS (the real path); otherwise
 /// return `ns_path` unchanged.
-fn resolve_ns_alias(program: &Program, containing_ns: &str, ns_path: &NsPath) -> NsPath {
-    if let Some((_, namespace)) = program
+fn resolve_ns_alias(program: &Program, containing_ns: &NsPath, ns_path: &NsPath) -> NsPath {
+    program
         .namespaces
-        .iter()
-        .find(|(p, _)| p.to_string() == containing_ns)
-        && let Some(real_path) = namespace.aliases.get(ns_path)
-    {
-        return real_path.clone();
-    }
-    ns_path.clone()
+        .get(containing_ns)
+        .and_then(|namespace| namespace.aliases.get(ns_path))
+        .unwrap_or(ns_path)
+        .clone()
 }
 
 /// Build the `Var` we should hand to `EventHandler::new` /

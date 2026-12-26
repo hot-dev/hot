@@ -281,6 +281,15 @@ Use storage snapshots or point-in-time recovery. If you need logical dumps, run
 can create one, so managed services such as Amazon RDS can't. There, rely on
 snapshots and point-in-time recovery.
 
+Triggers fill in the columns that reads by store key use. If you restore a dump
+taken before migration 067 with triggers off (`pg_restore --data-only
+--disable-triggers`), run this afterwards with a `BYPASSRLS` role, or those reads
+miss the restored entries:
+
+```sql
+UPDATE hot.store_map_entry SET key = key WHERE key_text IS NULL AND key_hash IS NULL;
+```
+
 On managed services, the master user can create roles and databases, so it
 fails the runtime checks by design. Use it, or the table owner, only as the
 schema owner.

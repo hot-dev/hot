@@ -637,3 +637,145 @@ meta ["test"] fn () {
     assert-eq(3000, length(kept))
     assert-eq([0, 2, 2046, 2048, 2050, 5998], [first(kept), get(kept, 1), get(kept, 1023), get(kept, 1024), get(kept, 1025), get(kept, 2999)])
 }
+
+// A record that carries state through a loop: each of these reads a part of
+// `a`, and then only other parts of it, so the part can be written in place.
+State type {
+    items: Vec,
+    seen: Map,
+    count: Int
+}
+
+add-item fn (a: Map, x: Int): Map { {items: concat(a.items, [x]), count: add(a.count, 1)} }
+
+add-seen fn (a: State, x: Int): State {
+    State({items: [...a.items, x], seen: assoc(a.seen, key(x), x), count: add(a.count, 1)})
+}
+
+replace-item fn (a: Map, x: Int): Map { {...a, items: concat(a.items, [x])} }
+
+// These read the part again, or the whole, after a writer was given it.
+item-twice fn (a: Map, x: Int): Map { {items: concat(a.items, [x]), count: length(a.items)} }
+
+keep-the-old fn (a: Map, x: Int): Map { {items: concat(a.items, [x]), old: a, count: a.count} }
+
+grow-in-a-lambda fn (a: Map, x: Int): Map {
+    grown concat(a.items, [x])
+    {items: grown, count: reduce([1, 2], (n, _i) { add(n, length(a.items)) }, a.count)}
+}
+
+grow-lazily fn (a: Map, x: Int): Map {
+    grown concat(a.items, [x])
+    {items: grown, count: or(null, length(a.items))}
+}
+
+through-a-local-function fn (a: Map, x: Int): Map {
+    size fn (): Int { length(a.items) }
+    {items: concat(a.items, [x]), count: add(size(), a.count)}
+}
+
+fails-part-way fn (a: Map, x: Int): Map {
+    {items: concat(a.items, [x]), count: if(eq(x, 2), fail("two"), add(a.count, 1))}
+}
+
+test-a-part-written-while-the-record-is-read
+meta ["test"] fn () {
+    start {items: [0], count: 1}
+    assert-eq({items: [0, 5], count: 2}, add-item(start, 5))
+    assert-eq({items: [0, 5], count: 1}, replace-item(start, 5))
+    assert-eq({items: [0, 5], count: 1}, item-twice(start, 5))
+    assert-eq({items: [0, 5], old: {items: [0], count: 1}, count: 1}, keep-the-old(start, 5))
+    assert-eq({items: [0, 5], count: 3}, grow-in-a-lambda(start, 5))
+    assert-eq({items: [0, 5], count: 1}, grow-lazily(start, 5))
+    assert-eq({items: [0, 5], count: 2}, through-a-local-function(start, 5))
+    assert-eq({items: [0], count: 1}, start)
+
+    // The same on records nothing else holds.
+    fresh (step) { reduce([1, 2, 3], step, {items: [], count: 0}) }
+    assert-eq({items: [1, 2, 3], count: 3}, fresh(add-item))
+    assert-eq({items: [1, 2, 3], count: 0}, fresh(replace-item))
+    assert-eq({items: [1, 2, 3], count: 2}, fresh(item-twice))
+    assert-eq([1, 2], fresh(keep-the-old).old.items)
+    assert-eq([1], fresh(keep-the-old).old.old.items)
+    assert-eq({items: [1, 2, 3], count: 6}, fresh(grow-in-a-lambda))
+    assert-eq({items: [1, 2, 3], count: 2}, fresh(grow-lazily))
+    assert-eq({items: [1, 2, 3], count: 3}, fresh(through-a-local-function))
+
+    typed reduce([1, 2, 1], add-seen, State({items: [], seen: {}, count: 0}))
+    assert-eq(State({items: [1, 2, 1], seen: {k1: 1, k2: 2}, count: 3}), typed)
+}
+
+test-a-record-whose-step-fails-part-way
+meta ["test"] fn () {
+    start {items: [0], count: 0}
+    halted ::hot::internal::exec/contain(() { reduce([1, 2, 3], fails-part-way, start) })
+    assert(is-err(halted), "the reduce stops at the failure")
+    assert-eq({items: [0], count: 0}, start)
+
+    // A halt contained inside the step, after the part was read for it.
+    step (a, x) {
+        lost ::hot::internal::exec/contain(() { concat(a.items, [fail("no")]) })
+        {items: concat(a.items, [x]), count: add(a.count, if(is-err(lost), 1, 0))}
+    }
+
+    assert-eq({items: [0, 1, 2], count: 2}, reduce([1, 2], step, start))
+    assert-eq({items: [0], count: 0}, start)
+}
+
+test-a-spread-keeps-the-order-of-its-keys
+meta ["test"] fn () {
+    a {x: 1, items: [1], y: 2}
+    assert-eq(["x", "items", "y"], keys({...a, y: 3, items: concat(a.items, [2])}))
+    assert-eq([1, [1, 2], 3], vals({...a, y: 3, items: concat(a.items, [2])}))
+    // Keys the spread doesn't have go to the end, in the literal's order.
+    b {x: 1}
+    assert-eq(["x", "n", "items"], keys({...b, n: 1, items: concat(or(b.items, []), [2])}))
+    assert-eq(["x", "items", "y", "n"], keys({...b, ...a, n: b.items, items: a.items}))
+    c {in: a, z: 0}
+    assert-eq(
+        {in: {x: 1, items: [1, 2], y: 2}, z: 0},
+        {...c, in: {...c.in, items: concat(c.in.items, [2])}}
+    )
+    assert-eq({x: 1, items: [1], y: 2}, a)
+}
+
+// The spread is of what `a` is before the entries after it.
+test-an-entry-that-binds-the-spread-variable
+meta ["test"] fn () {
+    bound (a) { {...a, items: { a {items: [9]} concat(a.items, [1]) }, last: a.n} }
+    assert-eq({items: [9, 1], n: 1, last: null}, bound({items: [1], n: 1}))
+    written (a) { {...a, items: { a.items[] 4 concat(a.items, [1]) }, last: a.items} }
+    assert-eq({items: [1, 4, 1], n: 1, last: [1, 4]}, written({items: [1], n: 1}))
+    in-a-branch (a) { {...a, items: if(gt(a.n, 0), { a {items: [9]} a.items }, a.items), last: a.n} }
+    assert-eq({items: [9], n: 1, last: 1}, in-a-branch({items: [1], n: 1}))
+}
+
+// Shadowing: each `a` is a value of its own.
+rebind fn (a: Map, x: Int): Vec {
+    before [a]
+    a {...a, items: concat(a.items, [x])}
+    a.items concat(a.items, [add(x, 1)])
+    a.items[] add(x, 2)
+    [a.items, before[0].items]
+}
+
+rebind-in-a-branch fn (a: Map, x: Int): Vec {
+    cond { gt(x, 0) => { a.items concat(a.items, [x]) a.items } }
+    [a.items, a.count]
+}
+
+test-a-record-bound-again-under-its-name
+meta ["test"] fn () {
+    start {items: [0], count: 1}
+    assert-eq([[0, 5, 6, 7], [0]], rebind(start, 5))
+    assert-eq([[0], 1], rebind-in-a-branch(start, 5))
+    assert-eq([[0, 5, 6, 7], [0]], rebind({items: concat([], [0]), count: 1}, 5))
+    assert-eq([[0], 1], rebind-in-a-branch({items: concat([], [0]), count: 1}, 5))
+    assert-eq({items: [0], count: 1}, start)
+    up reduce([1, 2, 3], (a, x) {
+        a concat(a, [x])
+        a [...a, mul(x, 10)]
+        a
+    }, [])
+    assert-eq([1, 10, 2, 20, 3, 30], up)
+}

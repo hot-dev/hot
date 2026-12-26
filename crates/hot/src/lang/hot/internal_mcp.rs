@@ -63,10 +63,10 @@ pub struct ToolSchemaRegistry {
 /// Generalized alias matching the new `extract_tool_specs` terminology.
 pub type ToolSpecRegistry = ToolSchemaRegistry;
 
-static REGISTRY: OnceLock<RwLock<ToolSchemaRegistry>> = OnceLock::new();
+static REGISTRY: OnceLock<RwLock<Arc<ToolSchemaRegistry>>> = OnceLock::new();
 
-fn registry_lock() -> &'static RwLock<ToolSchemaRegistry> {
-    REGISTRY.get_or_init(|| RwLock::new(ToolSchemaRegistry::default()))
+fn registry_lock() -> &'static RwLock<Arc<ToolSchemaRegistry>> {
+    REGISTRY.get_or_init(RwLock::default)
 }
 
 thread_local! {
@@ -97,11 +97,7 @@ impl Drop for ThreadRegistryGuard {
 }
 
 fn with_registry<T>(read: impl FnOnce(&ToolSchemaRegistry) -> T) -> T {
-    let scoped = THREAD_REGISTRY.with(|slot| slot.borrow().clone());
-    match scoped {
-        Some(registry) => read(&registry),
-        None => read(&registry_lock().read()),
-    }
+    read(&get_registry())
 }
 
 fn update_registry(update: impl FnOnce(&mut ToolSchemaRegistry)) {
@@ -112,7 +108,7 @@ fn update_registry(update: impl FnOnce(&mut ToolSchemaRegistry)) {
         }
     });
     if let Some(update) = update {
-        update(&mut registry_lock().write());
+        update(Arc::make_mut(&mut registry_lock().write()));
     }
 }
 
@@ -127,8 +123,12 @@ pub fn replace_registry(registry: ToolSchemaRegistry) {
     update_registry(|current| *current = registry);
 }
 
-pub fn get_registry() -> ToolSchemaRegistry {
-    with_registry(Clone::clone)
+/// The current scope's metadata as it is now, shared rather than copied: it
+/// has an entry for every function of a program.
+pub fn get_registry() -> Arc<ToolSchemaRegistry> {
+    THREAD_REGISTRY
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| registry_lock().read().clone())
 }
 
 pub fn put_entry(entry: ToolSchemaEntry) {
@@ -451,6 +451,21 @@ mod tests {
             other => panic!("unexpected: {:?}", other),
         }
         clear_registry();
+    }
+
+    #[test]
+    fn a_snapshot_is_shared_until_a_branch_writes() {
+        let _run = ThreadRegistryGuard::install(Arc::default());
+        put_entry(fixture_entry("::run/tool"));
+        let snapshot = get_registry();
+        assert!(Arc::ptr_eq(&snapshot, &get_registry()));
+        {
+            let _branch = ThreadRegistryGuard::install(snapshot.clone());
+            put_entry(fixture_entry("::branch/tool"));
+            assert_eq!(get_registry().entries.len(), 2);
+        }
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(Arc::ptr_eq(&snapshot, &get_registry()));
     }
 
     #[test]

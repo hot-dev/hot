@@ -422,6 +422,11 @@ impl TaskShutdownCoordinator {
         if let Some(cancel) = &task.cancel_token {
             cancel.store(true, Ordering::Release);
         }
+        if task.task_type == "container"
+            && !matches!(outcome, InfraRetryFinalizeOutcome::AlreadyTerminal)
+        {
+            crate::box_room_changed(task.task_id);
+        }
 
         let (error, duration_ms, retry) = match outcome {
             InfraRetryFinalizeOutcome::AlreadyTerminal => {

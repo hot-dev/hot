@@ -499,6 +499,226 @@ async fn test_get_tasks_by_env() {
     assert_eq!(tasks.len(), 2);
 }
 
+/// Lists and counts filtered by status name keep the tasks a scan by name
+/// would, newest first, whatever the statuses, other filters and page.
+pub(crate) async fn check_task_status_filters(db: &DatabasePool, td: &db::TestData) {
+    const NAMES: [&str; 6] = [
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "cancelled",
+        "timed_out",
+    ];
+    // The filters use the IDs in the code, so they must be the database's.
+    let stored: Vec<(i16, String)> = match db {
+        DatabasePool::Postgres(pool) => {
+            sqlx::query_as("SELECT task_status_id, name FROM hot.task_status")
+                .fetch_all(pool)
+                .await
+        }
+        DatabasePool::Sqlite(pool) => {
+            sqlx::query_as("SELECT task_status_id, name FROM task_status")
+                .fetch_all(pool)
+                .await
+        }
+    }
+    .unwrap();
+    assert_eq!(stored.len(), NAMES.len());
+    for (id, name) in stored {
+        assert_eq!(name.parse::<TaskStatus>().unwrap().as_id(), id);
+    }
+
+    // No task times out, and one status holds most of them.
+    let statuses = [
+        "completed",
+        "completed",
+        "failed",
+        "completed",
+        "queued",
+        "completed",
+        "cancelled",
+        "completed",
+        "running",
+        "failed",
+        "completed",
+        "completed",
+        "cancelled",
+        "completed",
+    ];
+    let mut tasks = Vec::new();
+    for (i, status) in statuses.into_iter().enumerate() {
+        let id = Uuid::now_v7();
+        Task::insert(
+            db,
+            &id,
+            &td.env_id,
+            &td.stream_id,
+            &td.build_id,
+            Some(&td.run_id),
+            if i % 3 == 0 {
+                "::demo/resize"
+            } else {
+                "::demo/send"
+            },
+            Some(&serde_json::json!({"n": i})),
+            None,
+            if i % 2 == 0 { "code" } else { "container" },
+            60_000,
+            None,
+        )
+        .await
+        .unwrap();
+        if status == "cancelled" {
+            assert!(Task::cancel(db, &id, &td.env_id).await.unwrap());
+        } else if status != "queued" {
+            assert!(Task::mark_running(db, &id).await.unwrap());
+        }
+        if matches!(status, "completed" | "failed") {
+            let status = status.parse().unwrap();
+            assert!(
+                Task::complete(db, &id, &status, None, None, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        let task = Task::get(db, &id).await.unwrap();
+        assert_eq!(task.status, status);
+        tasks.push(task);
+        // SQLite compares creation times to the millisecond.
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+    tasks.sort_by_key(|task| std::cmp::Reverse(task.created_at));
+
+    let cutoff = tasks[8].created_at;
+    let task_id = tasks[5].task_id.to_string();
+    for mask in 0..1 << 7 {
+        // The seventh name is no status.
+        let names: Vec<&str> = NAMES
+            .into_iter()
+            .chain(["bogus"])
+            .enumerate()
+            .filter_map(|(bit, name)| (mask & (1 << bit) != 0).then_some(name))
+            .collect();
+        for (types, since, search) in [
+            (None, None, None),
+            (Some(&["container"][..]), None, None),
+            (Some(&["bogus", "code"][..]), Some(cutoff), Some("resize")),
+            (None, Some(cutoff), None),
+            (None, None, Some(task_id.as_str())),
+        ] {
+            let kept: Vec<Uuid> = tasks
+                .iter()
+                .filter(|task| names.is_empty() || names.contains(&task.status.as_str()))
+                .filter(|task| types.is_none_or(|t| t.contains(&task.task_type.as_str())))
+                .filter(|task| since.is_none_or(|since| task.created_at >= since))
+                .filter(|task| match search {
+                    Some("resize") => task.function_name == "::demo/resize",
+                    Some(id) => task.task_id.to_string() == id,
+                    None => true,
+                })
+                .map(|task| task.task_id)
+                .collect();
+            let case = format!("{names:?} {types:?} {since:?} {search:?}");
+            let count =
+                Task::get_filtered_count_by_env(db, &td.env_id, Some(&names), types, since, search)
+                    .await
+                    .unwrap();
+            assert_eq!(count, kept.len() as i64, "{case}");
+            for (limit, offset) in [(100, 0), (3, 0), (3, 2), (5, 100), (3, i64::MAX)] {
+                let page = Task::get_filtered_by_env(
+                    db,
+                    &td.env_id,
+                    Some(&names),
+                    types,
+                    since,
+                    search,
+                    limit,
+                    offset,
+                )
+                .await
+                .unwrap();
+                let listed: Vec<Uuid> = page.iter().map(|task| task.task_id).collect();
+                let expected: Vec<Uuid> = kept
+                    .iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .copied()
+                    .collect();
+                assert_eq!(listed, expected, "{case} limit {limit} offset {offset}");
+                for task in page {
+                    let stored = tasks.iter().find(|t| t.task_id == task.task_id).unwrap();
+                    assert_eq!(task.status, stored.status, "{case}");
+                    assert_eq!(task.args, stored.args, "{case}");
+                    assert_eq!(task.origin_run_fn, stored.origin_run_fn, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A poll of a task that has not finished answers None, and the first one after
+/// it finishes answers with the whole row.
+pub(crate) async fn check_get_finished_in_env(db: &DatabasePool, td: &db::TestData) {
+    let missing = Task::get_finished_in_env(db, &Uuid::now_v7(), &td.env_id).await;
+    assert!(matches!(missing, Err(db::TaskError::NotFound)));
+    for status in ["completed", "failed", "timed_out", "cancelled"] {
+        let id = Uuid::now_v7();
+        Task::insert(
+            db,
+            &id,
+            &td.env_id,
+            &td.stream_id,
+            &td.build_id,
+            Some(&td.run_id),
+            "::demo/work",
+            Some(&serde_json::json!([1, "two"])),
+            None,
+            "code",
+            60_000,
+            None,
+        )
+        .await
+        .unwrap();
+        let poll = async || Task::get_finished_in_env(db, &id, &td.env_id).await;
+        assert!(poll().await.unwrap().is_none(), "queued");
+        assert!(Task::mark_running(db, &id).await.unwrap());
+        assert!(poll().await.unwrap().is_none(), "running");
+        if status == "cancelled" {
+            assert!(Task::cancel(db, &id, &td.env_id).await.unwrap());
+        } else {
+            let result = serde_json::json!({"text": "done"});
+            let status = status.parse().unwrap();
+            assert!(
+                Task::complete(db, &id, &status, Some(&result), None, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        let finished = poll().await.unwrap().expect("the task has finished");
+        assert_eq!(finished.status, status);
+        assert_eq!(
+            format!("{finished:?}"),
+            format!("{:?}", Task::get_in_env(db, &id, &td.env_id).await.unwrap())
+        );
+        // Another environment's task is not there, finished or not.
+        let elsewhere = Task::get_finished_in_env(db, &id, &Uuid::now_v7()).await;
+        assert!(matches!(elsewhere, Err(db::TaskError::NotFound)));
+    }
+}
+
+#[tokio::test]
+async fn task_filters_by_status_name_keep_the_matching_tasks() {
+    let (db, td) = create_test_db_with_data().await;
+    check_task_status_filters(&db, &td).await;
+}
+
+#[tokio::test]
+async fn an_unfinished_task_is_polled_without_its_row() {
+    let (db, td) = create_test_db_with_data().await;
+    check_get_finished_in_env(&db, &td).await;
+}
+
 // ---------------------------------------------------------------------------
 // TaskRequest serialization integrity across queue boundaries
 // ---------------------------------------------------------------------------

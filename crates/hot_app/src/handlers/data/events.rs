@@ -1,3 +1,4 @@
+use super::postgres_project_events_clause;
 use crate::auth::Session;
 use ahash::AHashMap;
 use axum::extract::{Query, State};
@@ -267,21 +268,12 @@ pub async fn event_activity_timeline_handler(
             let group_by_clause =
                 crate::timezone::postgres_date_trunc(time_unit, "e.created_at", display_timezone);
             let date_format = crate::timezone::postgres_date_format(time_unit);
-            let project_clause = if project_id.is_some() {
-                let placeholder = if interval.is_some() { "$3" } else { "$2" };
-                format!(
-                    "AND EXISTS (
-                        SELECT 1
-                        FROM run project_run
-                        JOIN build project_build ON project_build.build_id = project_run.build_id
-                        WHERE project_run.event_id = e.event_id
-                          AND project_run.env_id = e.env_id
-                          AND project_build.project_id = {}
-                    )",
-                    placeholder
-                )
-            } else {
-                String::new()
+            let project_clause = match (project_id, interval) {
+                (Some(_), Some(_)) => {
+                    postgres_project_events_clause("$3", Some("NOW() - ($2 || ' days')::INTERVAL"))
+                }
+                (Some(_), None) => postgres_project_events_clause("$2", None),
+                (None, _) => String::new(),
             };
 
             let query = if let Some(_interval_str) = interval {
@@ -589,21 +581,12 @@ pub async fn event_type_timeline_handler(
             let group_by_clause =
                 crate::timezone::postgres_date_trunc(time_unit, "e.created_at", display_timezone);
             let date_format = crate::timezone::postgres_date_format(time_unit);
-            let project_clause = if project_id.is_some() {
-                let placeholder = if interval.is_some() { "$3" } else { "$2" };
-                format!(
-                    "AND EXISTS (
-                        SELECT 1
-                        FROM run project_run
-                        JOIN build project_build ON project_build.build_id = project_run.build_id
-                        WHERE project_run.event_id = e.event_id
-                          AND project_run.env_id = e.env_id
-                          AND project_build.project_id = {}
-                    )",
-                    placeholder
-                )
-            } else {
-                String::new()
+            let project_clause = match (project_id, interval) {
+                (Some(_), Some(_)) => {
+                    postgres_project_events_clause("$3", Some("NOW() - ($2 || ' days')::INTERVAL"))
+                }
+                (Some(_), None) => postgres_project_events_clause("$2", None),
+                (None, _) => String::new(),
             };
 
             let query = if let Some(_interval_str) = interval {

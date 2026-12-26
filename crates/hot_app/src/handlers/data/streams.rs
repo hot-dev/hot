@@ -1,3 +1,6 @@
+use super::{
+    postgres_project_events_clause, postgres_project_streams_clause, postgres_project_work,
+};
 use crate::auth::Session;
 use ahash::AHashMap;
 use axum::extract::{Path, Query, State};
@@ -393,35 +396,39 @@ pub async fn stream_metrics_handler(
                 (0, 0, 0, 0, 0)
             });
 
-            let event_project_clause = if project_id.is_some() {
-                "AND EXISTS (
-                    SELECT 1
-                    FROM run project_run
-                    JOIN build project_build ON project_build.build_id = project_run.build_id
-                    WHERE project_run.event_id = e.event_id
-                      AND project_run.env_id = e.env_id
-                      AND project_build.project_id = $2
-                )"
-            } else {
-                ""
-            };
-
+            let since = days.map(|d| format!("NOW() - ('{} days')::INTERVAL", d));
             // A project-scoped event means an event handled by that project.
-            let event_query = format!(
-                r#"SELECT
-                    COUNT(*) as total,
-                    COUNT(*) FILTER (WHERE EXISTS (
-                        SELECT 1 FROM run r2
-                        WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
-                    )) as handled,
-                    COUNT(*) FILTER (WHERE e.{} AND NOT EXISTS (
-                        SELECT 1 FROM run r2
-                        WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
-                    )) as unhandled
-                FROM event e
-                WHERE e.env_id = $1 {} {}"#,
-                EXPECTS_HANDLER_SQL, time_clause_event, event_project_clause
-            );
+            let event_query = if project_id.is_some() {
+                format!(
+                    r#"SELECT
+                        COUNT(*) as total,
+                        COUNT(*) as handled,
+                        0::bigint as unhandled
+                    FROM event e
+                    WHERE e.env_id = $1 {} {}"#,
+                    time_clause_event,
+                    postgres_project_events_clause("$2", since.as_deref())
+                )
+            } else {
+                // OFFSET 0 keeps the subquery whole, so that each event's runs
+                // are looked up once for both counts.
+                format!(
+                    r#"SELECT
+                        COUNT(*) as total,
+                        COUNT(*) FILTER (WHERE e.has_run) as handled,
+                        COUNT(*) FILTER (WHERE e.{} AND NOT e.has_run) as unhandled
+                    FROM (
+                        SELECT e.event_type, EXISTS (
+                            SELECT 1 FROM run r2
+                            WHERE r2.event_id = e.event_id AND r2.env_id = e.env_id
+                        ) AS has_run
+                        FROM event e
+                        WHERE e.env_id = $1 {}
+                        OFFSET 0
+                    ) e"#,
+                    EXPECTS_HANDLER_SQL, time_clause_event
+                )
+            };
             let mut event_qb =
                 sqlx::query_as(sqlx::AssertSqlSafe(event_query.as_str())).bind(env_id);
             if let Some(ref pid) = project_id {
@@ -434,26 +441,9 @@ pub async fn stream_metrics_handler(
                 });
 
             let stream_project_clause = if project_id.is_some() {
-                "AND (
-                    EXISTS (
-                        SELECT 1
-                        FROM run project_run
-                        JOIN build run_build ON run_build.build_id = project_run.build_id
-                        WHERE project_run.stream_id = s.stream_id
-                          AND project_run.env_id = s.env_id
-                          AND run_build.project_id = $2
-                    )
-                    OR EXISTS (
-                        SELECT 1
-                        FROM task project_task
-                        JOIN build task_build ON task_build.build_id = project_task.build_id
-                        WHERE project_task.stream_id = s.stream_id
-                          AND project_task.env_id = s.env_id
-                          AND task_build.project_id = $2
-                    )
-                )"
+                postgres_project_streams_clause("$2", since.as_deref())
             } else {
-                ""
+                String::new()
             };
             let stream_query = format!(
                 "SELECT COUNT(*) FROM stream s WHERE s.env_id = $1 {} {}",
@@ -769,31 +759,12 @@ pub async fn stream_activity_timeline_handler(
             let group_by_clause =
                 crate::timezone::postgres_date_trunc(time_unit, "s.created_at", display_timezone);
             let date_format = crate::timezone::postgres_date_format(time_unit);
-            let project_clause = if project_id.is_some() {
-                let placeholder = if interval.is_some() { "$3" } else { "$2" };
-                format!(
-                    "AND (
-                        EXISTS (
-                            SELECT 1
-                            FROM run project_run
-                            JOIN build run_build ON run_build.build_id = project_run.build_id
-                            WHERE project_run.stream_id = s.stream_id
-                              AND project_run.env_id = s.env_id
-                              AND run_build.project_id = {0}
-                        )
-                        OR EXISTS (
-                            SELECT 1
-                            FROM task project_task
-                            JOIN build task_build ON task_build.build_id = project_task.build_id
-                            WHERE project_task.stream_id = s.stream_id
-                              AND project_task.env_id = s.env_id
-                              AND task_build.project_id = {0}
-                        )
-                    )",
-                    placeholder
-                )
-            } else {
-                String::new()
+            let project_clause = match (project_id, interval) {
+                (Some(_), Some(_)) => {
+                    postgres_project_streams_clause("$3", Some("NOW() - ($2 || ' days')::INTERVAL"))
+                }
+                (Some(_), None) => postgres_project_streams_clause("$2", None),
+                (None, _) => String::new(),
             };
 
             let query = if let Some(_interval_str) = interval {
@@ -1057,64 +1028,47 @@ pub async fn stream_composition_handler(
             let date_format = crate::timezone::postgres_date_format(time_unit);
 
             let query = if project_id.is_some() {
-                let project_placeholder = if interval.is_some() { "$3" } else { "$2" };
-                let time_clause = if interval.is_some() {
-                    "AND s.created_at >= NOW() - ($2 || ' days')::INTERVAL"
+                let (project_placeholder, time_clause, since) = if interval.is_some() {
+                    (
+                        "$3",
+                        "AND s.created_at >= NOW() - ($2 || ' days')::INTERVAL",
+                        Some("NOW() - ($2 || ' days')::INTERVAL"),
+                    )
                 } else {
-                    ""
+                    ("$2", "", None)
                 };
                 format!(
                     r#"
-                    WITH project_streams AS (
+                    WITH project_streams AS MATERIALIZED (
                         SELECT
-                            s.created_at,
-                            (
-                                SELECT COUNT(*)
-                                FROM run project_run
-                                JOIN build run_build ON run_build.build_id = project_run.build_id
-                                WHERE project_run.stream_id = s.stream_id
-                                  AND project_run.env_id = s.env_id
-                                  AND run_build.project_id = {1}
-                            ) AS total_runs,
-                            (
-                                SELECT COUNT(DISTINCT project_run.event_id)
-                                FROM run project_run
-                                JOIN build run_build ON run_build.build_id = project_run.build_id
-                                WHERE project_run.stream_id = s.stream_id
-                                  AND project_run.env_id = s.env_id
-                                  AND run_build.project_id = {1}
-                            ) AS total_events
-                        FROM stream s
-                        WHERE s.env_id = $1
-                            {2}
-                            AND (
-                                EXISTS (
-                                    SELECT 1
-                                    FROM run project_run
-                                    JOIN build run_build ON run_build.build_id = project_run.build_id
-                                    WHERE project_run.stream_id = s.stream_id
-                                      AND project_run.env_id = s.env_id
-                                      AND run_build.project_id = {1}
-                                )
-                                OR EXISTS (
-                                    SELECT 1
-                                    FROM task project_task
-                                    JOIN build task_build ON task_build.build_id = project_task.build_id
-                                    WHERE project_task.stream_id = s.stream_id
-                                      AND project_task.env_id = s.env_id
-                                      AND task_build.project_id = {1}
-                                )
-                            )
+                            stream_id,
+                            SUM(total_runs) AS total_runs,
+                            SUM(total_events) AS total_events
+                        FROM (
+                            SELECT
+                                work.stream_id,
+                                COUNT(*) AS total_runs,
+                                COUNT(DISTINCT work.event_id) AS total_events
+                            {project_runs}
+                            GROUP BY work.stream_id
+                            UNION ALL
+                            SELECT DISTINCT work.stream_id, 0, 0
+                            {project_tasks}
+                        ) counted
+                        GROUP BY stream_id
                     )
                     SELECT
-                        {0} as period,
-                        CAST(AVG(s.total_runs) AS FLOAT8) as avg_runs,
-                        CAST(AVG(s.total_events) AS FLOAT8) as avg_events
-                    FROM project_streams s
+                        {group_by_clause} as period,
+                        CAST(AVG(ps.total_runs) AS FLOAT8) as avg_runs,
+                        CAST(AVG(ps.total_events) AS FLOAT8) as avg_events
+                    FROM stream s
+                    JOIN project_streams ps ON ps.stream_id = s.stream_id
+                    WHERE s.env_id = $1 {time_clause}
                     GROUP BY period
                     ORDER BY period ASC
                     "#,
-                    group_by_clause, project_placeholder, time_clause
+                    project_runs = postgres_project_work("run", project_placeholder, since),
+                    project_tasks = postgres_project_work("task", project_placeholder, since),
                 )
             } else if let Some(_interval_str) = interval {
                 format!(

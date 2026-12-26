@@ -418,6 +418,61 @@ async fn sqlite_030_keys_schedules_by_their_args() -> TestResult {
     Ok(())
 }
 
+/// 053 stores when a one-time schedule is due, and 054 fills it in for the
+/// pending ones; a spent one gets it when it's armed again.
+#[tokio::test]
+async fn sqlite_054_times_the_schedules_pending_since_before_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("existing.db");
+    let pool = existing_database(&path, 52).await?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&pool)
+        .await?;
+    for (var, cron, active) in [
+        ("pending", "@at:2030-01-01T09:00:00+09:00", true),
+        ("recurring", "0 0 9 * * *", true),
+        ("spent", "@at:2020-01-01T00:00:00Z", false),
+        ("unreadable", "@at:soon", true),
+    ] {
+        sqlx::query("INSERT INTO schedule(schedule_id,build_id,cron,ns,var,active) VALUES(?,?,?,'::app',?,?)")
+            .bind(Uuid::now_v7())
+            .bind(Uuid::nil())
+            .bind(cron)
+            .bind(var)
+            .bind(active)
+            .execute(&pool)
+            .await?;
+    }
+    pool.close().await;
+
+    db::run_migrations(&hot::val!({"uri": format!("sqlite:{}", path.display())})).await?;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(false),
+        )
+        .await?;
+    let due = async || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT run_at FROM schedule ORDER BY var")
+            .fetch_all(&pool)
+            .await
+    };
+    let expected = |spent: Option<&str>| {
+        [Some("2030-01-01T00:00:00.000+00:00"), None, spent, None].map(|at| at.map(str::to_string))
+    };
+    assert_eq!(due().await?, expected(None));
+    sqlx::query("UPDATE schedule SET active = 1")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        due().await?,
+        expected(Some("2020-01-01T00:00:00.000+00:00"))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn sqlite_028_keeps_accounts_that_differ_only_in_capitals() -> TestResult {
     let directory = tempfile::tempdir()?;

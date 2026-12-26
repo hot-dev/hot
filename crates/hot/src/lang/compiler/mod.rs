@@ -1701,7 +1701,7 @@ impl Compiler {
     fn clear_alias_function_mappings(&mut self, program: &crate::lang::ast::Program) {
         use crate::lang::ast::{Ref, Value};
 
-        let alias_prefixes: Vec<String> = program
+        let alias_prefixes: AHashSet<String> = program
             .namespaces
             .iter()
             .flat_map(|(ns_path, namespace)| {
@@ -1715,8 +1715,11 @@ impl Compiler {
             })
             .collect();
 
-        self.function_mapping
-            .retain(|name, _| !alias_prefixes.iter().any(|prefix| name.starts_with(prefix)));
+        self.function_mapping.retain(|name, _| {
+            !name
+                .match_indices('/')
+                .any(|(slash, _)| alias_prefixes.contains(&name[..=slash]))
+        });
     }
 
     /// Internal two-pass compilation method
@@ -2083,9 +2086,8 @@ impl Compiler {
     fn register_alias_function_mappings(&mut self, program: &crate::lang::ast::Program) {
         use crate::lang::ast::Value;
 
-        // Collect first to avoid mutable/immutable borrow conflicts on `self`.
-        let mut new_entries: Vec<(String, FunctionId)> = Vec::new();
-
+        // Each alias and its target, as the prefixes their mapping keys share.
+        let mut aliases: Vec<(String, String)> = Vec::new();
         for (ns_path, namespace) in &program.namespaces {
             let ns_str = ns_path.to_string();
             for (var, value) in &namespace.scope.vars {
@@ -2093,6 +2095,8 @@ impl Compiler {
                     continue;
                 }
 
+                // Only a `Value::Fn`/`Value::Lambda` target can be in our
+                // mapping.
                 let Some(target_qualified) =
                     crate::lang::compiler::artifact_extraction::resolve_alias_target_qualified_name(
                         program, &ns_str, value,
@@ -2101,27 +2105,40 @@ impl Compiler {
                     continue;
                 };
 
-                let alias_qualified = format!("{}/{}", ns_str, var.sym.name());
+                aliases.push((
+                    format!("{}/{}/", ns_str, var.sym.name()),
+                    format!("{}/", target_qualified),
+                ));
+            }
+        }
 
-                // Skip if the target couldn't possibly be in our mapping
-                // (defensive — `resolve_alias_target_qualified_name` already
-                // requires the target to be `Value::Fn`/`Value::Lambda`).
-                let target_prefix = format!("{}/", target_qualified);
-                let alias_prefix = format!("{}/", alias_qualified);
+        // Every arity / signature entry each target owns, in mapping order.
+        // Mapping keys look like:
+        //   ::ns/fn/N             (arity-only)
+        //   ::ns/fn/N:T1,T2,...   (typed signature)
+        // Gathered in one pass: a program has thousands of aliases, and each
+        // scanning the mapping for its target is quadratic.
+        let mut target_entries: AHashMap<&str, Vec<(&str, FunctionId)>> = aliases
+            .iter()
+            .map(|(_, target_prefix)| (target_prefix.as_str(), Vec::new()))
+            .collect();
+        for (key, fn_id) in &self.function_mapping {
+            for (slash, _) in key.match_indices('/') {
+                let (prefix, suffix) = key.split_at(slash + 1);
+                if let Some(entries) = target_entries.get_mut(prefix) {
+                    entries.push((suffix, *fn_id));
+                }
+            }
+        }
 
-                // Copy every arity / signature entry the target owns.
-                // Mapping keys look like:
-                //   ::ns/fn/N             (arity-only)
-                //   ::ns/fn/N:T1,T2,...   (typed signature)
-                // We splice the alias prefix in place of the target's so
-                // routing can match either name.
-                for (key, fn_id) in self.function_mapping.iter() {
-                    if let Some(suffix) = key.strip_prefix(&target_prefix) {
-                        let new_key = format!("{}{}", alias_prefix, suffix);
-                        if !self.function_mapping.contains_key(&new_key) {
-                            new_entries.push((new_key, *fn_id));
-                        }
-                    }
+        // Splice the alias prefix in place of the target's so routing can
+        // match either name. Collected first: the entries borrow the mapping.
+        let mut new_entries: Vec<(String, FunctionId)> = Vec::new();
+        for (alias_prefix, target_prefix) in &aliases {
+            for (suffix, fn_id) in &target_entries[target_prefix.as_str()] {
+                let new_key = format!("{}{}", alias_prefix, suffix);
+                if !self.function_mapping.contains_key(&new_key) {
+                    new_entries.push((new_key, *fn_id));
                 }
             }
         }
@@ -8153,6 +8170,13 @@ impl Compiler {
             constant: empty_map_constant,
         });
 
+        if let [(0, source)] = spread_entries
+            && self.replaces_what_it_reads(source, base_entries)
+        {
+            self.compile_replacing_spread(dest_reg, empty_map_constant, source, base_entries)?;
+            return Ok(dest_reg);
+        }
+
         // Build a combined sequence of operations ordered by insertion index.
         // spread_entries carry their original insertion index; base_entries are
         // interleaved at the positions *not* occupied by spreads.
@@ -8221,6 +8245,90 @@ impl Compiler {
         }
 
         Ok(dest_reg)
+    }
+
+    /// Whether an entry of `{...source, entries}` is computed from the one it
+    /// replaces (`{...a, items: concat(a.items, [x])}`), where `source` is a
+    /// variable that is the same value after the entries as before them.
+    fn replaces_what_it_reads(&self, source: &Value, entries: &ValIndexMap) -> bool {
+        use crate::lang::ast::DeepPath;
+        let Value::Ref(Ref::Var(source)) = source else {
+            return false;
+        };
+        let name = source.var.sym.name();
+        if source.var.deep_path.is_some()
+            || source.var.deep_set.is_some()
+            || !self.is_local_name(name)
+        {
+            return false;
+        }
+        let mut replaces = false;
+        let mut rebinds = false;
+        for (key, value) in entries.iter() {
+            constraint_checks::walk_val(value, &mut |value| {
+                local_names::bindings(value, &mut |target, _| {
+                    rebinds |= target.var.sym.name() == name;
+                });
+                let Value::Ref(Ref::Var(read)) = value else {
+                    return;
+                };
+                let mut path = read.var.deep_path.as_ref();
+                while let Some(DeepPath::Chain(first, _)) = path {
+                    path = Some(first);
+                }
+                replaces |= read.var.sym.name() == name
+                    && matches!((path, key),
+                        (Some(DeepPath::Key(read)), Val::Str(key)) if **read == **key);
+            });
+        }
+        replaces && !rebinds
+    }
+
+    /// Build `{...source, entries}` in `dest_reg`, which holds the empty map
+    /// `empty_map_constant`, with the entries computed before the spread. The
+    /// map would otherwise hold the source's `items` while the new one is
+    /// made from it, and so have it copied (`replaces_what_it_reads`).
+    fn compile_replacing_spread(
+        &mut self,
+        dest_reg: RegisterId,
+        empty_map_constant: ConstantId,
+        source: &Value,
+        entries: &ValIndexMap,
+    ) -> Result<(), String> {
+        // A source that can't be spread fails before the entries run.
+        let checked_reg = self.compile_value(source)?;
+        self.emit_instruction(Instruction::MergeMaps {
+            dest: dest_reg,
+            source: checked_reg,
+        });
+        self.emit_instruction(Instruction::LoadConst {
+            dest: dest_reg,
+            constant: empty_map_constant,
+        });
+        let mut value_regs = Vec::with_capacity(entries.len());
+        for value in entries.values() {
+            value_regs.push(self.compile_map_entry_value(value)?);
+        }
+        // `moves::part_replaced` relies on the order from here on.
+        let source_reg = self.compile_value(source)?;
+        self.emit_instruction(Instruction::MergeMaps {
+            dest: dest_reg,
+            source: source_reg,
+        });
+        for (key, value_reg) in entries.keys().zip(value_regs) {
+            let key_reg = self.allocate_register();
+            let key_constant = self.program.add_constant(Constant::Val(key.clone()));
+            self.emit_instruction(Instruction::LoadConst {
+                dest: key_reg,
+                constant: key_constant,
+            });
+            self.emit_instruction(Instruction::SetElement {
+                collection: dest_reg,
+                index: key_reg,
+                value: value_reg,
+            });
+        }
+        Ok(())
     }
 
     /// Compile a template literal like `"Hello ${name}"`

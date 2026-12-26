@@ -3,8 +3,10 @@
 use crate::lang::hot::r#type::HotResult;
 use crate::lang::runtime::limits;
 use crate::lang::runtime::vm::{CancellationState, FailureState};
+use crate::val::JoinedText;
 use crate::val::Val;
 use crate::val::ValIndexMap;
+use crate::val::ValVec;
 use ahash::AHashSet;
 use indexmap::IndexMap;
 use std::sync::Arc;
@@ -50,12 +52,25 @@ pub fn fast_first_vec(v: &[Val]) -> Val {
     }
 }
 
+/// `items` without the first.
+fn rest_of(items: Arc<ValVec>) -> Val {
+    let len = items.len();
+    Val::Vec(ValVec::cut(items, len.min(1)..len))
+}
+
 #[inline(always)]
-pub fn fast_rest_vec(v: &[Val]) -> Val {
-    if v.is_empty() {
-        Val::vec(Vec::new())
-    } else {
-        Val::vec(v[1..].to_vec())
+pub fn fast_rest_vec(v: &Arc<ValVec>) -> Val {
+    rest_of(Arc::clone(v))
+}
+
+/// [`fast_rest_vec`] for a Vec the caller gives up: the first item goes when
+/// nothing else holds the Vec.
+#[inline(always)]
+pub fn fast_rest_vec_given(mut args: Vec<Val>) -> Val {
+    match args.pop() {
+        Some(Val::Vec(items)) => rest_of(items),
+        // Not a Vec: the caller checks before calling.
+        _ => Val::Null,
     }
 }
 
@@ -75,13 +90,31 @@ pub fn fast_get_map(m: &ValIndexMap, key: &Val) -> Val {
 /// `concat` of two strings short enough for it to join.
 #[inline(always)]
 pub fn fast_concat_str(a: &str, b: &str) -> Option<Val> {
-    if a.len() + b.len() > limits::max_string_bytes() {
+    if !concat_str_fits(a, b) {
         return None;
     }
     let mut s = String::with_capacity(a.len() + b.len());
     s.push_str(a);
     s.push_str(b);
     Some(Val::from(s))
+}
+
+/// Whether `concat` may join two strings of these lengths.
+#[inline(always)]
+pub fn concat_str_fits(a: &str, b: &str) -> bool {
+    a.len() + b.len() <= limits::max_string_bytes()
+}
+
+/// [`fast_concat_str`] for two strings the caller gives up: a long first one
+/// is appended to in place when nothing else holds it.
+pub fn fast_concat_str_given(mut args: Vec<Val>) -> Val {
+    let mut joined = JoinedText::from_parts(&mut args);
+    for arg in &args {
+        if let Val::Str(text) = arg {
+            joined.text.push_str(text);
+        }
+    }
+    joined.into_val()
 }
 
 /// Whether `concat` may join two Vecs of these lengths.
@@ -1320,9 +1353,9 @@ pub fn concat(args: &[Val]) -> HotResult<Val> {
     concat_owned(args.to_vec())
 }
 
-/// [`concat`] on arguments it owns: the first Vec or Bytes is extended in
-/// place when nothing else holds it.
-pub fn concat_owned(args: Vec<Val>) -> HotResult<Val> {
+/// [`concat`] on arguments it owns: the first Vec or Bytes, or a long first
+/// string, is extended in place when nothing else holds it.
+pub fn concat_owned(mut args: Vec<Val>) -> HotResult<Val> {
     if args.len() < 2 {
         return HotResult::Err(Val::from(format!(
             "::hot::coll/concat expects at least 2 arguments, got {}",
@@ -1333,7 +1366,7 @@ pub fn concat_owned(args: Vec<Val>) -> HotResult<Val> {
     // Null arguments are ignored.
     let all = |takes: fn(&Val) -> bool| args.iter().all(|arg| takes(arg) || *arg == Val::Null);
     if args.iter().any(|arg| matches!(arg, Val::Str(_))) {
-        let mut result = String::new();
+        let mut result = JoinedText::from_parts(&mut args);
         for arg in &args {
             let text = match arg {
                 Val::Str(text) => text.clone(),
@@ -1350,11 +1383,11 @@ pub fn concat_owned(args: Vec<Val>) -> HotResult<Val> {
             };
             check_limit!(limits::check_string_bytes(
                 "concat",
-                result.len().saturating_add(text.len())
+                result.text.len().saturating_add(text.len())
             ));
-            result.push_str(&text);
+            result.text.push_str(&text);
         }
-        HotResult::Ok(Val::from(result))
+        HotResult::Ok(result.into_val())
     } else if all(|arg| matches!(arg, Val::Bytes(_))) {
         let bytes: usize = args
             .iter()
@@ -2095,23 +2128,16 @@ fn pmap_vec(
     // Calculate chunk size
     let chunk_size = items.len().div_ceil(thread_count);
 
-    // Capture VM state needed for parallel execution
-    let program = vm.program.clone();
-    let hot_ast = vm.get_hot_ast_arc();
-    let function_mapping = vm.get_function_mapping_arc();
-    let core_functions = vm.get_core_functions_arc();
-    let type_implementations = vm.get_type_implementations_arc();
-    let core_variables = vm.get_core_variables_arc();
-    let conf = vm.get_conf().clone();
     // Workers are fresh VMs without this call's frames, so the callback
     // takes the captures it couldn't resolve at creation from here.
     let function_val_clone = vm.with_captures_resolved(function_val);
 
-    // Worker VMs need the same realized namespace state as the parent because
-    // callbacks can call package functions that switch namespaces and read
-    // package-level constants.
-    let namespace_snapshot = vm.namespace_variables_snapshot();
-    let current_namespace = vm.get_current_namespace().to_string();
+    // What each worker's VM starts with.
+    let host_context = std::sync::Arc::new(vm.host_context_snapshot());
+    let fork = match vm.fork(host_context.clone()) {
+        Ok(fork) => std::sync::Arc::new(fork),
+        Err(error) => return HotResult::Err(Val::from(error.to_string())),
+    };
 
     // pmap mirrors `map`'s failure contract with a batch-completion twist:
     //   * Each worker runs its chunk; if a per-item call halts via `fail()`
@@ -2132,32 +2158,22 @@ fn pmap_vec(
     // To recover per item, the callback should use `if-err` (or
     // `try-call`) internally — same idiom as `map`.
 
-    // Spawn parallel threads (using std::thread for true CPU parallelism).
+    // Run the chunks on threads of their own, for true CPU parallelism.
     // We use parking_lot::Mutex so a panic inside a worker thread can't poison
     // the shared error/results slots and force the parent into a failure path.
     use parking_lot::Mutex;
     use std::sync::Arc as StdArc;
-    use std::thread;
-
-    // Each worker's VM is one parallel level deeper and goes on counting
-    // calls from here, so a function that reaches itself through `pmap`
-    // meets a limit, as one that does through a `parallel` flow.
-    let (worker_parallel_depth, worker_call_depth) = match vm.parallel_branch_depths() {
-        Ok(depths) => depths,
-        Err(error) => return HotResult::Err(Val::from(error.to_string())),
-    };
 
     // Capture Tokio runtime handle and CPU/blocking scopes so spawned threads
     // park the parent's RunSlot during native I/O and honor task-wait capacity.
     let tokio_handle = tokio::runtime::Handle::try_current().ok();
     let run_slot = crate::run_slots::current_run_slot();
     let blocking_pool = super::native_io::blocking_pool();
-    let host_context = vm.host_context_snapshot();
     // Preserve the caller's bundle resources across OS threads. In particular,
     // an empty scoped registry must not turn into the process-global registry.
-    let resource_registry = StdArc::new(crate::lang::hot::resource::get_registry());
-    let tool_registry = StdArc::new(crate::lang::hot::internal_mcp::get_registry());
-    let skill_registry = StdArc::new(crate::lang::hot::internal_skill::get_registry());
+    let resource_registry = crate::lang::hot::resource::get_registry();
+    let tool_registry = crate::lang::hot::internal_mcp::get_registry();
+    let skill_registry = crate::lang::hot::internal_skill::get_registry();
     let test_harness = crate::lang::hot::test::current_harness();
 
     // Store results with chunk index to preserve order. Each entry is
@@ -2176,16 +2192,8 @@ fn pmap_vec(
     let mut join_handles = Vec::new();
     for (chunk_idx, chunk) in items.chunks(chunk_size).enumerate() {
         let chunk_vec = chunk.to_vec();
-        let program_clone = program.clone();
-        let hot_ast_clone = hot_ast.clone();
-        let function_mapping_clone = function_mapping.clone();
-        let core_functions_clone = core_functions.clone();
-        let type_implementations_clone = type_implementations.clone();
-        let core_variables_clone = core_variables.clone();
-        let conf_clone = Some(conf.clone());
+        let fork = fork.clone();
         let function_clone = function_val_clone.clone();
-        let namespace_snapshot_clone = namespace_snapshot.clone();
-        let namespace_clone = current_namespace.clone();
         let results_clone = results_mutex.clone();
         let error_clone = error_mutex.clone();
         let tokio_handle_clone = tokio_handle.clone();
@@ -2197,12 +2205,6 @@ fn pmap_vec(
         let skill_registry_clone = skill_registry.clone();
         let test_harness_clone = test_harness.clone();
 
-        // These workers run the VM, which may execute JIT-compiled code. The
-        // JIT stack-overflow guard is calibrated for a large stack (see
-        // `VM_THREAD_STACK_SIZE`); the default `thread::spawn` stack (~2 MiB) is
-        // far smaller than the guard budget, which would let recursive JIT code
-        // overrun the real stack and segfault. Spawn with an explicit large
-        // stack so the guard is effective.
         let worker_body = move || {
             // Enter Tokio runtime context and inherit CPU/blocking slot scopes
             // so async natives park cleanly on spawned threads.
@@ -2223,19 +2225,7 @@ fn pmap_vec(
             // Create a new VM for this thread with its own private failure
             // state. Halts in this worker do not affect the parent or
             // sibling workers until we surface them in the join phase.
-            let mut task_vm = crate::lang::runtime::vm::VirtualMachine::new(
-                program_clone,
-                hot_ast_clone,
-                function_mapping_clone,
-                core_functions_clone,
-                type_implementations_clone,
-                core_variables_clone,
-                conf_clone,
-            );
-            task_vm.inherit_host_context(&host_context_clone);
-            task_vm.inherit_namespace_variables(&namespace_snapshot_clone);
-            task_vm.set_current_namespace(namespace_clone);
-            task_vm.inherit_parallel_depths(worker_parallel_depth, worker_call_depth);
+            let mut task_vm = fork.vm();
 
             let mut chunk_results: Vec<Val> = Vec::with_capacity(chunk_vec.len());
             let mut chunk_halt: Option<PmapHalt> = None;
@@ -2292,11 +2282,7 @@ fn pmap_vec(
             results.push((chunk_idx, chunk_results, chunk_halt, context_changes));
         };
 
-        let handle = match thread::Builder::new()
-            .name(format!("pmap-w{}", chunk_idx))
-            .stack_size(crate::lang::runtime::jit::VM_THREAD_STACK_SIZE)
-            .spawn(worker_body)
-        {
+        let handle = match crate::lang::runtime::branch_threads::spawn(worker_body) {
             Ok(handle) => handle,
             Err(e) => {
                 return HotResult::Err(Val::from(format!(
@@ -2639,7 +2625,9 @@ pub fn delete_owned(mut args: Vec<Val>) -> HotResult<Val> {
                 *target_index
             };
             if actual_index >= 0 && actual_index < len {
-                crate::val::make_mut(&mut items).remove(actual_index as usize);
+                crate::val::make_mut(&mut items)
+                    .to_mut()
+                    .remove(actual_index as usize);
             }
             HotResult::Ok(Val::Vec(items))
         }
@@ -2665,13 +2653,7 @@ pub fn rest(args: &[Val]) -> HotResult<Val> {
     }
 
     match &args[0] {
-        Val::Vec(vec) => {
-            if vec.is_empty() {
-                HotResult::Ok(Val::vec(Vec::new()))
-            } else {
-                HotResult::Ok(Val::vec(vec[1..].to_vec()))
-            }
-        }
+        Val::Vec(items) => HotResult::Ok(fast_rest_vec(items)),
         Val::Str(s) => HotResult::Ok(Val::from(skip_chars(s, 1))),
         Val::Null => HotResult::Ok(Val::vec(Vec::new())),
         _ => HotResult::Err(Val::from("rest requires a collection")),
@@ -2688,12 +2670,9 @@ pub fn butlast(args: &[Val]) -> HotResult<Val> {
     }
 
     match &args[0] {
-        Val::Vec(vec) => {
-            if vec.is_empty() {
-                HotResult::Ok(Val::vec(Vec::new()))
-            } else {
-                HotResult::Ok(Val::vec(vec[..vec.len() - 1].to_vec()))
-            }
+        Val::Vec(items) => {
+            let end = items.len().saturating_sub(1);
+            HotResult::Ok(Val::Vec(ValVec::cut(Arc::clone(items), 0..end)))
         }
         Val::Str(s) => {
             let mut chars = s.chars();
@@ -3609,16 +3588,9 @@ pub fn slice(args: &[Val]) -> HotResult<Val> {
 
     match collection {
         Val::Vec(items) => {
-            let len = items.len();
-            let start_idx = start.min(len);
-            let end_idx = end.unwrap_or(len).min(len);
-
-            if start_idx <= end_idx {
-                let sliced = items[start_idx..end_idx].to_vec();
-                HotResult::Ok(Val::vec(sliced))
-            } else {
-                HotResult::Ok(Val::vec(Vec::new()))
-            }
+            let end = end.map_or(items.len(), |end| end.min(items.len()));
+            let range = start.min(end)..end;
+            HotResult::Ok(Val::Vec(ValVec::cut(Arc::clone(items), range)))
         }
         Val::Str(s) => {
             let from_start = skip_chars(s, start);
@@ -4111,7 +4083,7 @@ fn write_at(root: Val, path: &[Val], value: Val) -> Result<Val, Val> {
                     break;
                 };
                 std::mem::replace(
-                    slot(crate::val::make_mut::<crate::val::ValVec>(items), *index)?,
+                    slot(crate::val::make_mut(items).to_mut(), *index)?,
                     Val::Null,
                 )
             }
@@ -4131,7 +4103,7 @@ fn write_at(root: Val, path: &[Val], value: Val) -> Result<Val, Val> {
     while let Some((mut parent, key)) = parents.pop() {
         match (&mut parent, key) {
             (Val::Vec(items), Val::Int(index)) => {
-                *slot(crate::val::make_mut::<crate::val::ValVec>(items), *index)? = current;
+                *slot(crate::val::make_mut(items).to_mut(), *index)? = current;
             }
             (parent, _) => {
                 crate::val::with_fields_mut(parent, |fields| fields.insert(key.clone(), current));
@@ -4159,6 +4131,13 @@ fn slot(items: &mut Vec<Val>, index: i64) -> Result<&mut Val, Val> {
         items.resize(len, Val::Null);
     }
     Ok(&mut items[index])
+}
+
+/// update: apply a function to the value at a key of a map.
+/// update(map, key, func), run by the VM, which calls the function
+pub fn update(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> HotResult<Val> {
+    let updated = vm.update_key(args.to_vec());
+    vm.halt_result(updated)
 }
 
 /// update-in: apply a function to the value at a nested path.
@@ -4308,6 +4287,46 @@ mod tests {
         let shorter = written(delete_owned(vec![kept.clone(), Val::Int(-1)]));
         assert_eq!(shorter, val!([1]));
         assert_eq!(kept, val!([1, 2]));
+    }
+
+    /// `rest`, `butlast` and `slice` of a Vec answer as copies of its items
+    /// do.
+    #[test]
+    fn parts_of_a_vec_are_its_items() {
+        for len in [0_usize, 1, 2, 64, 65, 66, 200] {
+            let items: Vec<Val> = (0..len as i64).map(Val::Int).collect();
+            let vec = Val::vec(items.clone());
+            let check = |part: HotResult<Val>, expected: &[Val], label: &str| {
+                let Val::Vec(part) = written(part) else {
+                    panic!("not a Vec");
+                };
+                assert_eq!(part.as_slice(), expected, "{label} of {len} items");
+            };
+            let after_first = &items[len.min(1)..];
+            check(rest(std::slice::from_ref(&vec)), after_first, "rest");
+            let given = fast_rest_vec_given(vec![Val::vec(items.clone())]);
+            check(HotResult::Ok(given), after_first, "rest of a given Vec");
+            let before_last = &items[..len.saturating_sub(1)];
+            check(butlast(std::slice::from_ref(&vec)), before_last, "butlast");
+            for start in [-1_i64, 0, 1, 2, 65, 150, 200, 201] {
+                let from = (start.max(0) as usize).min(len);
+                let label = format!("slice from {start}");
+                check(
+                    slice(&[vec.clone(), Val::Int(start)]),
+                    &items[from..],
+                    &label,
+                );
+                for end in [-1_i64, 0, 1, 64, 199, 200, 300] {
+                    let to = (end.max(0) as usize).min(len).max(from);
+                    check(
+                        slice(&[vec.clone(), Val::Int(start), Val::Int(end)]),
+                        &items[from..to],
+                        &format!("{label} to {end}"),
+                    );
+                }
+            }
+            assert_eq!(vec, Val::vec(items.clone()));
+        }
     }
 
     #[test]

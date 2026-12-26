@@ -2,7 +2,7 @@
 //! Reservations survive it until the owning runtime confirms termination, or
 //! until long after the task's deadline when nothing shows it still running.
 
-use super::{CONTAINER_KILL_TIMEOUT, DB_CALL_TIMEOUT, executor, shutdown};
+use super::{CONTAINER_KILL_TIMEOUT, DB_CALL_TIMEOUT, box_room_changed, executor, shutdown};
 use chrono::{DateTime, Utc};
 use hot::db::{DatabasePool, DatabaseScope, Env, Task, TaskStatus};
 use std::collections::HashMap;
@@ -179,7 +179,12 @@ pub(super) async fn settle_owned_by(
         }
     };
     match settled {
-        Ok(Ok(settled)) => settled,
+        Ok(Ok(settled)) => {
+            if settled {
+                box_room_changed(*task_id);
+            }
+            settled
+        }
         Ok(Err(error)) => {
             tracing::warn!(%task_id, %error, "Failed to settle cancelled execution; quota reservation retained");
             false

@@ -138,7 +138,7 @@ fn is_hot(uri: &Uri) -> bool {
 
 /// What the last successful check parsed.
 struct Snapshot {
-    index: Index,
+    index: Arc<Index>,
     /// Project source files, as the check reported them.
     project_files_raw: AHashSet<String>,
     /// Project source files, canonical.
@@ -150,10 +150,10 @@ struct Snapshot {
 impl Snapshot {
     fn empty() -> Self {
         Self {
-            index: Index::new(hot::lang::ast::Program {
+            index: Arc::new(Index::new(hot::lang::ast::Program {
                 namespaces: Default::default(),
                 current_namespace: hot::lang::ast::NsPath::hot_main(),
-            }),
+            })),
             project_files_raw: AHashSet::new(),
             project_files: Vec::new(),
             generation: 0,
@@ -200,6 +200,8 @@ struct State {
     parse_failed: AtomicBool,
     /// Held while a check or a workspace reload runs.
     analysis: tokio::sync::Mutex<()>,
+    /// The last check that finished, for a check of the same inputs.
+    last_check: Mutex<Option<analysis::LastCheck>>,
     /// Whether the client can register file watchers.
     dynamic_watchers: AtomicBool,
     /// Whether the client takes document symbols as a tree.
@@ -234,6 +236,7 @@ impl Backend {
                 checked: AtomicU64::new(0),
                 parse_failed: AtomicBool::new(false),
                 analysis: tokio::sync::Mutex::new(()),
+                last_check: Mutex::new(None),
                 dynamic_watchers: AtomicBool::new(false),
                 symbol_tree: AtomicBool::new(false),
                 versioned_edits: AtomicBool::new(false),
@@ -335,7 +338,15 @@ impl State {
                     .filter_map(|(uri, doc)| Some((uri_path(uri)?, doc.text.clone())))
                     .collect(),
             );
-            match tokio::task::spawn_blocking(move || analysis::run(input)).await {
+            let checking = state.clone();
+            let check = move || {
+                let mut last = checking
+                    .last_check
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                analysis::run(input, &mut last)
+            };
+            match tokio::task::spawn_blocking(check).await {
                 Ok(output) => {
                     state
                         .reports_missing_context
@@ -343,7 +354,7 @@ impl State {
                     if output.needs_database_keys {
                         state.refresh_database_keys();
                     }
-                    state.apply(output, generation).await
+                    state.apply(&output, generation).await
                 }
                 Err(e) => {
                     let message = format!("hot-lsp: check failed: {e}");
@@ -433,17 +444,21 @@ impl State {
     }
 
     /// Publish a check's diagnostics and keep its program for navigation.
-    async fn apply(&self, output: analysis::Output, generation: u64) {
-        if let Some(index) = output.index {
-            *write(&self.snapshot) = Arc::new(Snapshot {
-                index,
-                project_files_raw: output.project_files_raw.into_iter().collect(),
-                project_files: output.project_files.clone(),
-                generation,
-            });
+    async fn apply(&self, output: &analysis::Output, generation: u64) {
+        if let Some(index) = &output.index {
+            let before = std::mem::replace(
+                &mut *write(&self.snapshot),
+                Arc::new(Snapshot {
+                    index: index.clone(),
+                    project_files_raw: output.project_files_raw.iter().cloned().collect(),
+                    project_files: output.project_files.clone(),
+                    generation,
+                }),
+            );
             // Semantic tokens depend on what names resolve to: have the
             // client ask again. It answers after this check is applied.
-            if self.semantic_refresh.load(Ordering::SeqCst) {
+            let resolves_the_same = Arc::ptr_eq(&before.index, index);
+            if !resolves_the_same && self.semantic_refresh.load(Ordering::SeqCst) {
                 let client = self.client.clone();
                 tokio::spawn(async move {
                     if let Err(e) = client.semantic_tokens_refresh().await {
@@ -471,10 +486,10 @@ impl State {
             .keys()
             .filter_map(|uri| Some((uri_path(uri)?, uri.clone())))
             .collect();
-        for (path, diagnostics) in output.by_file {
-            let uri = match open.get(&path) {
+        for (path, diagnostics) in &output.by_file {
+            let uri = match open.get(path) {
                 Some(uri) => uri.clone(),
-                None => match file_uri(&path) {
+                None => match file_uri(path) {
                     Some(uri) => uri,
                     None => continue,
                 },
@@ -482,7 +497,7 @@ impl State {
             if output.parse_failed {
                 from_parse_failure.insert(uri.clone());
             }
-            next.insert(uri, diagnostics);
+            next.insert(uri, diagnostics.clone());
         }
         // Open documents get a publish from every check, so the client
         // always sees the result for what it edits.
@@ -512,7 +527,7 @@ impl State {
                     .await;
             }
         }
-        published.messages = output.messages;
+        published.messages = output.messages.clone();
         next.retain(|_, diagnostics| !diagnostics.is_empty());
         published.diagnostics = next;
         published.from_parse_failure = from_parse_failure;
@@ -1340,7 +1355,7 @@ impl Backend {
             .collect();
         open.extend(after);
         let input = self.state.analysis_input(open);
-        let output = tokio::task::spawn_blocking(move || analysis::run(input))
+        let output = tokio::task::spawn_blocking(move || analysis::run(input, &mut None))
             .await
             .map_err(|e| format!("Checking the rename failed: {e}"))?;
         match added_diagnostic(before.iter(), output.by_file.values().flatten()) {

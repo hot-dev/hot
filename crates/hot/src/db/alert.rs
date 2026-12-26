@@ -1324,7 +1324,7 @@ impl Alert {
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let alerts = sqlx::query_as::<_, Alert>(
-                    "SELECT * FROM alert WHERE org_id = $1 ORDER BY created_at DESC LIMIT $2",
+                    "SELECT * FROM alert WHERE org_id = $1 ORDER BY created_at DESC, alert_id DESC LIMIT $2",
                 )
                 .bind(org_id)
                 .bind(limit)
@@ -1334,7 +1334,7 @@ impl Alert {
             }
             crate::db::DatabasePool::Sqlite(pool) => {
                 let alerts = sqlx::query_as::<_, Alert>(
-                    "SELECT * FROM alert WHERE org_id = ? ORDER BY created_at DESC LIMIT ?",
+                    "SELECT * FROM alert WHERE org_id = ? ORDER BY created_at DESC, rowid LIMIT ?",
                 )
                 .bind(org_id)
                 .bind(limit)
@@ -1355,7 +1355,7 @@ impl Alert {
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
                 let alerts = sqlx::query_as::<_, Alert>(
-                    "SELECT * FROM alert WHERE org_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                    "SELECT * FROM alert WHERE org_id = $1 ORDER BY created_at DESC, alert_id DESC LIMIT $2 OFFSET $3",
                 )
                 .bind(org_id)
                 .bind(limit)
@@ -1366,7 +1366,7 @@ impl Alert {
             }
             crate::db::DatabasePool::Sqlite(pool) => {
                 let alerts = sqlx::query_as::<_, Alert>(
-                    "SELECT * FROM alert WHERE org_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    "SELECT * FROM alert WHERE org_id = ? ORDER BY created_at DESC, rowid LIMIT ? OFFSET ?",
                 )
                 .bind(org_id)
                 .bind(limit)

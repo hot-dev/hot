@@ -22,7 +22,7 @@ use crate::command::api::run_api_with_stream_pubsub;
 use crate::command::app::run_app;
 use crate::command::deploy::setup_live_build_for_dev_with_color;
 use crate::command::init::check_and_run_init_if_needed;
-use crate::command::scheduler::run_scheduler;
+use crate::command::scheduler::{run_scheduler, wait_for_initial_sync};
 use crate::command::worker::{
     run_task_worker_with_stream_pubsub, run_worker_with_stream_pubsub_shared_context,
 };
@@ -711,9 +711,6 @@ pub(crate) async fn run_dev(
 
     // Open browser to APP URL if requested (via --open flag or dev.open config)
     if open_browser {
-        // Brief delay to ensure server is listening
-        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
         let app_host = conf
             .get("app")
             .and_then(|app| {
@@ -727,15 +724,23 @@ pub(crate) async fn run_dev(
             .unwrap_or(4680);
 
         let url = format!("http://{}:{}", app_host, app_port);
-        info!("hot.dev: Opening browser to {}", url);
+        tokio::task::spawn_blocking(move || {
+            // Brief delay to ensure server is listening
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            info!("hot.dev: Opening browser to {}", url);
 
-        if let Err(e) = open::that(&url) {
-            warn!("hot.dev: Failed to open browser: {}", e);
-        }
+            if let Err(e) = open::that(&url) {
+                warn!("hot.dev: Failed to open browser: {}", e);
+            }
+        });
     }
 
-    // Scheduler needs to sync schedules from DB, but can run concurrently with worker
-    let scheduler_handle = tokio::spawn(run_scheduler(Env::Development, conf.clone()));
+    let (initial_sync_tx, initial_sync) = tokio::sync::mpsc::channel(1);
+    let scheduler_handle = tokio::spawn(run_scheduler(
+        Env::Development,
+        conf.clone(),
+        Some(initial_sync_tx),
+    ));
 
     // Check Docker availability when the backend is Docker
     let box_enabled = conf.get_bool_or_default("box.enabled", false);
@@ -745,23 +750,27 @@ pub(crate) async fn run_dev(
         .map(|v| v.to_string().trim_matches('"').to_string())
         .unwrap_or_else(|| "docker".to_string());
 
+    // Only a warning depends on the answer, so nothing waits for it.
     if box_enabled && box_backend == "docker" {
-        match std::process::Command::new("docker")
-            .arg("info")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            _ => {
-                warn!(
-                    "hot.dev: Docker not found or not running — \
-                     ::hot::box/start tasks wait in the queue until Docker answers. \
-                     Install and start Docker to enable container tasks, \
-                     or set hot.box.enabled to false."
-                );
+        tokio::spawn(async {
+            match tokio::process::Command::new("docker")
+                .arg("info")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+            {
+                Ok(status) if status.success() => {}
+                _ => {
+                    warn!(
+                        "hot.dev: Docker not found or not running — \
+                         ::hot::box/start tasks wait in the queue until Docker answers. \
+                         Install and start Docker to enable container tasks, \
+                         or set hot.box.enabled to false."
+                    );
+                }
             }
-        }
+        });
     }
 
     // Start task worker for processing ::hot::task/start and ::hot::box/start tasks
@@ -772,9 +781,8 @@ pub(crate) async fn run_dev(
         shared_stream_pubsub.clone(),
     ));
 
-    // Worker is started last to ensure everything else is ready
-    // Add a small delay to let scheduler perform initial sync
-    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+    // The worker starts last, once the scheduler has synced its schedules.
+    wait_for_initial_sync(initial_sync).await;
     info!("hot.dev: Starting worker...");
     let worker_handle = tokio::spawn(run_worker_with_stream_pubsub_shared_context(
         Env::Development,
@@ -787,13 +795,13 @@ pub(crate) async fn run_dev(
     // Use a shared shutdown flag so we can cleanly stop the watcher
     let watcher_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher_shutdown_clone = watcher_shutdown.clone();
-    let watcher_handle = tokio::spawn(run_dev_file_watcher(
+    let watcher_handle = spawn_dev_file_watcher(
         conf.clone(),
         global_options,
         src_paths,
         watcher_shutdown_clone,
         dev_context_storage,
-    ));
+    );
 
     // Wait for main services to complete (they will complete when Ctrl-C is pressed)
     let _ = tokio::join!(
@@ -807,8 +815,7 @@ pub(crate) async fn run_dev(
     // Signal the file watcher to shut down and wait briefly for it
     watcher_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     // Give the watcher up to 200ms to notice the shutdown flag and exit cleanly
-    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-    watcher_handle.abort();
+    let _ = tokio::time::timeout(tokio::time::Duration::from_millis(200), watcher_handle).await;
 
     crate::command::webhooks::forget_dev_api_url();
     info!("hot.dev: all services shut down");
@@ -998,14 +1005,117 @@ fn is_under_any_root(roots: &[std::path::PathBuf], path: &Path) -> bool {
     roots.iter().any(|root| target.starts_with(root))
 }
 
-pub(crate) async fn run_dev_file_watcher(
+/// Length and modification time, which tell one version of a file from the
+/// next. None for a file that isn't there.
+type FileStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let metadata = path.metadata().ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
+}
+
+/// What the dev file watcher has seen change and not yet handled.
+#[derive(Default)]
+struct PendingChanges {
+    /// The `.hot` files to rebuild for.
+    hot: std::collections::HashSet<std::path::PathBuf>,
+    env: bool,
+    resource: bool,
+}
+
+impl PendingChanges {
+    fn note(&mut self, event: notify::Event, resource_roots: &[std::path::PathBuf]) {
+        use notify::EventKind;
+
+        if !matches!(
+            event.kind,
+            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any
+        ) {
+            return;
+        }
+        if event
+            .paths
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(".env"))
+        {
+            self.env = true;
+        }
+        let is_hot = |p: &Path| p.extension().and_then(|e| e.to_str()) == Some("hot");
+        // Resource change = any non-.hot file under a resource root.
+        // We exclude .hot intentionally so a `.hot` source file that
+        // also happens to live under a resource root is still
+        // treated as a code change (which is the more useful
+        // behaviour: it triggers handler/schedule reload).
+        if !event.paths.iter().any(|p| is_hot(p))
+            && event
+                .paths
+                .iter()
+                .any(|p| is_under_any_root(resource_roots, p))
+        {
+            self.resource = true;
+        }
+        self.hot
+            .extend(event.paths.into_iter().filter(|p| is_hot(p)));
+    }
+
+    /// Take the changed `.hot` files, as they are before the rebuild reads them.
+    fn begin_rebuild(&mut self) -> std::collections::HashMap<std::path::PathBuf, FileStamp> {
+        self.hot
+            .drain()
+            .map(|path| {
+                let stamp = file_stamp(&path);
+                (path, stamp)
+            })
+            .collect()
+    }
+
+    /// Note what arrived while a rebuild ran. The rest of the save that started
+    /// it is usually among it, and needs no second rebuild. A file saved after
+    /// `begin_rebuild` does: the rebuild may have read the version before.
+    fn finish_rebuild(
+        &mut self,
+        rebuilt: &std::collections::HashMap<std::path::PathBuf, FileStamp>,
+        events: impl Iterator<Item = notify::Event>,
+        resource_roots: &[std::path::PathBuf],
+    ) {
+        for event in events {
+            self.note(event, resource_roots);
+        }
+        self.hot
+            .retain(|path| rebuilt.get(path) != Some(&file_stamp(path)));
+    }
+}
+
+/// Run the file watcher on a thread of its own. It blocks that thread while it
+/// waits for file events and while it compiles, and a runtime worker blocked
+/// like that can be the one the others leave socket and timer events to.
+fn spawn_dev_file_watcher(
+    conf: Val,
+    global_options: GlobalOptions,
+    src_paths: Vec<String>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dev_context_storage: hot_worker::server::DevContextStorage,
+) -> tokio::task::JoinHandle<()> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(run_dev_file_watcher(
+            conf,
+            global_options,
+            src_paths,
+            shutdown,
+            dev_context_storage,
+        ))
+    })
+}
+
+async fn run_dev_file_watcher(
     conf: Val,
     global_options: GlobalOptions,
     src_paths: Vec<String>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dev_context_storage: hot_worker::server::DevContextStorage,
 ) {
-    use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+    use notify::{RecommendedWatcher, RecursiveMode, Watcher};
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
@@ -1124,15 +1234,7 @@ pub(crate) async fn run_dev_file_watcher(
     let mut last_rebuild = Instant::now();
     let mut last_env_reload = Instant::now();
     let mut last_resource_reload = Instant::now();
-    let mut pending_hot = false;
-    let mut pending_env = false;
-    let mut pending_resource = false;
-
-    // True iff `path` lives under one of the resource roots. Used to decide
-    // whether a non-`.hot` change is a resource edit we should react to,
-    // vs noise from an unrelated file in a watched src dir.
-    let is_resource_path =
-        |path: &std::path::Path| -> bool { is_under_any_root(&canonical_resource_roots, path) };
+    let mut pending = PendingChanges::default();
 
     loop {
         // Check if shutdown was requested
@@ -1142,46 +1244,7 @@ pub(crate) async fn run_dev_file_watcher(
 
         // Use recv_timeout to periodically check for pending changes and shutdown flag
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(event)) => {
-                // Check for .hot files
-                let is_hot = event
-                    .paths
-                    .iter()
-                    .any(|p| p.extension().and_then(|e| e.to_str()) == Some("hot"));
-
-                // Check for .env file
-                let is_env = event.paths.iter().any(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n == ".env")
-                        .unwrap_or(false)
-                });
-
-                // Resource change = any non-.hot file under a resource root.
-                // We exclude .hot intentionally so a `.hot` source file that
-                // also happens to live under a resource root is still
-                // treated as a code change (which is the more useful
-                // behaviour: it triggers handler/schedule reload).
-                let is_resource = !is_hot && event.paths.iter().any(|p| is_resource_path(p));
-
-                match event.kind {
-                    EventKind::Modify(_)
-                    | EventKind::Create(_)
-                    | EventKind::Remove(_)
-                    | EventKind::Any => {
-                        if is_hot {
-                            pending_hot = true;
-                        }
-                        if is_env {
-                            pending_env = true;
-                        }
-                        if is_resource {
-                            pending_resource = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Ok(Ok(event)) => pending.note(event, &canonical_resource_roots),
             Ok(Err(_)) => {
                 // Watch error - ignore and continue
             }
@@ -1196,8 +1259,8 @@ pub(crate) async fn run_dev_file_watcher(
         }
 
         // Process pending .env changes after debounce period
-        if pending_env && last_env_reload.elapsed() >= debounce {
-            pending_env = false;
+        if pending.env && last_env_reload.elapsed() >= debounce {
+            pending.env = false;
             info!("hot.dev: .env file changed, reloading environment variables...");
 
             // Reload .env files
@@ -1228,8 +1291,8 @@ pub(crate) async fn run_dev_file_watcher(
         // `::hot::resource/load`, `/list`, etc. observe the new content
         // without restarting `hot dev`. Pure data refresh — does not
         // touch event handlers / schedules.
-        if pending_resource && last_resource_reload.elapsed() >= debounce {
-            pending_resource = false;
+        if pending.resource && last_resource_reload.elapsed() >= debounce {
+            pending.resource = false;
             info!("hot.dev: Resource files changed, refreshing ::hot::resource registry...");
             let _ = hot::project::install_resource_registry(
                 &conf,
@@ -1262,8 +1325,8 @@ pub(crate) async fn run_dev_file_watcher(
         }
 
         // Process pending .hot changes after debounce period
-        if pending_hot && last_rebuild.elapsed() >= debounce {
-            pending_hot = false;
+        if !pending.hot.is_empty() && last_rebuild.elapsed() >= debounce {
+            let rebuilt = pending.begin_rebuild();
 
             info!("hot.dev: Source files changed, reloading event handlers and schedules...");
 
@@ -1298,10 +1361,9 @@ pub(crate) async fn run_dev_file_watcher(
                 }
             }
 
-            // Drain any events that accumulated during the rebuild to prevent immediate re-trigger
-            while rx.try_recv().is_ok() {}
+            pending.finish_rebuild(&rebuilt, rx.try_iter().flatten(), &canonical_resource_roots);
 
-            // Reset timer AFTER rebuild completes and events are drained
+            // Reset timer AFTER rebuild completes and its events are read
             last_rebuild = Instant::now();
         }
     }
@@ -1369,6 +1431,118 @@ mod tests {
         assert!(is_under_any_root(&canonical, &dep_skill));
         assert!(!is_under_any_root(&canonical, &pkg_dir.join("src/mod.hot")));
         assert!(!is_under_any_root(&[], &dep_skill));
+    }
+
+    fn modified(paths: &[&Path]) -> notify::Event {
+        let mut event =
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any));
+        event.paths = paths.iter().map(|path| path.to_path_buf()).collect();
+        event
+    }
+
+    #[test]
+    fn file_events_are_sorted_into_code_env_and_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let resources = root.join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        let roots = [resources.clone()];
+        let noted = |event| {
+            let mut pending = PendingChanges::default();
+            pending.note(event, &roots);
+            (pending.hot.len(), pending.env, pending.resource)
+        };
+        assert_eq!(noted(modified(&[&root.join("a.hot")])), (1, false, false));
+        assert_eq!(noted(modified(&[&root.join(".env")])), (0, true, false));
+        assert_eq!(
+            noted(modified(&[&resources.join("tone.md")])),
+            (0, false, true)
+        );
+        // Code wins over the resource root it sits in.
+        assert_eq!(
+            noted(modified(&[&resources.join("a.hot")])),
+            (1, false, false)
+        );
+        // An atomic save renames a temporary file over the source.
+        assert_eq!(
+            noted(modified(&[
+                &resources.join("a.hot.tmp"),
+                &resources.join("a.hot")
+            ])),
+            (1, false, false)
+        );
+        for other in [root.join("notes.md"), root.join(".hot"), root.clone()] {
+            assert_eq!(noted(modified(&[&other])), (0, false, false));
+        }
+        let mut read = modified(&[&root.join("a.hot")]);
+        read.kind = notify::EventKind::Access(notify::event::AccessKind::Read);
+        assert_eq!(noted(read), (0, false, false));
+    }
+
+    // The rest of the save that started a rebuild needs no second one. A save
+    // made while it ran does: the rebuild may have read the version before.
+    #[test]
+    fn a_save_during_a_rebuild_starts_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let [saved, resaved, removed, removed_later, other] =
+            ["saved", "resaved", "removed", "removed-later", "other"]
+                .map(|name| dir.path().join(format!("{name}.hot")));
+        for path in [&saved, &resaved, &removed_later] {
+            std::fs::write(path, "::a ns\n").unwrap();
+        }
+        let mut pending = PendingChanges::default();
+        for path in [&saved, &resaved, &removed, &removed_later] {
+            pending.note(modified(&[path]), &[]);
+        }
+
+        let rebuilt = pending.begin_rebuild();
+        assert!(pending.hot.is_empty());
+        std::fs::write(&resaved, "::a ns\nmore 1\n").unwrap();
+        std::fs::remove_file(&removed_later).unwrap();
+        std::fs::write(&other, "::b ns\n").unwrap();
+        let events = [&saved, &resaved, &removed, &removed_later, &other]
+            .map(|path| modified(&[path]))
+            .into_iter()
+            .chain([modified(&[&dir.path().join(".env")])]);
+        pending.finish_rebuild(&rebuilt, events, &[]);
+        assert_eq!(
+            pending.hot,
+            std::collections::HashSet::from([resaved, removed_later, other])
+        );
+        assert!(pending.env);
+
+        let rebuilt = pending.begin_rebuild();
+        pending.finish_rebuild(&rebuilt, std::iter::empty(), &[]);
+        assert!(pending.hot.is_empty());
+    }
+
+    // On a runtime with one thread, a watcher that blocked it would leave the
+    // ticks no turn.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_file_watcher_leaves_the_runtime_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = spawn_dev_file_watcher(
+            Val::map_empty(),
+            GlobalOptions::default(),
+            vec![dir.path().to_string_lossy().into_owned()],
+            shutdown.clone(),
+            Default::default(),
+        );
+        // From another thread, so that a blocked runtime fails the test and
+        // does not hang it.
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut ticks = 0;
+        while !watcher.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            ticks += 1;
+        }
+        stop.join().unwrap();
+        watcher.await.unwrap();
+        assert!(ticks > 10, "the runtime ran {ticks} ticks in a second");
     }
 
     #[test]

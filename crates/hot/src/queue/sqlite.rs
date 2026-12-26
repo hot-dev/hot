@@ -87,6 +87,59 @@ pub enum SqliteQueueError {
     LeaseLost(String),
 }
 
+/// SQL for the oldest message ready at a time, as up to two rows of
+/// `created_at_ms, message_id` for the caller to take the first of. Bind the
+/// time twice.
+///
+/// A message is ready since it was enqueued, or a retry whose backoff has
+/// ended. Each kind has its own partial index, whose `WHERE` the queries must
+/// repeat: neither a long backlog nor the retries still backing off, which are
+/// older than the messages behind them, are read to find the first one.
+macro_rules! oldest_ready_messages {
+    () => {
+        "SELECT * FROM (\
+            SELECT created_at_ms, message_id FROM queue_message \
+            WHERE state = 0 AND available_at_ms <= created_at_ms AND available_at_ms <= ? \
+            ORDER BY created_at_ms, message_id LIMIT 1) \
+         UNION ALL SELECT * FROM (\
+            SELECT created_at_ms, message_id FROM queue_message \
+            WHERE state = 0 AND available_at_ms > created_at_ms AND available_at_ms <= ? \
+            ORDER BY created_at_ms, message_id LIMIT 1)"
+    };
+}
+
+/// Claim the oldest ready message or, unless recovery alone takes over expired
+/// leases, the oldest message of an expired one.
+const CLAIM_OLDEST_SQL: &str = concat!(
+    "UPDATE queue_message SET \
+        retry_count = retry_count + CASE WHEN state = 1 THEN 1 ELSE 0 END, \
+        redelivered = CASE WHEN state = 1 OR retry_count > 0 THEN 1 ELSE redelivered END, \
+        last_error = CASE WHEN state = 1 THEN ? ELSE last_error END, \
+        state = 1, lease_owner = ?, lease_token = ?, lease_until_ms = ? \
+     WHERE message_id = (SELECT message_id FROM (",
+    oldest_ready_messages!(),
+    " UNION ALL SELECT * FROM (\
+        SELECT created_at_ms, message_id FROM queue_message \
+        WHERE state = 1 AND lease_until_ms <= ? AND retry_count + 1 < ? AND ? = 1 \
+        ORDER BY created_at_ms, message_id LIMIT 1)\
+     ) ORDER BY created_at_ms, message_id LIMIT 1) \
+     RETURNING message_id, payload, serialization, created_at_ms, retry_count, redelivered, \
+        lease_token, last_error",
+);
+
+/// Since when the longest waiting ready message has waited: a retry since its
+/// backoff ended. Bind the time twice. Reads one row of each of the indexes that
+/// [`oldest_ready_messages!`] reads.
+const LONGEST_WAIT_SQL: &str = "SELECT MIN(available_at_ms) FROM (\
+        SELECT * FROM (\
+            SELECT available_at_ms FROM queue_message \
+            WHERE state = 0 AND available_at_ms <= created_at_ms AND available_at_ms <= ? \
+            ORDER BY created_at_ms, message_id LIMIT 1) \
+        UNION ALL SELECT * FROM (\
+            SELECT available_at_ms FROM queue_message \
+            WHERE state = 0 AND available_at_ms > created_at_ms AND available_at_ms <= ? \
+            ORDER BY available_at_ms LIMIT 1))";
+
 fn duration_ms(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -1352,9 +1405,23 @@ impl SharedQueue {
         )
         .execute(&mut *tx)
         .await?;
+        // The two indexes `oldest_ready_messages!` reads. Older builds made one
+        // index of both kinds of row; with it in place SQLite may plan the
+        // claim over the whole backlog.
+        sqlx::query("DROP INDEX IF EXISTS queue_message_ready_idx")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
-            "CREATE INDEX IF NOT EXISTS queue_message_ready_idx \
-                     ON queue_message (state, available_at_ms, created_at_ms, message_id)",
+            "CREATE INDEX IF NOT EXISTS queue_message_fresh_idx \
+                     ON queue_message (state, created_at_ms, message_id) \
+                     WHERE state = 0 AND available_at_ms <= created_at_ms",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS queue_message_retry_idx \
+                     ON queue_message (state, available_at_ms, created_at_ms, message_id) \
+                     WHERE state = 0 AND available_at_ms > created_at_ms",
         )
         .execute(&mut *tx)
         .await?;
@@ -1542,10 +1609,13 @@ impl<T> SqliteQueue<T> {
     }
 
     async fn trim_dead_letters(&self) -> Result<(), SqliteQueueError> {
+        // Reads only the messages beyond the limit: a failed delivery trims a
+        // full dead-letter queue under the write lock.
         sqlx::query(
-            "DELETE FROM queue_message WHERE state = 2 AND message_id NOT IN (\
+            "DELETE FROM queue_message WHERE message_id IN (\
                 SELECT message_id FROM queue_message WHERE state = 2 \
-                ORDER BY created_at_ms DESC, message_id DESC LIMIT ?\
+                ORDER BY created_at_ms, message_id \
+                LIMIT MAX(0, (SELECT COUNT(*) FROM queue_message WHERE state = 2) - ?)\
              )",
         )
         .bind(DLQ_MAX_MESSAGES)
@@ -1847,30 +1917,18 @@ where
             .fetch_optional(self.shared.pool())
             .await?
         } else {
-            sqlx::query_as::<_, StoredMessage>(
-                "UPDATE queue_message SET \
-                    retry_count = retry_count + CASE WHEN state = 1 THEN 1 ELSE 0 END, \
-                    redelivered = CASE WHEN state = 1 OR retry_count > 0 THEN 1 ELSE redelivered END, \
-                    last_error = CASE WHEN state = 1 THEN ? ELSE last_error END, \
-                    state = 1, lease_owner = ?, lease_token = ?, lease_until_ms = ? \
-                 WHERE message_id = (\
-                    SELECT message_id FROM queue_message WHERE \
-                        (state = 0 AND available_at_ms <= ?) OR \
-                        (state = 1 AND lease_until_ms <= ? AND retry_count + 1 < ? AND ? = 1) \
-                    ORDER BY created_at_ms, message_id LIMIT 1\
-                 ) \
-                 RETURNING message_id, payload, serialization, created_at_ms, retry_count, redelivered, lease_token, last_error",
-            )
-            .bind(RECOVERED_MARK)
-            .bind(&self.consumer_name)
-            .bind(&lease_token)
-            .bind(self.lease_until_ms())
-            .bind(current_ms)
-            .bind(current_ms)
-            .bind(MAX_PROCESSING_RETRIES)
-            .bind(takeover)
-            .fetch_optional(self.shared.pool())
-            .await?
+            sqlx::query_as::<_, StoredMessage>(CLAIM_OLDEST_SQL)
+                .bind(RECOVERED_MARK)
+                .bind(&self.consumer_name)
+                .bind(&lease_token)
+                .bind(self.lease_until_ms())
+                .bind(current_ms)
+                .bind(current_ms)
+                .bind(current_ms)
+                .bind(MAX_PROCESSING_RETRIES)
+                .bind(takeover)
+                .fetch_optional(self.shared.pool())
+                .await?
         };
 
         Ok(row.map(|row| {
@@ -2415,13 +2473,14 @@ where
 
     async fn dequeue(&self) -> Result<Option<T>, Box<dyn Error + Send + Sync>> {
         self.shared.ensure_initialized().await?;
-        let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
-            "DELETE FROM queue_message WHERE message_id = (\
-                SELECT message_id FROM queue_message WHERE state = 0 AND available_at_ms <= ? \
-                ORDER BY created_at_ms, message_id LIMIT 1\
-             ) RETURNING payload, serialization",
-        )
-        .bind(now_ms())
+        let current_ms = now_ms();
+        let row: Option<(Vec<u8>, i64)> = sqlx::query_as(concat!(
+            "DELETE FROM queue_message WHERE message_id = (SELECT message_id FROM (",
+            oldest_ready_messages!(),
+            ") ORDER BY created_at_ms, message_id LIMIT 1) RETURNING payload, serialization",
+        ))
+        .bind(current_ms)
+        .bind(current_ms)
         .fetch_optional(self.shared.pool())
         .await?;
         row.map(|(payload, format)| {
@@ -2910,12 +2969,11 @@ impl SqliteQueueAdmin {
                         .await?;
                 // A retried message waits from when it became available again.
                 let now = now_ms();
-                let oldest_available_ms: Option<i64> = sqlx::query_scalar(
-                    "SELECT MIN(available_at_ms) FROM queue_message WHERE state = 0 AND available_at_ms <= ?",
-                )
-                .bind(now)
-                .fetch_one(&pool)
-                .await?;
+                let oldest_available_ms: Option<i64> = sqlx::query_scalar(LONGEST_WAIT_SQL)
+                    .bind(now)
+                    .bind(now)
+                    .fetch_one(&pool)
+                    .await?;
                 summary.push(QueueStatus {
                     name,
                     pending,
@@ -3281,6 +3339,249 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row, (STATE_DEAD_LETTER, MAX_PROCESSING_RETRIES));
+    }
+
+    /// Rows of every kind a claim must order or skip: ready, backing off, due
+    /// retries, live and expired leases with and without retries left, dead
+    /// letters, rows stamped by a clock that was set back, and rows created in
+    /// the same millisecond.
+    async fn seed_mixed_messages(queue: &SqliteQueue<String>, seed: u64) {
+        queue.shared.ensure_initialized().await.unwrap();
+        let now = now_ms();
+        let mut state = seed;
+        let mut pick = |n: u64| {
+            // SplitMix64
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        for _ in 0..200 {
+            let created = now - 100_000 + pick(60) as i64;
+            let available = match pick(5) {
+                0 | 1 => created,
+                2 => created - 1,
+                3 => created + 1 + pick(1_000) as i64,
+                _ => now + 3_600_000,
+            };
+            let lease_until = [now - 1_000, now + 3_600_000][pick(2) as usize];
+            let state =
+                [STATE_READY, STATE_READY, STATE_LEASED, STATE_DEAD_LETTER][pick(4) as usize];
+            sqlx::query(
+                "INSERT INTO queue_message (message_id, payload, serialization, state, \
+                 created_at_ms, available_at_ms, retry_count, lease_until_ms) \
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?)",
+            )
+            .bind(format!("{:016x}", pick(u64::MAX)))
+            .bind(b"\"x\"".to_vec())
+            .bind(state)
+            .bind(created)
+            .bind(available)
+            .bind(pick(3) as i64)
+            .bind((state == STATE_LEASED).then_some(lease_until))
+            .execute(queue.shared.pool())
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_take_the_oldest_ready_message_or_expired_lease() {
+        for (seed, crash_quarantine) in [(1, false), (2, false), (3, true), (4, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut queue = isolated_queue::<String>(temp.path(), "claim-order");
+            queue.crash_quarantine = crash_quarantine;
+            seed_mixed_messages(&queue, seed).await;
+
+            let mut claimed = 0;
+            loop {
+                let now = now_ms();
+                let expected: Option<String> = sqlx::query_scalar(
+                    "SELECT message_id FROM queue_message WHERE \
+                        (state = 0 AND available_at_ms <= ?) OR \
+                        (state = 1 AND lease_until_ms <= ? AND retry_count + 1 < ? AND ? = 1) \
+                     ORDER BY created_at_ms, message_id LIMIT 1",
+                )
+                .bind(now)
+                .bind(now)
+                .bind(MAX_PROCESSING_RETRIES)
+                .bind(i64::from(!crash_quarantine))
+                .fetch_optional(queue.shared.pool())
+                .await
+                .unwrap();
+                let lease = queue.claim_id(None).await.unwrap();
+                assert_eq!(
+                    lease.as_ref().and_then(|lease| lease.message_id.clone()),
+                    expected,
+                    "seed {seed}, claim {claimed}"
+                );
+                let Some(lease) = lease else { break };
+                lease.abandon();
+                claimed += 1;
+            }
+            assert!(claimed > 50, "seed {seed} claimed only {claimed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dequeue_takes_the_oldest_ready_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = isolated_queue::<String>(temp.path(), "dequeue-order");
+        seed_mixed_messages(&queue, 5).await;
+        let ready = "SELECT message_id FROM queue_message \
+                     WHERE state = 0 AND available_at_ms <= ? ORDER BY created_at_ms, message_id";
+        let mut expected: Vec<String> = sqlx::query_scalar(ready)
+            .bind(now_ms())
+            .fetch_all(queue.shared.pool())
+            .await
+            .unwrap();
+        assert!(expected.len() > 50);
+        while queue.dequeue().await.unwrap().is_some() {
+            expected.remove(0);
+            let left: Vec<String> = sqlx::query_scalar(ready)
+                .bind(now_ms())
+                .fetch_all(queue.shared.pool())
+                .await
+                .unwrap();
+            assert_eq!(left, expected);
+        }
+        assert!(expected.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trimming_keeps_the_newest_dead_letters() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = isolated_queue::<String>(temp.path(), "dlq-trim");
+        queue.enqueue("ready".to_string()).await.unwrap();
+        // Ten to a millisecond, so the limit falls between two of one.
+        let add = async |from: i64, to: i64| {
+            sqlx::query(
+                "WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?) \
+                 INSERT INTO queue_message \
+                     (message_id, payload, serialization, state, created_at_ms, available_at_ms) \
+                 SELECT printf('%06d', i), x'22', 1, 2, i / 10, i / 10 FROM n",
+            )
+            .bind(from)
+            .bind(to)
+            .execute(queue.shared.pool())
+            .await
+            .unwrap();
+        };
+        let dead = async || -> (i64, Option<String>) {
+            sqlx::query_as("SELECT COUNT(*), MIN(message_id) FROM queue_message WHERE state = 2")
+                .fetch_one(queue.shared.pool())
+                .await
+                .unwrap()
+        };
+
+        queue.trim_dead_letters().await.unwrap();
+        assert_eq!(dead().await, (0, None));
+        add(0, DLQ_MAX_MESSAGES).await;
+        queue.trim_dead_letters().await.unwrap();
+        assert_eq!(dead().await, (DLQ_MAX_MESSAGES, Some("000000".into())));
+        add(DLQ_MAX_MESSAGES, DLQ_MAX_MESSAGES + 13).await;
+        queue.trim_dead_letters().await.unwrap();
+        assert_eq!(dead().await, (DLQ_MAX_MESSAGES, Some("000013".into())));
+        assert_eq!(queue.dequeue().await.unwrap().as_deref(), Some("ready"));
+    }
+
+    /// A claim holds the queue's write lock, so it must not read the backlog
+    /// or the retries still backing off to find the oldest message.
+    #[tokio::test]
+    async fn claims_find_the_oldest_message_through_the_partial_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(queue_file_name("claim-plan"));
+        let older = isolated_queue::<String>(temp.path(), "claim-plan");
+        older.shared.ensure_initialized().await.unwrap();
+        // The file as builds before the partial indexes left it.
+        for sql in [
+            "DROP INDEX queue_message_fresh_idx",
+            "DROP INDEX queue_message_retry_idx",
+            "CREATE INDEX queue_message_ready_idx \
+             ON queue_message (state, available_at_ms, created_at_ms, message_id)",
+        ] {
+            sqlx::query(sql).execute(older.shared.pool()).await.unwrap();
+        }
+        older.shared.pool().close().await;
+
+        let queue = isolated_queue::<String>(temp.path(), "claim-plan");
+        assert_eq!(queue.path(), path);
+        queue.shared.ensure_initialized().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {CLAIM_OLDEST_SQL}"
+        )))
+        .fetch_all(queue.shared.pool())
+        .await
+        .unwrap();
+        let reads: Vec<&str> = plan
+            .iter()
+            .map(|(.., detail)| detail.as_str())
+            .filter(|detail| detail.contains("queue_message"))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                "SEARCH queue_message USING INDEX sqlite_autoindex_queue_message_1 (message_id=?)",
+                "SEARCH queue_message USING INDEX queue_message_fresh_idx (state=?)",
+                "SEARCH queue_message USING COVERING INDEX queue_message_retry_idx \
+                 (state=? AND available_at_ms<?)",
+                "SEARCH queue_message USING INDEX queue_message_lease_idx \
+                 (state=? AND lease_until_ms<?)",
+            ]
+        );
+        // Nothing sorts the fresh messages: the index is in claim order.
+        let fresh = plan
+            .iter()
+            .position(|(.., detail)| detail.contains("fresh_idx"))
+            .unwrap();
+        assert!(!plan[fresh + 1].3.contains("TEMP B-TREE"), "{plan:?}");
+    }
+
+    /// The longest wait is read without going through the backlog.
+    #[tokio::test]
+    async fn status_finds_the_longest_wait_through_the_partial_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = isolated_queue::<String>(temp.path(), "hot:status-plan");
+        seed_mixed_messages(&queue, 6).await;
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {LONGEST_WAIT_SQL}"
+        )))
+        .fetch_all(queue.shared.pool())
+        .await
+        .unwrap();
+        let reads: Vec<&str> = plan
+            .iter()
+            .map(|(.., detail)| detail.as_str())
+            .filter(|detail| detail.contains("queue_message") || detail.contains("TEMP B-TREE"))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                "SEARCH queue_message USING INDEX queue_message_fresh_idx (state=?)",
+                "SEARCH queue_message USING COVERING INDEX queue_message_retry_idx \
+                 (state=? AND available_at_ms<?)",
+            ]
+        );
+
+        let now = now_ms();
+        let read = async |sql: &'static str, binds: usize| -> i64 {
+            let mut query = sqlx::query_scalar(sql);
+            for _ in 0..binds {
+                query = query.bind(now);
+            }
+            query.fetch_one(queue.shared.pool()).await.unwrap()
+        };
+        let first = read(
+            "SELECT MIN(available_at_ms) FROM queue_message \
+             WHERE state = 0 AND available_at_ms <= ?",
+            1,
+        )
+        .await;
+        // A row of the seed can be ready 1 ms before it was created, as after a
+        // clock was set back, and then counts from about when it was created.
+        let found = read(LONGEST_WAIT_SQL, 2).await;
+        assert!((first..=first + 1).contains(&found), "{found}, not {first}");
     }
 
     /// Expire a lease as if its holder stopped, keeping its delivery's mark.

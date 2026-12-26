@@ -1,14 +1,14 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
+use sqlx::{FromRow, Row};
 use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 
 mod quota;
-pub use quota::TaskQuotaReservation;
+pub use quota::{ContainerCapacity, TaskQuotaReservation, WaitingContainer};
 
-use super::search::{IdSearch, pg_placeholders, sqlite_placeholders};
+use super::search::{IdSearch, id_filter, pg_placeholders, sqlite_placeholders};
 use super::sqlite::{since_binds, since_clause};
 
 #[derive(Error, Debug)]
@@ -187,6 +187,14 @@ impl From<&Task> for TaskVersion {
     }
 }
 
+/// One of a stream's tasks and its current version.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct StreamTaskVersion {
+    pub task_id: Uuid,
+    #[sqlx(flatten)]
+    pub version: TaskVersion,
+}
+
 /// Result of atomically terminalizing an infrastructure-interrupted task and
 /// making its recovery durable in the same database transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +314,21 @@ const TASK_ORIGIN_FN_EXPR_SQLITE: &str = "\
         (SELECT function_name FROM call WHERE run_id = origin_r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), \
         (SELECT function_name FROM task t2 WHERE t2.run_id = origin_r.run_id LIMIT 1)\
     )";
+
+/// SQL that keeps the rows whose `column` is the ID of one of the named
+/// statuses, or None when there is nothing to filter by. A name that isn't a
+/// status matches no tasks.
+///
+/// A condition on the joined `task_status.name` hides from the planner which
+/// tasks it keeps, and it reads every task in the environment to find a few.
+fn status_filter(column: &str, statuses: Option<&[&str]>) -> Option<String> {
+    let ids = statuses
+        .filter(|names| !names.is_empty())?
+        .iter()
+        .filter_map(|name| name.parse::<TaskStatus>().ok())
+        .map(|status| status.as_id());
+    Some(id_filter(column, ids))
+}
 
 /// The conditional terminal UPDATE of [`Task::complete`], runnable on a pool
 /// or inside a transaction.
@@ -2008,6 +2031,64 @@ impl Task {
         }
     }
 
+    /// [`Task::get_in_env`] for a caller waiting on the task: None until it is
+    /// completed, failed, cancelled or timed out. An unfinished task's payloads
+    /// stay in the database, so polling this costs little however large they are.
+    pub async fn get_finished_in_env(
+        db: &crate::db::DatabasePool,
+        task_id: &Uuid,
+        env_id: &Uuid,
+    ) -> Result<Option<Task>, TaskError> {
+        // `polled` is the task itself, and `t` is the same row once it is final.
+        let finished = id_filter(
+            "t.task_status_id",
+            [
+                TaskStatus::Completed,
+                TaskStatus::Failed,
+                TaskStatus::Cancelled,
+                TaskStatus::TimedOut,
+            ]
+            .iter()
+            .map(TaskStatus::as_id),
+        );
+        let from = format!(
+            "FROM task polled \
+             LEFT JOIN task t ON t.task_id = polled.task_id AND {finished} \
+             LEFT JOIN task_status ts ON t.task_status_id = ts.task_status_id \
+             {TASK_ORIGIN_JOIN}"
+        );
+        macro_rules! fetch {
+            ($pool:expr, $q:expr) => {{
+                let row = sqlx::query(sqlx::AssertSqlSafe($q.as_str()))
+                    .bind(task_id)
+                    .bind(env_id)
+                    .fetch_optional($pool)
+                    .await?
+                    .ok_or(TaskError::NotFound)?;
+                match row.try_get::<Option<Uuid>, _>("task_id")? {
+                    Some(_) => Ok(Some(Task::from_row(&row)?)),
+                    None => Ok(None),
+                }
+            }};
+        }
+        match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                let q = format!(
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} {from} \
+                     WHERE polled.task_id = $1 AND polled.env_id = $2"
+                );
+                fetch!(pg_pool, q)
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                let q = format!(
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_SQLITE} {from} \
+                     WHERE polled.task_id = ? AND polled.env_id = ?"
+                );
+                fetch!(sqlite_pool, q)
+            }
+        }
+    }
+
     /// Get queued tasks old enough that a lost queue entry should be reconciled.
     /// `next_retry_at` is reused as a throttle so the reconciler does not
     /// enqueue duplicate copies on every tick while a stale queued task waits.
@@ -2143,6 +2224,85 @@ impl Task {
                 Ok(tasks)
             }
         }
+    }
+
+    /// The versions of the tasks [`Task::get_by_stream`] returns for the same
+    /// `limit`, in the same order.
+    pub async fn get_versions_by_stream(
+        db: &crate::db::DatabasePool,
+        stream_id: &Uuid,
+        env_id: &Uuid,
+        limit: i64,
+    ) -> Result<Vec<StreamTaskVersion>, TaskError> {
+        const SELECT: &str = "SELECT task_id, task_status_id, run_id, start_time, stop_time, \
+                              duration_ms, retry_attempt, next_retry_at FROM task";
+        let versions = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                let q = format!(
+                    "{SELECT} WHERE stream_id = $1 AND env_id = $2 \
+                     ORDER BY created_at DESC LIMIT $3"
+                );
+                sqlx::query_as(sqlx::AssertSqlSafe(q))
+                    .bind(stream_id)
+                    .bind(env_id)
+                    .bind(limit)
+                    .fetch_all(pg_pool)
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                // SQLite has no statistics here to tell a stream from an
+                // environment. The `+` bars the index on `env_id`, through
+                // which this would read every task of the environment.
+                let q = format!(
+                    "{SELECT} WHERE stream_id = ? AND +env_id = ? \
+                     ORDER BY created_at DESC LIMIT ?"
+                );
+                sqlx::query_as(sqlx::AssertSqlSafe(q))
+                    .bind(stream_id)
+                    .bind(env_id)
+                    .bind(limit)
+                    .fetch_all(sqlite_pool)
+                    .await?
+            }
+        };
+        Ok(versions)
+    }
+
+    /// The rows [`Task::get_by_stream`] returns for `task_ids`, in the order of
+    /// `task_ids`. The IDs come from [`Task::get_versions_by_stream`], which
+    /// checks the stream and environment.
+    pub async fn get_by_ids(
+        db: &crate::db::DatabasePool,
+        task_ids: &[Uuid],
+    ) -> Result<Vec<Task>, TaskError> {
+        let mut tasks = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                let q = format!(
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} \
+                     FROM task t JOIN task_status ts ON t.task_status_id = ts.task_status_id \
+                     {TASK_ORIGIN_JOIN} WHERE t.task_id = ANY($1)"
+                );
+                sqlx::query_as::<_, Task>(sqlx::AssertSqlSafe(q.as_str()))
+                    .bind(task_ids)
+                    .fetch_all(pg_pool)
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                let q = format!(
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_SQLITE} \
+                     FROM task t JOIN task_status ts ON t.task_status_id = ts.task_status_id \
+                     {TASK_ORIGIN_JOIN} WHERE t.task_id IN ({})",
+                    sqlite_placeholders(task_ids.len())
+                );
+                let mut query = sqlx::query_as::<_, Task>(sqlx::AssertSqlSafe(q));
+                for task_id in task_ids {
+                    query = query.bind(task_id);
+                }
+                query.fetch_all(sqlite_pool).await?
+            }
+        };
+        tasks.sort_by_cached_key(|task| task_ids.iter().position(|id| *id == task.task_id));
+        Ok(tasks)
     }
 
     /// Count running container tasks for an organization (for concurrent limit enforcement).
@@ -2484,14 +2644,6 @@ impl Task {
                     param_count += 4;
                 }
 
-                if let Some(statuses) = statuses
-                    && !statuses.is_empty()
-                {
-                    let placeholders = pg_placeholders(param_count, statuses.len());
-                    param_count += statuses.len();
-                    where_clauses.push(format!("ts.name IN ({})", placeholders));
-                }
-
                 if let Some(task_types) = task_types
                     && !task_types.is_empty()
                 {
@@ -2501,14 +2653,46 @@ impl Task {
                 }
 
                 let where_clause = where_clauses.join(" AND ");
+                // Only a search needs the origins to find the page.
+                let searched = if id_search.is_some() {
+                    TASK_ORIGIN_JOIN
+                } else {
+                    ""
+                };
+                // Read the newest matches of each status from its own index
+                // range, then merge. In one scan over all of them, how many
+                // tasks have a status is a guess across environments, and a
+                // wrong one reads the whole environment.
+                let by_status = status_filter("ts.task_status_id", statuses);
+                let page = if let Some(by_status) = &by_status {
+                    format!(
+                        "SELECT newest.* FROM task_status ts CROSS JOIN LATERAL (\
+                         SELECT t.task_id, t.created_at FROM task t {searched} \
+                         WHERE {where_clause} AND t.task_status_id = ts.task_status_id \
+                         ORDER BY t.created_at DESC, t.task_id DESC LIMIT ${}) newest \
+                         WHERE {by_status} \
+                         ORDER BY newest.created_at DESC, newest.task_id DESC \
+                         LIMIT ${} OFFSET ${}",
+                        param_count + 2,
+                        param_count,
+                        param_count + 1
+                    )
+                } else {
+                    format!(
+                        "SELECT t.task_id, t.created_at FROM task t {searched} \
+                         WHERE {where_clause} \
+                         ORDER BY t.created_at DESC, t.task_id DESC LIMIT ${} OFFSET ${}",
+                        param_count,
+                        param_count + 1
+                    )
+                };
+                // Whole rows and their origins are read for the page alone, not for
+                // every row before it.
                 let query = format!(
-                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} FROM task t \
+                    "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_PG} FROM ({page}) page \
+                     JOIN task t ON t.task_id = page.task_id \
                      JOIN task_status ts ON t.task_status_id = ts.task_status_id \
-                     {TASK_ORIGIN_JOIN} \
-                     WHERE {} ORDER BY t.created_at DESC LIMIT ${} OFFSET ${}",
-                    where_clause,
-                    param_count,
-                    param_count + 1
+                     {TASK_ORIGIN_JOIN} ORDER BY page.created_at DESC, page.task_id DESC"
                 );
 
                 let mut q =
@@ -2543,11 +2727,6 @@ impl Task {
                     q = q.bind(search.text_pattern());
                 }
 
-                if let Some(statuses) = statuses {
-                    for s in statuses {
-                        q = q.bind(*s);
-                    }
-                }
                 if let Some(task_types) = task_types {
                     for tt in task_types {
                         q = q.bind(*tt);
@@ -2555,6 +2734,9 @@ impl Task {
                 }
 
                 q = q.bind(limit).bind(offset);
+                if by_status.is_some() {
+                    q = q.bind(limit.saturating_add(offset));
+                }
                 let tasks = q.fetch_all(pg_pool).await?;
                 Ok(tasks)
             }
@@ -2613,15 +2795,7 @@ impl Task {
                     ]);
                 }
 
-                if let Some(statuses) = statuses
-                    && !statuses.is_empty()
-                {
-                    let placeholders = sqlite_placeholders(statuses.len());
-                    where_clauses.push(format!("ts.name IN ({})", placeholders));
-                    for s in statuses {
-                        binds.push(s.to_string());
-                    }
-                }
+                where_clauses.extend(status_filter("t.task_status_id", statuses));
 
                 if let Some(task_types) = task_types
                     && !task_types.is_empty()
@@ -2638,7 +2812,7 @@ impl Task {
                     "SELECT t.*, ts.name as status, {TASK_ORIGIN_FN_SQLITE} FROM task t \
                      JOIN task_status ts ON t.task_status_id = ts.task_status_id \
                      {TASK_ORIGIN_JOIN} \
-                     WHERE {} ORDER BY t.created_at DESC LIMIT ? OFFSET ?",
+                     WHERE {} ORDER BY t.created_at DESC, t.rowid LIMIT ? OFFSET ?",
                     where_clause
                 );
 
@@ -2711,13 +2885,7 @@ impl Task {
                     param_count += 4;
                 }
 
-                if let Some(statuses) = statuses
-                    && !statuses.is_empty()
-                {
-                    let placeholders = pg_placeholders(param_count, statuses.len());
-                    param_count += statuses.len();
-                    where_clauses.push(format!("ts.name IN ({})", placeholders));
-                }
+                where_clauses.extend(status_filter("t.task_status_id", statuses));
 
                 if let Some(task_types) = task_types
                     && !task_types.is_empty()
@@ -2734,7 +2902,6 @@ impl Task {
                 };
                 let query = format!(
                     "SELECT COUNT(*)::bigint FROM task t \
-                     JOIN task_status ts ON t.task_status_id = ts.task_status_id \
                      {origin_join} \
                      WHERE {}",
                     where_clause
@@ -2772,11 +2939,6 @@ impl Task {
                     q = q.bind(search.text_pattern());
                 }
 
-                if let Some(statuses) = statuses {
-                    for s in statuses {
-                        q = q.bind(*s);
-                    }
-                }
                 if let Some(task_types) = task_types {
                     for tt in task_types {
                         q = q.bind(*tt);
@@ -2841,15 +3003,7 @@ impl Task {
                     ]);
                 }
 
-                if let Some(statuses) = statuses
-                    && !statuses.is_empty()
-                {
-                    let placeholders = sqlite_placeholders(statuses.len());
-                    where_clauses.push(format!("ts.name IN ({})", placeholders));
-                    for s in statuses {
-                        binds.push(s.to_string());
-                    }
-                }
+                where_clauses.extend(status_filter("t.task_status_id", statuses));
 
                 if let Some(task_types) = task_types
                     && !task_types.is_empty()
@@ -2869,7 +3023,6 @@ impl Task {
                 };
                 let query = format!(
                     "SELECT COUNT(*) FROM task t \
-                     JOIN task_status ts ON t.task_status_id = ts.task_status_id \
                      {origin_join} \
                      WHERE {}",
                     where_clause
@@ -4481,6 +4634,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tasks.len(), 2);
+    }
+
+    /// A stream subscription's poll reads `get_versions_by_stream`, and the
+    /// rows it needs by ID, in place of `get_by_stream`.
+    #[tokio::test]
+    async fn stream_task_versions_and_rows_by_id_match_the_streams_tasks() {
+        let db = crate::db::test_db().await;
+        let (env_id, stream_id, build_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for i in 0..5 {
+            let task_id = Uuid::now_v7();
+            Task::insert(
+                &db,
+                &task_id,
+                &env_id,
+                &stream_id,
+                &build_id,
+                None,
+                "::app/fn",
+                Some(&serde_json::json!({"text": "héllo 💥"})),
+                None,
+                "code",
+                60_000,
+                None,
+            )
+            .await
+            .unwrap();
+            if i % 2 == 0 {
+                assert!(Task::mark_running(&db, &task_id).await.unwrap());
+            }
+        }
+
+        for limit in [0, 1, 3, 100] {
+            let tasks = Task::get_by_stream(&db, &stream_id, &env_id, Some(limit))
+                .await
+                .unwrap();
+            assert_eq!(tasks.len() as i64, limit.min(5));
+            let versions = Task::get_versions_by_stream(&db, &stream_id, &env_id, limit)
+                .await
+                .unwrap();
+            let expected: Vec<StreamTaskVersion> = tasks
+                .iter()
+                .map(|task| StreamTaskVersion {
+                    task_id: task.task_id,
+                    version: TaskVersion::from(task),
+                })
+                .collect();
+            assert_eq!(versions, expected);
+            let mut ids = vec![Uuid::now_v7()];
+            ids.extend(versions.iter().map(|task| task.task_id));
+            let mut by_id = Task::get_by_ids(&db, &ids).await.unwrap();
+            assert_eq!(format!("{by_id:?}"), format!("{tasks:?}"));
+            ids.reverse();
+            by_id.reverse();
+            let reversed = Task::get_by_ids(&db, &ids).await.unwrap();
+            assert_eq!(format!("{reversed:?}"), format!("{by_id:?}"));
+        }
+        assert!(Task::get_by_ids(&db, &[]).await.unwrap().is_empty());
+        for (stream_id, env_id) in [(stream_id, Uuid::now_v7()), (Uuid::now_v7(), env_id)] {
+            let versions = Task::get_versions_by_stream(&db, &stream_id, &env_id, 100).await;
+            assert!(versions.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

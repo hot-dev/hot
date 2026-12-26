@@ -29,9 +29,10 @@ pub trait EmbeddingProvider: Send + Sync {
 #[cfg(feature = "local-embeddings")]
 pub mod local {
     use super::*;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, LazyLock, Mutex, OnceLock};
     use tokio::sync::OnceCell;
 
     /// Dedicated CPU thread pool for local (FastEmbed/ONNX) embedding work.
@@ -111,10 +112,44 @@ pub mod local {
         EXECUTOR.get_or_init(EmbedExecutor::new)
     }
 
+    /// Run `work` on an embedding thread, with the model to itself. The process
+    /// shares the model, so a call that panicked must not fail the ones after it.
+    async fn run_with_model<M, T>(
+        model: Arc<Mutex<M>>,
+        work: impl FnOnce(&mut M) -> T + Send + 'static,
+    ) -> Result<T, String>
+    where
+        M: Send + 'static,
+        T: Send + 'static,
+    {
+        embed_executor()
+            .run(move || {
+                let mut model = model.lock().unwrap_or_else(|e| e.into_inner());
+                work(&mut model)
+            })
+            .await
+    }
+
+    type SharedModel = Arc<OnceCell<Arc<Mutex<fastembed::TextEmbedding>>>>;
+
+    /// The process's one copy of a model, loaded by whichever provider first
+    /// needs it. Loading reads hundreds of megabytes, and callers such as the
+    /// app's store search make a provider per request.
+    fn shared_model(model_name: &str, cache_dir: &str) -> SharedModel {
+        static MODELS: LazyLock<Mutex<HashMap<(String, String), SharedModel>>> =
+            LazyLock::new(Mutex::default);
+        MODELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((model_name.to_string(), cache_dir.to_string()))
+            .or_default()
+            .clone()
+    }
+
     pub struct LocalEmbeddingProvider {
         model_name: String,
         cache_dir: PathBuf,
-        model: OnceCell<Arc<Mutex<fastembed::TextEmbedding>>>,
+        model: SharedModel,
     }
 
     impl LocalEmbeddingProvider {
@@ -122,7 +157,7 @@ pub mod local {
             Self {
                 model_name: model_name.to_string(),
                 cache_dir: PathBuf::from(cache_dir),
-                model: OnceCell::new(),
+                model: shared_model(model_name, cache_dir),
             }
         }
 
@@ -177,37 +212,29 @@ pub mod local {
         async fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
             let model = self.get_model().await?;
             let text = text.to_string();
-            embed_executor()
-                .run(move || {
-                    let mut model = model
-                        .lock()
-                        .map_err(|e| format!("Embedding model lock poisoned: {e}"))?;
-                    let results = model
-                        .embed(vec![text], None)
-                        .map_err(|e| format!("Embedding failed: {e}"))?;
-                    results
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "No embedding returned".to_string())
-                })
-                .await
-                .map_err(|e| format!("Embedding task failed: {e}"))?
+            run_with_model(model, move |model| {
+                let results = model
+                    .embed(vec![text], None)
+                    .map_err(|e| format!("Embedding failed: {e}"))?;
+                results
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "No embedding returned".to_string())
+            })
+            .await
+            .map_err(|e| format!("Embedding task failed: {e}"))?
         }
 
         async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
             let model = self.get_model().await?;
             let texts: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
-            embed_executor()
-                .run(move || {
-                    let mut model = model
-                        .lock()
-                        .map_err(|e| format!("Embedding model lock poisoned: {e}"))?;
-                    model
-                        .embed(texts, None)
-                        .map_err(|e| format!("Batch embedding failed: {e}"))
-                })
-                .await
-                .map_err(|e| format!("Batch embedding task failed: {e}"))?
+            run_with_model(model, move |model| {
+                model
+                    .embed(texts, None)
+                    .map_err(|e| format!("Batch embedding failed: {e}"))
+            })
+            .await
+            .map_err(|e| format!("Batch embedding task failed: {e}"))?
         }
 
         fn dimensions(&self) -> u32 {
@@ -236,7 +263,6 @@ pub mod local {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::LazyLock;
 
         const TEST_MODEL_NAME: &str = "bge-small-en-v1.5";
         const TEST_MODEL_DIMENSIONS: usize = 384;
@@ -263,6 +289,29 @@ pub mod local {
                 embedding.iter().all(|value| value.is_finite()),
                 "embedding contained a non-finite value"
             );
+        }
+
+        #[test]
+        fn providers_of_one_model_share_its_loaded_copy() {
+            let provider = |model, dir| LocalEmbeddingProvider::new(model, dir).model;
+            let first = provider("bge-small-en-v1.5", "shared-model-test");
+            let again = provider("bge-small-en-v1.5", "shared-model-test");
+            assert!(Arc::ptr_eq(&first, &again));
+            let other_model = provider("bge-base-en-v1.5", "shared-model-test");
+            assert!(!Arc::ptr_eq(&first, &other_model));
+            let other_dir = provider("bge-small-en-v1.5", "shared-model-test-2");
+            assert!(!Arc::ptr_eq(&first, &other_dir));
+        }
+
+        #[tokio::test]
+        async fn a_panicked_embedding_does_not_fail_the_next_one() {
+            let model = Arc::new(Mutex::new(1));
+            let panicked =
+                run_with_model(model.clone(), |_: &mut i32| -> i32 { panic!("bad input") }).await;
+            assert!(panicked.is_err());
+            assert!(model.is_poisoned());
+            let next = run_with_model(model, |model| *model + 1).await;
+            assert_eq!(next, Ok(2));
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -214,6 +214,20 @@ pub struct Syntax {
     parent: Vec<Option<usize>>,
     /// Template strings, re-lexed inside each `${...}`.
     interpolations: Vec<Syntax>,
+    /// For each of `interpolations`, the token of its template string.
+    templates: Vec<usize>,
+    /// The `where` clauses, in source order.
+    clauses: Vec<Clause>,
+}
+
+/// A `where` clause.
+struct Clause {
+    /// Its `where` token.
+    token: usize,
+    /// The token after it.
+    end: usize,
+    /// The last offset in this clause or any before it.
+    reach: usize,
 }
 
 impl Syntax {
@@ -238,16 +252,27 @@ impl Syntax {
             partner,
             parent,
             interpolations: Vec::new(),
+            templates: Vec::new(),
+            clauses: Vec::new(),
         };
+        let mut reach = 0;
+        for token in 0..syntax.toks.len() {
+            if syntax.is_where(token) {
+                let end = syntax.where_end(token);
+                reach = reach.max(syntax.toks[end - 1].end);
+                syntax.clauses.push(Clause { token, end, reach });
+            }
+        }
         // An interpolation is lexed the same way, so a template inside one
         // has its own interpolations.
         let mut chars: Option<Vec<char>> = None;
-        for tok in &syntax.toks {
+        for (i, tok) in syntax.toks.iter().enumerate() {
             if matches!(tok.kind, TokenType::TemplateString(_)) {
                 let chars = chars.get_or_insert_with(|| text.chars().collect());
                 for (start, end) in interpolation_spans(chars, tok.start - base, tok.end - base) {
                     let code: String = chars[start..end].iter().collect();
                     syntax.interpolations.push(Self::lex(&code, base + start));
+                    syntax.templates.push(i);
                 }
             }
         }
@@ -857,12 +882,15 @@ impl Syntax {
 
     /// The `where` clause that contains `offset`: its `where` token.
     fn where_token_at(&self, offset: usize) -> Option<usize> {
-        (0..self.toks.len()).rev().find(|&w| {
-            self.is_where(w) && self.toks[w].start <= offset && {
-                let end = self.where_end(w);
-                end > 0 && offset <= self.toks[end - 1].end
-            }
-        })
+        let started = self
+            .clauses
+            .partition_point(|clause| self.toks[clause.token].start <= offset);
+        self.clauses[..started]
+            .iter()
+            .rev()
+            .take_while(|clause| offset <= clause.reach)
+            .find(|clause| offset <= self.toks[clause.end - 1].end)
+            .map(|clause| clause.token)
     }
 
     /// The char span of the `where` clause that contains `offset`.
@@ -881,14 +909,10 @@ impl Syntax {
     pub fn where_clauses(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for scope in self.all_scopes() {
-            for w in 0..scope.toks.len() {
-                if scope.is_where(w) {
-                    let end = scope.where_end(w);
-                    if end > w {
-                        out.push((scope.toks[w].start, scope.toks[end - 1].end));
-                    }
-                }
-            }
+            out.extend(scope.clauses.iter().map(|clause| {
+                let last = &scope.toks[clause.end - 1];
+                (scope.toks[clause.token].start, last.end)
+            }));
         }
         out
     }
@@ -1051,16 +1075,8 @@ impl Syntax {
             }
         }
         // A template in a precondition: its `%` is the precondition's.
-        for inner in &self.interpolations {
-            let Some(first) = inner.toks.first() else {
-                continue;
-            };
-            let template = self.toks.iter().position(|t| {
-                matches!(t.kind, TokenType::TemplateString(_))
-                    && t.start <= first.start
-                    && first.start <= t.end
-            });
-            let parameters = template.and_then(|t| self.subject_parameters(chars, t, inherited));
+        for (inner, &template) in self.interpolations.iter().zip(&self.templates) {
+            let parameters = self.subject_parameters(chars, template, inherited);
             inner.collect_arg_refs(chars, parameters.as_deref(), out);
         }
     }
@@ -2481,5 +2497,41 @@ mod tests {
             .filter_map(|path| path.name)
             .collect();
         assert!(names.contains(&"inner".to_string()) && names.contains(&"outer".to_string()));
+    }
+
+    /// The clause found for an offset, and the template found for an
+    /// interpolation, are those a scan of every token finds, while the
+    /// document is being typed.
+    #[test]
+    fn clauses_and_templates_are_found_as_a_scan_finds_them() {
+        fn check(scope: &Syntax, text: &str, end: usize) {
+            for offset in 0..=end {
+                let scanned = (0..scope.toks.len()).rev().find(|&w| {
+                    scope.is_where(w)
+                        && scope.toks[w].start <= offset
+                        && offset <= scope.toks[scope.where_end(w) - 1].end
+                });
+                assert_eq!(scope.where_token_at(offset), scanned, "{offset} of {text}");
+            }
+            for (inner, &template) in scope.interpolations.iter().zip(&scope.templates) {
+                let first = inner.toks.first().expect("a token").start;
+                let scanned = scope.toks.iter().position(|t| {
+                    matches!(t.kind, TokenType::TemplateString(_))
+                        && t.start <= first
+                        && first <= t.end
+                });
+                assert_eq!(Some(template), scanned, "{first} of {text}");
+                check(inner, text, end);
+            }
+        }
+        let text = "f fn (a: Int where p(%, (x) { x where q }), b: Str)\n  where and(gt(%.a, 0), eq(`${%.a}${%.b} é`, %.b))\n  where (y) { y } where r(%)\n  : Int where s(%) {\n  t: Int a where u(%, `v ${w(`${%} ${}`) where z} `)\n  {a: 1 where, b: `${c}${d`}\n}\nwhere where\n";
+        let chars: Vec<char> = text.chars().collect();
+        for from in [0, 9, 24, 60] {
+            for to in from..=chars.len() {
+                let text: String = chars[from..to].iter().collect();
+                check(&Syntax::new(&text), &text, to - from + 1);
+            }
+        }
+        assert!(Syntax::new(text).clauses.len() > 4);
     }
 }

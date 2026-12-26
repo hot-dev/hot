@@ -16,9 +16,9 @@ use futures::stream::Stream;
 use hot::db::{
     DatabasePool,
     api_key::ApiKey,
-    run::{Run, RunType},
-    stream::{Stream as DbStream, StreamError, StreamSummary},
-    task::{Task, TaskVersion},
+    run::{Run, RunError, RunHead, RunType},
+    stream::{Stream as DbStream, StreamError},
+    task::{Task, TaskError, TaskVersion},
 };
 use hot::permission::actions;
 use hot::stream::{
@@ -35,7 +35,7 @@ use uuid::Uuid;
 use hot::blob::BlobStore;
 
 use super::{
-    blob_store_from_ext, get_and_verify_project, publish_event_internal, rehydrate_payload_json,
+    blob_store_from_ext, get_and_verify_project, publish_event_internal, rehydrate_payloads,
 };
 use crate::ApiStateData;
 use crate::access_log::OptionalAccessId;
@@ -64,7 +64,7 @@ fn stream_lookup_error(e: StreamError) -> (StatusCode, Json<ApiErrorResponse>) {
 }
 
 enum StreamLookup {
-    Found(Box<StreamSummary>),
+    Found,
     Missing,
     WrongEnv,
 }
@@ -74,26 +74,21 @@ async fn lookup_stream_for_env(
     stream_id: &Uuid,
     env_id: Uuid,
 ) -> Result<StreamLookup, (StatusCode, Json<ApiErrorResponse>)> {
-    let stream = match StreamSummary::get_stream(db, stream_id).await {
-        Ok(stream) => stream,
-        Err(StreamError::NotFound) => return Ok(StreamLookup::Missing),
-        Err(e) => return Err(stream_lookup_error(e)),
-    };
-
-    if stream.env_id != env_id {
-        return Ok(StreamLookup::WrongEnv);
+    match DbStream::get_env_id(db, *stream_id).await {
+        Ok(Some(owner)) if owner == env_id => Ok(StreamLookup::Found),
+        Ok(Some(_)) => Ok(StreamLookup::WrongEnv),
+        Ok(None) => Ok(StreamLookup::Missing),
+        Err(e) => Err(stream_lookup_error(e)),
     }
-
-    Ok(StreamLookup::Found(Box::new(stream)))
 }
 
-async fn get_stream_for_env(
+async fn require_stream_in_env(
     db: &hot::db::DatabasePool,
     stream_id: &Uuid,
     env_id: Uuid,
-) -> Result<StreamSummary, (StatusCode, Json<ApiErrorResponse>)> {
+) -> Result<(), (StatusCode, Json<ApiErrorResponse>)> {
     match lookup_stream_for_env(db, stream_id, env_id).await? {
-        StreamLookup::Found(stream) => Ok(*stream),
+        StreamLookup::Found => Ok(()),
         StreamLookup::Missing | StreamLookup::WrongEnv => Err(stream_not_found()),
     }
 }
@@ -193,7 +188,7 @@ pub async fn subscribe_to_stream(
     let env_id = auth.env_id();
 
     // Verify the stream exists and belongs to this environment
-    let _stream = get_stream_for_env(&db, &stream_id, env_id).await?;
+    require_stream_in_env(&db, &stream_id, env_id).await?;
 
     let resource = format!("stream:{}", stream_id);
     super::require_permission(
@@ -361,6 +356,9 @@ const RUN_LOOKUP_DELAY: Duration = Duration::from_millis(50);
 /// this long. The worker publishes a run's end after its `stream:data`, so
 /// the pushed end delivers it after them; the poll covers a lost push.
 const POLLED_RUN_END_GRACE: Duration = Duration::from_secs(2);
+/// How many of a stream's newest runs, and of its newest tasks, a subscription
+/// looks at.
+const POLL_LIMIT: i64 = 100;
 
 /// How a run ended, as its SSE event names it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -457,12 +455,15 @@ impl StreamSubscription {
         }
     }
 
-    /// This stream's run `run_id`, trying `attempts` times.
+    /// This stream's run `run_id` as it is sent, trying `attempts` times.
     async fn load_run(&self, run_id: Uuid, attempts: u32) -> Option<Run> {
         for attempt in 1..=attempts {
-            if let Ok(run) = Run::get_run(&self.db, &run_id).await {
-                return (run.env_id == self.env_id && run.stream_id == self.stream_id)
-                    .then_some(run);
+            if let Ok(mut run) = Run::get_run(&self.db, &run_id).await {
+                if run.env_id != self.env_id || run.stream_id != self.stream_id {
+                    return None;
+                }
+                self.restore_results(std::slice::from_mut(&mut run)).await;
+                return Some(run);
             }
             if attempt < attempts {
                 tokio::time::sleep(RUN_LOOKUP_DELAY).await;
@@ -471,19 +472,31 @@ impl StreamSubscription {
         None
     }
 
+    /// Read the spilled results of `runs` that are sent. Only once for each run
+    /// read from the database, which can be sent twice: a restored value may
+    /// hold what looks like another spilled one.
+    async fn restore_results(&self, runs: &mut [Run]) {
+        let results = runs
+            .iter_mut()
+            .filter(|run| self.passes_filter(run))
+            .filter_map(|run| run.result.as_mut())
+            .collect();
+        rehydrate_payloads(&self.db, self.blob_store.as_ref(), self.env_id, results).await;
+    }
+
     fn passes_filter(&self, run: &Run) -> bool {
         self.project_filter
             .is_none_or(|project_id| run.project_id == Some(project_id))
     }
 
     /// `retry` is the run's scheduled retry (see `scheduled_retry`).
-    async fn run_event(
+    fn run_event(
         &self,
         event_type: &'static str,
         run: &Run,
         retry: Option<Option<Uuid>>,
     ) -> Option<SseEvent> {
-        let mut run = run_to_response(&self.db, self.blob_store.as_ref(), run).await;
+        let mut run = run_to_response(run);
         if retry.is_some() {
             run.status = "pending_retry".to_string();
         }
@@ -501,11 +514,16 @@ impl StreamSubscription {
             .map(|json| SseEvent::default().event(event_type).data(json))
     }
 
-    async fn announce(&mut self, run: &Run, out: &mut Vec<SseEvent>) {
+    async fn announce(
+        &mut self,
+        run: &Run,
+        recent: &mut Option<Vec<RunHead>>,
+        out: &mut Vec<SseEvent>,
+    ) {
         if self.started.contains(&run.run_id) {
             return;
         }
-        let retry = self.scheduled_retry(run).await;
+        let retry = self.scheduled_retry(run, recent).await;
         self.announce_with(run, retry, out).await;
     }
 
@@ -523,7 +541,7 @@ impl StreamSubscription {
             self.held_data.remove(&run.run_id);
             return;
         }
-        if let Some(event) = self.run_event("run:start", run, retry).await {
+        if let Some(event) = self.run_event("run:start", run, retry) {
             tracing::debug!("SSE: run:start for {}", run.run_id);
             out.push(event);
         }
@@ -556,16 +574,22 @@ impl StreamSubscription {
             .any(|held| held.since.elapsed() < HELD_DATA_GRACE)
     }
 
-    async fn end(&mut self, run: &Run, end: RunEnd, out: &mut Vec<SseEvent>) {
+    async fn end(
+        &mut self,
+        run: &Run,
+        end: RunEnd,
+        recent: &mut Option<Vec<RunHead>>,
+        out: &mut Vec<SseEvent>,
+    ) {
         // A retried attempt is never a success, whatever reported its end.
-        let retry = self.scheduled_retry(run).await;
+        let retry = self.scheduled_retry(run, recent).await;
         let end = if retry.is_some() { RunEnd::Fail } else { end };
         self.announce_with(run, retry, out).await;
         self.polled_ends.remove(&run.run_id);
         if !self.ended.insert(run.run_id) || !self.passes_filter(run) {
             return;
         }
-        if let Some(event) = self.run_event(end.event_type(), run, retry).await {
+        if let Some(event) = self.run_event(end.event_type(), run, retry) {
             tracing::debug!("SSE: {} for {}", end.event_type(), run.run_id);
             out.push(event);
         }
@@ -582,7 +606,15 @@ impl StreamSubscription {
     /// is itself a retry (retries share their origin's run type; runs of
     /// events another run sent need not). A task retries through new task
     /// rows instead, so a task's run only ever keeps the attempt it ran as.
-    async fn scheduled_retry(&self, run: &Run) -> Option<Option<Uuid>> {
+    ///
+    /// `recent` holds the stream's newest runs once something needed them.
+    /// Share it only between rows read before the first call with it: a retry
+    /// starts after its attempt is stored, so a later row's may be missing.
+    async fn scheduled_retry(
+        &self,
+        run: &Run,
+        recent: &mut Option<Vec<RunHead>>,
+    ) -> Option<Option<Uuid>> {
         if run.status == "pending_retry" {
             return Some(None);
         }
@@ -601,24 +633,36 @@ impl StreamSubscription {
         if recorded.is_some() {
             return Some(recorded);
         }
-        if let Ok(runs) =
-            Run::get_runs_by_stream(&self.db, &self.stream_id, &self.env_id, Some(100), Some(0))
+        if recent.is_none() {
+            *recent = Run::get_heads_by_stream(&self.db, &self.stream_id, &self.env_id, POLL_LIMIT)
                 .await
-            && let Some(retry) = runs.iter().find(|retry| {
-                retry.origin_run_id == Some(run.run_id)
-                    && retry.run_type_id == run.run_type_id
-                    && retry.retry_attempt >= run.retry_attempt
-            })
-        {
+                .ok();
+        }
+        let recent = recent.as_deref().unwrap_or_default();
+        if let Some(retry) = recent.iter().find(|retry| {
+            retry.origin_run_id == Some(run.run_id)
+                && retry.run_type_id == run.run_type_id
+                && retry.retry_attempt >= run.retry_attempt
+        }) {
             return Some(Some(retry.run_id));
         }
         let ran_as = match run.origin_run_id {
             None => 0,
-            Some(origin_id) => match Run::get_run(&self.db, &origin_id).await {
-                Ok(origin) if origin.run_type_id == run.run_type_id => origin.retry_attempt,
-                Ok(_) => 0,
-                Err(_) => return None,
-            },
+            Some(origin_id) => {
+                let recent = recent.iter().find(|origin| origin.run_id == origin_id);
+                let (run_type_id, attempt) = match recent {
+                    Some(origin) => (origin.run_type_id, origin.retry_attempt),
+                    None => match Run::get_run(&self.db, &origin_id).await {
+                        Ok(origin) => (origin.run_type_id, origin.retry_attempt),
+                        Err(_) => return None,
+                    },
+                };
+                if run_type_id == run.run_type_id {
+                    attempt
+                } else {
+                    0
+                }
+            }
         };
         (run.retry_attempt > ran_as).then_some(None)
     }
@@ -633,7 +677,7 @@ impl StreamSubscription {
                     && !self.started.contains(&run_id)
                     && let Some(run) = self.load_run(run_id, RUN_LOOKUP_ATTEMPTS).await
                 {
-                    self.announce(&run, out).await;
+                    self.announce(&run, &mut None, out).await;
                 }
                 return;
             }
@@ -663,7 +707,7 @@ impl StreamSubscription {
                     && let Some(run) = self.load_run(run_id, 1).await
                 {
                     self.unknown.remove(&run_id);
-                    self.announce(&run, out).await;
+                    self.announce(&run, &mut None, out).await;
                 }
                 // With a project filter, a run's data follows its `run:start`:
                 // a rejected run's is dropped, and a run with no row yet has
@@ -699,40 +743,85 @@ impl StreamSubscription {
             return;
         }
         if let Some(run) = self.load_run(run_id, RUN_LOOKUP_ATTEMPTS).await {
-            self.end(&run, end, out).await;
+            self.end(&run, end, &mut None, out).await;
         }
+    }
+
+    /// Whether the poll reports the end of a run that stopped at `stop_time`
+    /// now. The first look at the end of a run starts its grace period.
+    fn end_is_due(
+        &mut self,
+        run_id: Uuid,
+        stop_time: Option<chrono::DateTime<chrono::Utc>>,
+        pushing: bool,
+    ) -> bool {
+        if stop_time.is_none() || self.ended.contains(&run_id) {
+            return false;
+        }
+        if !pushing {
+            return true;
+        }
+        let seen = *self.polled_ends.entry(run_id).or_insert_with(Instant::now);
+        seen.elapsed() >= POLLED_RUN_END_GRACE
+    }
+
+    /// The runs the poll has something to report about, newest first. Most
+    /// polls find none, so this reads the full rows, with their results, of
+    /// only those.
+    async fn due_runs(&mut self, pushing: bool) -> Result<Vec<Run>, RunError> {
+        let (db, stream_id, env_id) = (Arc::clone(&self.db), self.stream_id, self.env_id);
+        if self.started.is_empty() {
+            // Every run is new, so checking which ones are due saves nothing.
+            return Run::get_runs_by_stream(&db, &stream_id, &env_id, Some(POLL_LIMIT), Some(0))
+                .await;
+        }
+        let mut heads = Run::get_heads_by_stream(&db, &stream_id, &env_id, POLL_LIMIT).await?;
+        heads.retain(|head| {
+            let due = self.end_is_due(head.run_id, head.stop_time, pushing);
+            due || !self.started.contains(&head.run_id)
+        });
+        if heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let run_ids: Vec<Uuid> = heads.iter().map(|head| head.run_id).collect();
+        Run::get_runs_by_ids(&db, &run_ids).await
+    }
+
+    /// The tasks that changed since the last poll, newest first.
+    async fn changed_tasks(&self) -> Result<Vec<Task>, TaskError> {
+        let mut tasks =
+            Task::get_versions_by_stream(&self.db, &self.stream_id, &self.env_id, POLL_LIMIT)
+                .await?;
+        tasks.retain(|task| self.task_versions.get(&task.task_id) != Some(&task.version));
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let task_ids: Vec<Uuid> = tasks.iter().map(|task| task.task_id).collect();
+        Task::get_by_ids(&self.db, &task_ids).await
     }
 
     /// The DB poll: announce and end the stream's runs, and send changed
     /// task snapshots. `pushing` says pub/sub is delivering.
     async fn poll(&mut self, pushing: bool, out: &mut Vec<SseEvent>) {
-        match Run::get_runs_by_stream(&self.db, &self.stream_id, &self.env_id, Some(100), Some(0))
-            .await
-        {
-            Ok(runs) => {
+        match self.due_runs(pushing).await {
+            Ok(mut runs) => {
+                // For the whole page: one at a time takes several queries.
+                self.restore_results(&mut runs).await;
+                let mut recent = None;
                 // Newest first from the query; report them in start order.
                 for run in runs.iter().rev() {
-                    self.announce(run, out).await;
-                    if run.stop_time.is_none() || self.ended.contains(&run.run_id) {
-                        continue;
+                    self.announce(run, &mut recent, out).await;
+                    if self.end_is_due(run.run_id, run.stop_time, pushing) {
+                        let end = RunEnd::from_status(&run.status);
+                        self.end(run, end, &mut recent, out).await;
                     }
-                    if pushing {
-                        let seen = *self
-                            .polled_ends
-                            .entry(run.run_id)
-                            .or_insert_with(Instant::now);
-                        if seen.elapsed() < POLLED_RUN_END_GRACE {
-                            continue;
-                        }
-                    }
-                    self.end(run, RunEnd::from_status(&run.status), out).await;
                 }
             }
             Err(e) => {
                 tracing::error!("Error polling runs for stream {}: {}", self.stream_id, e);
             }
         }
-        match Task::get_by_stream(&self.db, &self.stream_id, &self.env_id, Some(100)).await {
+        match self.changed_tasks().await {
             Ok(tasks) => {
                 for task in tasks {
                     let version = TaskVersion::from(&task);
@@ -853,14 +942,9 @@ fn subscription_events(
     }
 }
 
-/// Helper to convert a Run database record to RunResponse, rehydrating any
-/// spilled BlobRefs in the run result before it goes out over SSE.
-async fn run_to_response(
-    db: &hot::db::DatabasePool,
-    blob_store: Option<&Arc<BlobStore>>,
-    run: &Run,
-) -> RunResponse {
-    let result = rehydrate_payload_json(db, blob_store, run.env_id, run.result.clone()).await;
+/// Helper to convert a Run database record to RunResponse. Its spilled result
+/// is read before, by `StreamSubscription::restore_results`.
+fn run_to_response(run: &Run) -> RunResponse {
     RunResponse {
         run_id: run.run_id,
         env_id: run.env_id,
@@ -872,7 +956,7 @@ async fn run_to_response(
         stop_time: run.stop_time,
         origin_run_id: run.origin_run_id,
         event_id: run.event_id,
-        result,
+        result: run.result.clone(),
         project_id: run.project_id,
         project_name: run.project_name.clone(),
         retry_attempt: run.retry_attempt,
@@ -989,7 +1073,7 @@ pub async fn subscribe_with_event(
     let mut position = last_event_id(&headers);
     if names_stream || position.is_some() {
         match lookup_stream_for_env(&db, &stream_id, env_id).await? {
-            StreamLookup::Found(_) => {}
+            StreamLookup::Found => {}
             StreamLookup::Missing => {
                 // If the stream doesn't exist yet, that's OK - we'll create it below.
                 // The client can't have missed anything on it.
@@ -1201,5 +1285,513 @@ mod tests {
             subscription.hold_data(Uuid::now_v7(), SseEvent::default());
         }
         assert_eq!(subscription.held_data.len(), MAX_HELD_DATA_RUNS);
+    }
+
+    #[tokio::test]
+    async fn stream_lookup_tells_a_missing_stream_from_another_environments() {
+        let db = hot::db::test_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let lookup = async |stream_id, env_id| {
+            lookup_stream_for_env(&db, &stream_id, env_id)
+                .await
+                .unwrap()
+        };
+        let other = Uuid::now_v7();
+        assert!(matches!(
+            lookup(data.stream_id, data.env_id).await,
+            StreamLookup::Found
+        ));
+        assert!(matches!(
+            lookup(data.stream_id, other).await,
+            StreamLookup::WrongEnv
+        ));
+        assert!(matches!(
+            lookup(other, data.env_id).await,
+            StreamLookup::Missing
+        ));
+    }
+
+    /// A stream whose runs and tasks the polls below read.
+    struct PolledStream {
+        db: Arc<DatabasePool>,
+        data: hot::db::TestData,
+        start: chrono::DateTime<chrono::Utc>,
+        runs: Vec<Uuid>,
+        tasks: Vec<Uuid>,
+    }
+
+    impl PolledStream {
+        async fn new() -> Self {
+            let db = hot::db::test_db().await;
+            let data = hot::db::insert_test_data(&db).await.unwrap();
+            Self {
+                db: Arc::new(db),
+                runs: vec![data.run_id],
+                data,
+                start: chrono::Utc::now(),
+                tasks: Vec::new(),
+            }
+        }
+
+        fn sqlite(&self) -> &sqlx::SqlitePool {
+            let DatabasePool::Sqlite(pool) = self.db.as_ref() else {
+                unreachable!()
+            };
+            pool
+        }
+
+        fn subscription(&self, project_filter: Option<Uuid>) -> StreamSubscription {
+            let data = &self.data;
+            StreamSubscription::new(
+                Arc::clone(&self.db),
+                None,
+                data.env_id,
+                data.stream_id,
+                project_filter,
+            )
+        }
+
+        async fn start_run(&mut self, run_type: RunType, origin: Option<Uuid>, attempt: i16) {
+            let run_id = Uuid::now_v7();
+            Run::insert_run(
+                &self.db,
+                &run_id,
+                &self.data.env_id,
+                &self.data.stream_id,
+                Some(&self.data.build_id),
+                run_type.as_id(),
+                origin.as_ref(),
+                &self.data.user_id,
+                Some(self.start + chrono::Duration::seconds(self.runs.len() as i64)),
+                None,
+            )
+            .await
+            .unwrap();
+            self.runs.push(run_id);
+            self.write_run(run_id, 1, attempt, false).await;
+        }
+
+        async fn write_run(&self, run_id: Uuid, status_id: i16, attempt: i16, stopped: bool) {
+            sqlx::query(
+                "UPDATE run SET status_id = ?, retry_attempt = ?, stop_time = ?, result = ? \
+                 WHERE run_id = ?",
+            )
+            .bind(status_id)
+            .bind(attempt)
+            .bind(stopped.then(chrono::Utc::now))
+            .bind(stopped.then(|| serde_json::json!({"reply": "héllo 💥\n", "run": run_id})))
+            .bind(run_id)
+            .execute(self.sqlite())
+            .await
+            .unwrap();
+        }
+
+        async fn start_task(&mut self) {
+            let task_id = Uuid::now_v7();
+            Task::insert(
+                &self.db,
+                &task_id,
+                &self.data.env_id,
+                &self.data.stream_id,
+                &self.data.build_id,
+                None,
+                "::app/work",
+                Some(&serde_json::json!({"n": self.tasks.len()})),
+                None,
+                "code",
+                60_000,
+                None,
+            )
+            .await
+            .unwrap();
+            self.tasks.push(task_id);
+        }
+    }
+
+    /// The poll as it was: every row of the stream's newest runs and tasks
+    /// read in full, and the runs read again for each failed attempt.
+    async fn poll_every_row(
+        subscription: &mut StreamSubscription,
+        pushing: bool,
+        out: &mut Vec<SseEvent>,
+    ) {
+        async fn scheduled_retry(s: &StreamSubscription, run: &Run) -> Option<Option<Uuid>> {
+            if run.status == "pending_retry" {
+                return Some(None);
+            }
+            if run.status != "failed"
+                || run.retry_attempt == 0
+                || run.run_type_id == RunType::Task.as_id()
+            {
+                return None;
+            }
+            let runs = Run::get_runs_by_stream(&s.db, &s.stream_id, &s.env_id, Some(100), Some(0))
+                .await
+                .unwrap();
+            if let Some(retry) = runs.iter().find(|retry| {
+                retry.origin_run_id == Some(run.run_id)
+                    && retry.run_type_id == run.run_type_id
+                    && retry.retry_attempt >= run.retry_attempt
+            }) {
+                return Some(Some(retry.run_id));
+            }
+            let ran_as = match run.origin_run_id {
+                None => 0,
+                Some(origin_id) => match Run::get_run(&s.db, &origin_id).await {
+                    Ok(origin) if origin.run_type_id == run.run_type_id => origin.retry_attempt,
+                    Ok(_) => 0,
+                    Err(_) => return None,
+                },
+            };
+            (run.retry_attempt > ran_as).then_some(None)
+        }
+
+        let s = subscription;
+        let mut runs = Run::get_runs_by_stream(&s.db, &s.stream_id, &s.env_id, Some(100), Some(0))
+            .await
+            .unwrap();
+        for run in &mut runs {
+            s.restore_results(std::slice::from_mut(run)).await;
+        }
+        for run in runs.iter().rev() {
+            if !s.started.contains(&run.run_id) {
+                let retry = scheduled_retry(s, run).await;
+                s.announce_with(run, retry, out).await;
+            }
+            if run.stop_time.is_none() || s.ended.contains(&run.run_id) {
+                continue;
+            }
+            if pushing {
+                let seen = *s.polled_ends.entry(run.run_id).or_insert_with(Instant::now);
+                if seen.elapsed() < POLLED_RUN_END_GRACE {
+                    continue;
+                }
+            }
+            let retry = scheduled_retry(s, run).await;
+            let end = match retry {
+                Some(_) => RunEnd::Fail,
+                None => RunEnd::from_status(&run.status),
+            };
+            s.polled_ends.remove(&run.run_id);
+            if s.ended.insert(run.run_id)
+                && s.passes_filter(run)
+                && let Some(event) = s.run_event(end.event_type(), run, retry)
+            {
+                out.push(event);
+            }
+        }
+        let tasks = Task::get_by_stream(&s.db, &s.stream_id, &s.env_id, Some(100))
+            .await
+            .unwrap();
+        for task in tasks {
+            let version = TaskVersion::from(&task);
+            if s.task_versions.insert(task.task_id, version.clone()) != Some(version) {
+                out.extend(task_update_sse(&s.db, None, &task).await);
+            }
+        }
+    }
+
+    /// Runs and tasks of every kind start, change and end, and each poll says
+    /// what reading every row in full would have it say, byte for byte.
+    #[tokio::test]
+    async fn a_poll_reports_what_reading_every_row_would() {
+        for seed in 0..6u64 {
+            let mut stream = PolledStream::new().await;
+            let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut pick = |n: usize| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random % n as u64) as usize
+            };
+            let pushing = seed % 2 == 1;
+            let filter = match seed / 2 {
+                0 => None,
+                1 => Some(stream.data.project_id),
+                _ => Some(Uuid::now_v7()),
+            };
+            let mut light = stream.subscription(filter);
+            let mut full = stream.subscription(filter);
+            let mut events = 0;
+            for round in 0..14 {
+                // The first round finds nothing new, and the sixth more runs
+                // than a poll looks at.
+                let changes = match round {
+                    0 => 0,
+                    5 => 260,
+                    _ => pick(9),
+                };
+                for _ in 0..changes {
+                    let run_id = stream.runs[pick(stream.runs.len())];
+                    match pick(9) {
+                        0..=2 => stream.start_run(RunType::Event, None, 0).await,
+                        3 => stream.start_run(RunType::Event, Some(run_id), 1).await,
+                        4 => stream.start_run(RunType::Task, Some(run_id), 1).await,
+                        5 => stream.start_task().await,
+                        6 if !stream.tasks.is_empty() => {
+                            let task_id = stream.tasks[pick(stream.tasks.len())];
+                            if pick(2) == 0 {
+                                Task::mark_running(&stream.db, &task_id).await.unwrap();
+                            } else {
+                                let status = hot::db::task::TaskStatus::Completed;
+                                let result = serde_json::json!({"answer": 42});
+                                Task::complete(
+                                    &stream.db,
+                                    &task_id,
+                                    &status,
+                                    Some(&result),
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .unwrap();
+                            }
+                        }
+                        // Succeeded, failed, cancelled or waiting for a retry,
+                        // or running again after a redelivery.
+                        _ => {
+                            let status_id = 1 + pick(5) as i16;
+                            let attempt = pick(3) as i16;
+                            stream
+                                .write_run(run_id, status_id, attempt, status_id != 1)
+                                .await;
+                        }
+                    }
+                }
+                // Twice: when an end is first seen, and after its grace period.
+                for _ in 0..2 {
+                    let (mut got, mut want) = (Vec::new(), Vec::new());
+                    light.poll(pushing, &mut got).await;
+                    poll_every_row(&mut full, pushing, &mut want).await;
+                    assert_eq!(
+                        format!("{got:#?}"),
+                        format!("{want:#?}"),
+                        "seed {seed}, round {round}"
+                    );
+                    events += got.len();
+                    for subscription in [&mut light, &mut full] {
+                        for seen in subscription.polled_ends.values_mut() {
+                            *seen = seen.checked_sub(POLLED_RUN_END_GRACE).unwrap();
+                        }
+                    }
+                }
+            }
+            // The last filter names another project, so only tasks remain.
+            let least = if seed < 4 { 100 } else { 5 };
+            assert!(events > least, "{events} events");
+        }
+    }
+
+    /// A poll reads the full rows, with their results, of only the runs and
+    /// tasks it reports. Reading any other row here fails.
+    #[tokio::test]
+    async fn a_poll_reads_no_row_it_has_nothing_to_say_about() {
+        let mut stream = PolledStream::new().await;
+        for _ in 0..3 {
+            stream.start_run(RunType::Event, None, 0).await;
+            stream.start_task().await;
+        }
+        stream.write_run(stream.runs[1], 2, 0, true).await;
+        let mut subscription = stream.subscription(None);
+        let mut out = Vec::new();
+        subscription.poll(false, &mut out).await;
+        assert_eq!(out.len(), 4 + 1 + 3);
+
+        for unreadable in [
+            "UPDATE run SET result = 'not JSON'",
+            "UPDATE task SET args = 'not JSON'",
+        ] {
+            sqlx::query(unreadable)
+                .execute(stream.sqlite())
+                .await
+                .unwrap();
+        }
+        let db = &stream.db;
+        let (stream_id, env_id) = (stream.data.stream_id, stream.data.env_id);
+        assert!(
+            Run::get_runs_by_stream(db, &stream_id, &env_id, Some(100), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            Task::get_by_stream(db, &stream_id, &env_id, Some(100))
+                .await
+                .is_err()
+        );
+        out.clear();
+        subscription.poll(false, &mut out).await;
+        assert!(out.is_empty());
+
+        stream.start_run(RunType::Event, None, 0).await;
+        stream.write_run(stream.runs[2], 3, 0, true).await;
+        stream.start_task().await;
+        subscription.poll(false, &mut out).await;
+        let sent = format!("{out:?}");
+        assert_eq!(out.len(), 3, "{sent}");
+        for id in [stream.runs[4], stream.runs[2], stream.tasks[3]] {
+            assert!(sent.contains(&id.to_string()), "{sent}");
+        }
+    }
+
+    fn blob_store(stream: &PolledStream, dir: &std::path::Path) -> Arc<BlobStore> {
+        let storage = hot::file_storage::LocalFileStorage::new(dir.to_path_buf());
+        let config = hot::blob::BlobConfig {
+            mode: hot::blob::BlobMode::Service,
+            spill_threshold_bytes: 1024,
+            ..Default::default()
+        };
+        Arc::new(BlobStore::new(
+            Arc::clone(&stream.db),
+            Arc::new(storage),
+            config,
+        ))
+    }
+
+    fn blob_scope(stream: &PolledStream) -> hot::blob::BlobScope {
+        hot::blob::BlobScope {
+            org_id: stream.data.org_id,
+            env_id: Some(stream.data.env_id),
+            run_id: None,
+        }
+    }
+
+    /// Spilled results are read together, and each run is sent its own.
+    #[tokio::test]
+    async fn a_poll_restores_every_spilled_result() {
+        let mut stream = PolledStream::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = blob_store(&stream, dir.path());
+        let scope = blob_scope(&stream);
+        let texts = ["a", "b", "c", "d"].map(|text| text.repeat(2000));
+        for text in &texts {
+            stream.start_run(RunType::Event, None, 0).await;
+            let run_id = *stream.runs.last().unwrap();
+            stream.write_run(run_id, 2, 0, true).await;
+            let spilled = store
+                .spill_large_val(
+                    hot::val!({"text": (text.clone())}),
+                    scope,
+                    hot::blob::SpillSource::RunResult,
+                    Some(text),
+                )
+                .await
+                .unwrap();
+            let spilled = serde_json::to_value(&spilled).unwrap();
+            assert!(hot::blob::json_contains_blob_ref(&spilled));
+            sqlx::query("UPDATE run SET result = ? WHERE run_id = ?")
+                .bind(spilled)
+                .bind(run_id)
+                .execute(stream.sqlite())
+                .await
+                .unwrap();
+        }
+        // One result can't be read. It is sent as it is stored.
+        sqlx::query("UPDATE blob_ref SET active = 0 WHERE source_id = ?")
+            .bind(&texts[2])
+            .execute(stream.sqlite())
+            .await
+            .unwrap();
+
+        let (mut light, mut full) = (stream.subscription(None), stream.subscription(None));
+        light.blob_store = Some(Arc::clone(&store));
+        full.blob_store = Some(store);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        light.poll(false, &mut got).await;
+        poll_every_row(&mut full, false, &mut want).await;
+        let got = format!("{got:#?}");
+        assert_eq!(got, format!("{want:#?}"));
+        for (i, text) in texts.iter().enumerate() {
+            assert_eq!(got.contains(text), i != 2, "result {i}");
+        }
+    }
+
+    /// A program can return a value that looks like a reference to a blob.
+    /// Restoring its spilled result once gives that value back, and restoring it
+    /// again would replace the reference.
+    #[tokio::test]
+    async fn a_spilled_result_is_restored_once() {
+        let mut stream = PolledStream::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = blob_store(&stream, dir.path());
+        let scope = blob_scope(&stream);
+        let source = hot::blob::SpillSource::RunResult;
+        // The reference itself holds a preview of the value's start.
+        let value = format!("\"{}another value\"", "x".repeat(4096));
+        let other = store
+            .spill_whole_json(&value, scope, source, None)
+            .await
+            .unwrap();
+        let id = hot::blob::BlobRefVal::from_val(&other).unwrap().unwrap().id;
+        let id = id.to_string();
+        let returned = serde_json::json!({"copy": serde_json::to_value(&other).unwrap()});
+        assert!(hot::blob::json_contains_blob_ref(&returned));
+
+        stream.start_run(RunType::Event, None, 0).await;
+        let run_id = stream.runs[1];
+        stream.write_run(run_id, 2, 0, true).await;
+        let spilled = store
+            .spill_whole_json(&returned.to_string(), scope, source, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE run SET result = ? WHERE run_id = ?")
+            .bind(serde_json::to_value(&spilled).unwrap())
+            .bind(run_id)
+            .execute(stream.sqlite())
+            .await
+            .unwrap();
+        let run = Run::get_run(&stream.db, &run_id).await.unwrap();
+
+        let ended = PubSubEvent::RunStop {
+            run_id,
+            env_id: run.env_id,
+            stream_id: run.stream_id,
+            event_id: None,
+            result: None,
+        };
+        for pushed in [false, true] {
+            let mut subscription = stream.subscription(None);
+            subscription.blob_store = Some(Arc::clone(&store));
+            // The stream's first run has nothing to restore.
+            subscription.started.insert(stream.runs[0]);
+            subscription.ended.insert(stream.runs[0]);
+            let mut out = Vec::new();
+            if pushed {
+                subscription.pushed(ended.clone(), &mut out).await;
+            } else {
+                subscription.poll(false, &mut out).await;
+            }
+            let sent = format!("{out:?}");
+            assert_eq!(out.len(), 2, "{sent}");
+            assert_eq!(sent.matches(&id).count(), 2, "{sent}");
+            assert!(!sent.contains("another value"), "{sent}");
+        }
+    }
+
+    /// Finding the retries of a poll's failed attempts takes one read of the
+    /// stream's runs, not one for each attempt.
+    #[tokio::test]
+    async fn the_failed_attempts_of_one_poll_share_a_read() {
+        let mut stream = PolledStream::new().await;
+        for _ in 0..2 {
+            stream.start_run(RunType::Event, None, 0).await;
+        }
+        let failed = [stream.runs[1], stream.runs[2]];
+        for run_id in failed {
+            stream.write_run(run_id, 3, 1, true).await;
+        }
+        stream.start_run(RunType::Event, Some(failed[0]), 1).await;
+        let rows = Run::get_runs_by_ids(&stream.db, &failed).await.unwrap();
+        let subscription = stream.subscription(None);
+        let mut recent = None;
+        let retry = subscription.scheduled_retry(&rows[0], &mut recent).await;
+        assert_eq!(retry, Some(Some(stream.runs[3])));
+        assert_eq!(recent.as_ref().map(Vec::len), Some(4));
+
+        // Another read would find this retry.
+        stream.start_run(RunType::Event, Some(failed[1]), 1).await;
+        let retry = subscription.scheduled_retry(&rows[1], &mut recent).await;
+        assert_eq!(retry, Some(None));
+        let retry = subscription.scheduled_retry(&rows[1], &mut None).await;
+        assert_eq!(retry, Some(Some(stream.runs[4])));
     }
 }

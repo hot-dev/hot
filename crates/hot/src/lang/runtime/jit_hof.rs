@@ -151,8 +151,6 @@ pub struct LoweredLambda {
     /// `Other`/`Int`). Used only as a hint; evaluation dispatches on the runtime
     /// value.
     pub result_type: ExprType,
-    /// Whether `code` starts with parameter checks, which `expr` doesn't show.
-    pub guarded: bool,
 }
 
 impl LoweredLambda {
@@ -163,14 +161,13 @@ impl LoweredLambda {
             expr,
             code,
             result_type,
-            guarded: false,
         }
     }
 
     /// Check parameters before the body: a value outside its mask de-opts, so
-    /// the interpreter converts it or reports the failure.
+    /// the interpreter converts it or reports the failure. The checks start
+    /// `code`, and `expr` doesn't show them.
     fn with_param_guards(mut self, guards: Vec<(usize, u32)>) -> Self {
-        self.guarded = !guards.is_empty();
         let body = std::mem::take(&mut self.code);
         self.code = guards
             .into_iter()
@@ -1578,10 +1575,23 @@ pub enum FusedRun {
     Deopt,
 }
 
+/// A text a string-building `reduce` appends for each element.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum StringAppendPlan {
-    Program(Vec<MicroOp>),
-    Template(Vec<Vec<MicroOp>>),
+enum StringAppend {
+    /// An argument of `concat`.
+    Argument(Vec<MicroOp>),
+    /// A part of a template.
+    Part(Vec<MicroOp>),
+}
+
+/// A `reduce` that only appends to a string accumulator.
+struct StringReduce {
+    out: String,
+    /// The parameter checks of the lambda, in a program that ends in `true`,
+    /// or empty for none. Appending reads the body's expression, which
+    /// doesn't show them.
+    guards: Vec<MicroOp>,
+    appends: Vec<StringAppend>,
 }
 
 /// Run a fused pipeline in a single pass over `source`. Pure: reads `source`,
@@ -1713,8 +1723,8 @@ where
 
         match terminal.stage {
             HofStage::Reduce => {
-                if let Some((out, append_plan)) = &mut string_reduce {
-                    if !push_string_append(out, append_plan, &regs, &mut stack) {
+                if let Some(reduce) = &mut string_reduce {
+                    if !push_string_appends(reduce, &regs, &mut stack) {
                         return FusedRun::Deopt;
                     }
                 } else {
@@ -1756,7 +1766,7 @@ where
     let [accumulator, _] = regs;
     let result = match terminal.stage {
         HofStage::Reduce => match string_reduce {
-            Some((out, _)) => Val::from(out),
+            Some(reduce) => Val::from(reduce.out),
             None => accumulator.into_val(),
         },
         HofStage::Length => Val::Int(count),
@@ -1767,69 +1777,91 @@ where
     FusedRun::Produced(result)
 }
 
-fn string_reduce_builder(terminal: &FusedStage) -> Option<(String, StringAppendPlan)> {
-    // String building reads the body's expression, without the guards in `code`.
-    if terminal.stage != HofStage::Reduce || terminal.lambda.guarded {
+fn string_reduce_builder(terminal: &FusedStage) -> Option<StringReduce> {
+    if terminal.stage != HofStage::Reduce {
         return None;
     }
 
-    let seed = match terminal.initial.as_ref()? {
+    let out = match terminal.initial.as_ref()? {
         Val::Str(s) => s.to_string(),
         _ => return None,
     };
 
-    let PureExpr::Op {
-        op: PureOp::Concat,
-        args,
-        ..
-    } = &terminal.lambda.expr
-    else {
+    let mut appends = Vec::new();
+    if !appends_to_accumulator(&terminal.lambda.expr, &mut appends) {
         return None;
-    };
-
-    match args.as_slice() {
-        [PureExpr::Param(0), append_expr] if !expr_uses_param(append_expr, 0) => {
-            let append = match append_expr {
-                PureExpr::Template(parts) => {
-                    StringAppendPlan::Template(parts.iter().map(flatten_program).collect())
-                }
-                _ => StringAppendPlan::Program(flatten_program(append_expr)),
-            };
-            Some((seed, append))
-        }
-        _ => None,
     }
+
+    let mut guards: Vec<MicroOp> = terminal
+        .lambda
+        .code
+        .iter()
+        .take_while(|op| matches!(op, MicroOp::GuardParam { .. }))
+        .cloned()
+        .collect();
+    if !guards.is_empty() {
+        guards.push(MicroOp::PushBool(true));
+    }
+    Some(StringReduce {
+        out,
+        guards,
+        appends,
+    })
 }
 
-fn push_string_append(
-    out: &mut String,
-    append: &StringAppendPlan,
+/// Whether `expr` is the accumulator with texts appended, which go to
+/// `appends` in order: `concat(acc, x)`, a template that starts with
+/// `${acc}`, or either with such an expression where the accumulator stands.
+fn appends_to_accumulator(expr: &PureExpr, appends: &mut Vec<StringAppend>) -> bool {
+    let (operands, concat) = match expr {
+        PureExpr::Op {
+            op: PureOp::Concat,
+            args,
+            ..
+        } => (args, true),
+        PureExpr::Template(parts) => (parts, false),
+        _ => return false,
+    };
+    let Some((first, rest)) = operands.split_first() else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.iter().any(|operand| expr_uses_param(operand, 0))
+        || !(matches!(first, PureExpr::Param(0)) || appends_to_accumulator(first, appends))
+    {
+        return false;
+    }
+    for operand in rest {
+        match operand {
+            PureExpr::Template(parts) if concat => {
+                appends.extend(parts.iter().map(flatten_program).map(StringAppend::Part));
+            }
+            _ if concat => appends.push(StringAppend::Argument(flatten_program(operand))),
+            _ => appends.push(StringAppend::Part(flatten_program(operand))),
+        }
+    }
+    true
+}
+
+fn push_string_appends(
+    reduce: &mut StringReduce,
     args: &[PureValue],
     stack: &mut Vec<PureValue>,
 ) -> bool {
-    match append {
-        StringAppendPlan::Program(code) => match run_program(code, args, stack) {
-            Some(v) if !value_is_result(v) => push_concat_part(out, v),
-            _ => false,
-        },
-        StringAppendPlan::Template(parts) => {
-            let max_bytes = crate::lang::runtime::limits::max_string_bytes();
-            for code in parts {
-                match run_program(code, args, stack) {
-                    Some(v) if !value_is_result(v) => {
-                        if matches!(v, PureValue::Other(Val::Map(_))) {
-                            return false;
-                        }
-                        if !push_template_part(out, v, max_bytes) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            true
-        }
+    if !reduce.guards.is_empty() && run_program(&reduce.guards, args, stack).is_none() {
+        return false;
     }
+    let max_bytes = crate::lang::runtime::limits::max_string_bytes();
+    let out = &mut reduce.out;
+    reduce.appends.iter().all(|append| {
+        let (StringAppend::Argument(code) | StringAppend::Part(code)) = append;
+        match run_program(code, args, stack) {
+            Some(v) if value_is_result(v) => false,
+            Some(v) if matches!(append, StringAppend::Argument(_)) => push_concat_part(out, v),
+            Some(PureValue::Other(Val::Map(_))) | None => false,
+            Some(v) => push_template_part(out, v, max_bytes),
+        }
+    })
 }
 
 fn push_concat_part(out: &mut String, value: &PureValue) -> bool {
@@ -3103,6 +3135,76 @@ f fn (items: Vec<Str>): Str {
             run_pipeline(plan, &source),
             FusedRun::Produced(Val::from("a!b!c!"))
         );
+    }
+
+    /// The one pipeline of `f fn (items: Vec): Str { items |> reduce(<reducer>, "") }`.
+    fn string_reduce_plan(reducer: &str) -> PipelinePlan {
+        let prog = compile(&format!(
+            "::t ns\nf fn (items: Vec): Str {{\n    items |> reduce({reducer}, \"\")\n}}\n"
+        ));
+        let func = prog
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with("/f"))
+            .expect("fn f");
+        detect_pipelines(&func.instructions, &prog, Some(func))
+            .pop()
+            .unwrap_or_else(|| panic!("no pipeline for {reducer}"))
+    }
+
+    /// However a reducer writes its appends, the text grows in one buffer.
+    #[test]
+    fn string_building_reducers_append_to_one_buffer() {
+        let source = Val::vec(vec![Val::from("a"), Val::from(""), Val::from("☕")]);
+        for (reducer, expected) in [
+            ("(acc, x) { `${acc}${x}` }", "a☕"),
+            ("(acc, x) { `${acc}${x}, ` }", "a, , ☕, "),
+            (r#"(acc, x) { concat(concat(acc, x), ", ") }"#, "a, , ☕, "),
+            (
+                "(acc, x) { concat(concat(acc, `<${x}>`), x) }",
+                "<a>a<><☕>☕",
+            ),
+            ("(acc, x) { `${concat(acc, x)};` }", "a;;☕;"),
+            ("(acc: Str, x: Str) { concat(acc, `${x};`) }", "a;;☕;"),
+        ] {
+            let plan = string_reduce_plan(reducer);
+            assert!(
+                string_reduce_builder(plan.stages.last().expect("terminal")).is_some(),
+                "{reducer}"
+            );
+            assert_eq!(
+                run_pipeline(&plan, &source),
+                FusedRun::Produced(Val::from(expected)),
+                "{reducer}"
+            );
+        }
+
+        // Its parameters are checked for each element all the same.
+        let plan = string_reduce_plan("(acc: Str, x: Str) { `${acc}${x}` }");
+        let mixed = Val::vec(vec![Val::from("a"), Val::Int(1)]);
+        assert_eq!(run_pipeline(&plan, &mixed), FusedRun::Deopt);
+    }
+
+    #[test]
+    fn a_reducer_that_does_more_than_append_is_evaluated() {
+        let source = Val::vec(vec![Val::from("a"), Val::from("b")]);
+        for (reducer, expected) in [
+            ("(acc, x) { concat(x, acc) }", "ba"),
+            ("(acc, x) { `${x}${acc}` }", "ba"),
+            ("(acc, x) { concat(concat(acc, x), acc) }", "aba"),
+            ("(acc, x) { `${acc}${x}${acc}` }", "aba"),
+        ] {
+            let plan = string_reduce_plan(reducer);
+            assert!(
+                string_reduce_builder(plan.stages.last().expect("terminal")).is_none(),
+                "{reducer}"
+            );
+            assert_eq!(
+                run_pipeline(&plan, &source),
+                FusedRun::Produced(Val::from(expected)),
+                "{reducer}"
+            );
+        }
     }
 
     #[test]

@@ -1,10 +1,11 @@
 use ahash::AHashMap;
 use chrono::Utc;
+use futures::{StreamExt, stream};
 use hot::data::msg::Message;
 use hot::data::serialization::Serialization;
 use hot::db::{
-    DatabasePool, DatabaseScope, MaintenanceOperation, Schedule, ScheduleLog, SchedulePolicy,
-    SchedulerState,
+    BootstrapOperation, DatabasePool, DatabaseScope, DueSchedule, MaintenanceOperation,
+    RecurringSchedule, Schedule, ScheduleLog, SchedulePolicy, SchedulerState,
 };
 use hot::env::is_local_dev;
 use hot::lang::event::{
@@ -75,6 +76,16 @@ struct ScheduledJobInfo {
     pub ns: String,
     pub var: String,
     pub build_id: Uuid,
+}
+
+impl ScheduledJobInfo {
+    /// Whether `schedule` changed since this job was made from it.
+    fn outdated(&self, schedule: &Schedule) -> bool {
+        self.cron != schedule.cron
+            || self.ns != schedule.ns
+            || self.var != schedule.var
+            || self.build_id != schedule.build_id
+    }
 }
 
 pub const DEFAULT_QUEUE_TYPE: QueueType = QueueType::Sqlite;
@@ -295,10 +306,10 @@ async fn admitted_environment_db(
     db: &DatabasePool,
     env_id: Uuid,
 ) -> Result<(DatabasePool, Uuid), Box<dyn std::error::Error + Send + Sync>> {
-    if !hot::db::Org::is_environment_admitted(db, &env_id).await? {
-        return Err("environment is suspended; scheduled work remains pending".into());
-    }
-    let env = hot::db::Env::get_env_uncached(db, &env_id).await?;
+    let env = hot::db::Org::resolve_admitted_env(db, &env_id, BootstrapOperation::Membership)
+        .await?
+        .filter(|env| env.admitted)
+        .ok_or("environment is suspended; scheduled work remains pending")?;
     Ok((
         db.with_scope(DatabaseScope::Environment {
             org_id: env.org_id,
@@ -306,6 +317,42 @@ async fn admitted_environment_db(
         }),
         env.org_id,
     ))
+}
+
+/// How many schedules or retries one pass works on at a time. Half the pool at
+/// most, so that a backlog leaves connections for the scheduler's other loops.
+/// SQLite has one writer, which more at a time would only wait for.
+fn dispatch_concurrency(db: &DatabasePool) -> usize {
+    match db {
+        DatabasePool::Postgres(pool) => (pool.max_connections() as usize / 2).clamp(1, 16),
+        DatabasePool::Sqlite(_) => 1,
+    }
+}
+
+/// How long a stopping scheduler waits for the schedules and retries it is
+/// queueing. Each is a few round trips; past this the database or the queue
+/// hangs, and the next scheduler takes them over. Shorter than the 10 seconds
+/// Docker gives a container to stop.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+
+/// Whether the scheduler is stopping. A pass under way then starts no further
+/// schedule or retry, and ends once those it started are done.
+#[derive(Clone, Debug, Default)]
+struct Stopping(Arc<std::sync::atomic::AtomicBool>);
+
+impl Stopping {
+    fn begin(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn begun(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `items`, until the scheduler stops.
+    fn until_begun<T>(&self, items: Vec<T>) -> impl stream::Stream<Item = T> {
+        stream::iter(items).take_while(move |_| std::future::ready(!self.begun()))
+    }
 }
 
 pub fn get_resolved_conf(conf: Val) -> Val {
@@ -350,6 +397,7 @@ pub async fn run(
         singleton,
         None,
         None,
+        None,
     )
     .await
 }
@@ -385,9 +433,13 @@ pub fn heartbeat_job(
 /// scheduler that stopped dispatching.
 const DISPATCH_LOOP_STALE_AFTER: Duration = Duration::from_secs(90);
 
+/// The dispatch loop that fires the one-time schedules.
+const AT_LOOP: &str = "@at schedule processor";
+
 /// Whether the scheduler is getting work dispatched, for its heartbeat. Its
 /// dispatch loops report each pass they finish, so one that keeps failing, or
-/// has died, goes stale. Every enqueue reports through [`ObservedQueue`]: a
+/// has died, goes stale. A pass over one-time schedules takes all that are due,
+/// so it reports each one it fires. Every enqueue reports through [`ObservedQueue`]: a
 /// queue that refuses writes (Valkey at its memory limit) still answers pings.
 /// In a deployment something enqueues at least every two minutes (the domain
 /// maintenance timers), so one failed enqueue doesn't outlast the next.
@@ -594,6 +646,10 @@ pub fn write_heartbeat(path: &Path) {
 }
 
 /// Local development binds scheduler discovery to its selected profile.
+///
+/// `initial_sync` hears once the first schedule sync is over, whether or not it
+/// succeeded: the next one is a whole interval away. It is dropped without a
+/// message if the scheduler stops before that.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_for_environment(
     queue_type: QueueType,
@@ -609,6 +665,7 @@ pub async fn run_for_environment(
     singleton: bool,
     env_id: Option<Uuid>,
     heartbeat_file: Option<PathBuf>,
+    mut initial_sync: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     debug!("hot.dev: SCHEDULER starting");
     debug!(
@@ -721,6 +778,9 @@ pub async fn run_for_environment(
 
     // Create shutdown signal for background tasks
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let stopping = Stopping::default();
+    // The loops that queue schedules and retries, which shutdown waits for.
+    let mut dispatch_loops = Vec::new();
 
     // Held until shutdown: dropping the guard closes its session and frees the lock.
     let mut singleton_guard = None;
@@ -778,35 +838,44 @@ pub async fn run_for_environment(
         let mut shutdown_rx = shutdown_tx.subscribe();
         let sync_health = Arc::clone(&dispatch_health);
         sync_health.watch_loop("database sync", Duration::from_secs(sync_interval));
+        let sync_stopping = stopping.clone();
+        let sync_options = SyncOptions {
+            backfill_enabled,
+            schedule_policy,
+            env_id,
+        };
 
-        tokio::spawn(async move {
+        dispatch_loops.push(tokio::spawn(async move {
             let mut sync_timer = interval(Duration::from_secs(sync_interval));
 
             loop {
                 tokio::select! {
+                    biased;
+                    _ = shutdown_rx.recv() => {
+                        tracing::debug!("hot.dev: SCHEDULER sync task received shutdown signal");
+                        break;
+                    }
                     _ = sync_timer.tick() => {
                         match sync_with_database(
                             &scheduler_clone,
                             &queue_clone,
                             &running_jobs_clone,
                             &db_clone,
-                            backfill_enabled,
-                            schedule_policy,
-                            env_id,
+                            sync_options,
+                            &sync_stopping,
                         )
                         .await
                         {
                             Ok(_) => sync_health.loop_passed("database sync"),
                             Err(e) => error!("hot.dev: SCHEDULER database sync failed: {}", e),
                         }
-                    }
-                    _ = shutdown_rx.recv() => {
-                        tracing::debug!("hot.dev: SCHEDULER sync task received shutdown signal");
-                        break;
+                        if let Some(initial_sync) = initial_sync.take() {
+                            let _ = initial_sync.try_send(());
+                        }
                     }
                 }
             }
-        });
+        }));
 
         // Start the retry processor task.
         let retry_queue_clone = Arc::clone(&event_queue);
@@ -815,54 +884,78 @@ pub async fn run_for_environment(
         let mut shutdown_rx = shutdown_tx.subscribe();
         let retry_health = Arc::clone(&dispatch_health);
         retry_health.watch_loop("retry processor", Duration::from_secs(retry_interval));
+        let retry_stopping = stopping.clone();
 
-        tokio::spawn(async move {
+        dispatch_loops.push(tokio::spawn(async move {
             let mut retry_timer = interval(Duration::from_secs(retry_interval));
 
             loop {
                 tokio::select! {
-                    _ = retry_timer.tick() => {
-                        if let Some(email_queue) = &retry_email_queue {
-                            recover_pending_emails(&retry_db_clone, email_queue.as_ref()).await;
-                        }
-                        match process_pending_retries(&retry_db_clone, &retry_queue_clone, env_id).await {
-                            Ok(()) => retry_health.loop_passed("retry processor"),
-                            Err(e) => error!("hot.dev: SCHEDULER retry processor failed: {}", e),
-                        }
-                    }
+                    biased;
                     _ = shutdown_rx.recv() => {
                         tracing::debug!("hot.dev: SCHEDULER retry task received shutdown signal");
                         break;
                     }
+                    _ = retry_timer.tick() => {
+                        if let Some(email_queue) = &retry_email_queue {
+                            recover_pending_emails(&retry_db_clone, email_queue.as_ref()).await;
+                        }
+                        match process_pending_retries(
+                            &retry_db_clone,
+                            &retry_queue_clone,
+                            env_id,
+                            &retry_stopping,
+                        )
+                        .await
+                        {
+                            Ok(more) => {
+                                retry_health.loop_passed("retry processor");
+                                if more {
+                                    retry_timer.reset_immediately();
+                                }
+                            }
+                            Err(e) => error!("hot.dev: SCHEDULER retry processor failed: {}", e),
+                        }
+                    }
                 }
             }
-        });
+        }));
 
         // Start the @at schedule processor task.
         let at_queue_clone = Arc::clone(&event_queue);
         let at_db_clone = Arc::clone(&db);
         let mut shutdown_rx = shutdown_tx.subscribe();
         let at_health = Arc::clone(&dispatch_health);
-        at_health.watch_loop("@at schedule processor", Duration::from_secs(at_interval));
+        at_health.watch_loop(AT_LOOP, Duration::from_secs(at_interval));
+        let at_stopping = stopping.clone();
 
-        tokio::spawn(async move {
+        dispatch_loops.push(tokio::spawn(async move {
             let mut at_timer = interval(Duration::from_secs(at_interval));
 
             loop {
                 tokio::select! {
-                    _ = at_timer.tick() => {
-                        match process_due_at_schedules(&at_db_clone, &at_queue_clone, env_id).await {
-                            Ok(()) => at_health.loop_passed("@at schedule processor"),
-                            Err(e) => error!("hot.dev: SCHEDULER @at schedule processor failed: {}", e),
-                        }
-                    }
+                    biased;
                     _ = shutdown_rx.recv() => {
                         tracing::debug!("hot.dev: SCHEDULER @at task received shutdown signal");
                         break;
                     }
+                    _ = at_timer.tick() => {
+                        match process_due_at_schedules(
+                            &at_db_clone,
+                            &at_queue_clone,
+                            env_id,
+                            &at_stopping,
+                            &at_health,
+                        )
+                        .await
+                        {
+                            Ok(()) => at_health.loop_passed(AT_LOOP),
+                            Err(e) => error!("hot.dev: SCHEDULER @at schedule processor failed: {}", e),
+                        }
+                    }
                 }
             }
-        });
+        }));
         // Start the daily maintenance task
         // Enqueues a MaintenanceMessage to hot:event every 24 hours for the worker to process.
         // Tasks include: expired session cleanup, inactive schedule cleanup, etc.
@@ -1090,8 +1183,16 @@ pub async fn run_for_environment(
         _ = lock_lost => true,
     };
     info!("hot.dev: SCHEDULER shutting down gracefully");
+    stopping.begin();
     let _ = shutdown_tx.send(());
     scheduler.shutdown().await?;
+    // Before the singleton lock goes, so a successor starts on what is left.
+    let drained = futures::future::join_all(dispatch_loops);
+    if tokio::time::timeout(SHUTDOWN_DRAIN, drained).await.is_err() {
+        warn!(
+            "hot.dev: SCHEDULER stops while still queueing schedules or retries after {SHUTDOWN_DRAIN:?}; the next scheduler takes them over"
+        );
+    }
     if let Some(task) = guard_task
         && let Ok(Some(guard)) = task.await
     {
@@ -1104,6 +1205,17 @@ pub async fn run_for_environment(
     Ok(())
 }
 
+/// What a sync covers, the same for every sync of a scheduler.
+#[derive(Debug, Clone, Copy)]
+struct SyncOptions {
+    /// Whether to queue executions missed since the last sync.
+    backfill_enabled: bool,
+    /// The installation's limits, which each account's plan adjusts.
+    schedule_policy: SchedulePolicy,
+    /// The one environment to schedule, or every one.
+    env_id: Option<Uuid>,
+}
+
 /// Sync with database to update running scheduled jobs. Returns how many
 /// schedules could not be added or updated.
 async fn sync_with_database(
@@ -1111,10 +1223,14 @@ async fn sync_with_database(
     event_queue: &Arc<dyn Queue<Message>>,
     running_jobs: &Arc<RwLock<AHashMap<Uuid, ScheduledJobInfo>>>,
     db: &Arc<DatabasePool>,
-    backfill_enabled: bool,
-    schedule_policy: SchedulePolicy,
-    env_id: Option<Uuid>,
+    options: SyncOptions,
+    stopping: &Stopping,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    let SyncOptions {
+        backfill_enabled,
+        schedule_policy,
+        env_id,
+    } = options;
     let now = Utc::now();
 
     debug!("hot.dev: SCHEDULER syncing with database");
@@ -1139,24 +1255,46 @@ async fn sync_with_database(
     }
 
     // Get all schedules for deployed builds
-    let mut schedules = Vec::new();
-    let mut offset = 0;
-    loop {
-        let (mut page, raw_rows) =
-            Schedule::get_schedules_page_for_environment(db, Some(1000), Some(offset), env_id)
-                .await?;
-        schedules.append(&mut page);
-        if raw_rows < 1000 {
-            break;
-        }
-        offset += raw_rows as i64;
-    }
+    let schedules = Schedule::get_recurring_schedules_for_environment(db, env_id).await?;
     // A deployment this runtime can't run, made with another major version
     // of Hot, keeps its schedules paused until the project is redeployed.
-    let schedules = without_builds_awaiting_redeploy(db, schedules).await;
+    let schedules = without_builds_awaiting_redeploy(schedules);
+
+    // Queue missed executions BEFORE updating/adding the jobs (only if backfill is enabled)
+    let backfilled_count = if backfill_enabled {
+        backfill_missed_executions(db, event_queue, &schedules, last_sync_time, now, stopping).await
+    } else {
+        debug!("Backfill disabled, skipping missed execution check");
+        0
+    };
+    // The backfill may have stopped part way. Recording this sync would hide
+    // the rest of it from the next scheduler.
+    if stopping.begun() {
+        return Ok(0);
+    }
 
     // Get current running jobs
     let mut jobs_map = running_jobs.write().await;
+
+    // The policy of each account with a job to add or update. Looked up anew by
+    // every sync, so a changed plan applies to the next one.
+    let accounts: ahash::AHashSet<Uuid> = schedules
+        .iter()
+        .filter(|recurring| {
+            jobs_map
+                .get(&recurring.schedule.schedule_id)
+                .is_none_or(|job| job.outdated(&recurring.schedule))
+        })
+        .map(|recurring| recurring.org_id)
+        .collect();
+    let policies: AHashMap<Uuid, SchedulePolicy> = stream::iter(accounts)
+        .map(|org_id| async move {
+            let features = hot::db::Features::resolve_for_org(db, &org_id).await;
+            (org_id, schedule_policy.with_features(&features))
+        })
+        .buffer_unordered(dispatch_concurrency(db))
+        .collect()
+        .await;
 
     // Track which schedules we've seen
     let mut seen_schedule_ids = ahash::AHashSet::new();
@@ -1166,53 +1304,21 @@ async fn sync_with_database(
     let mut updated_count = 0;
     let mut failed_count = 0;
     let mut failed_schedules = Vec::new();
-    let mut backfilled_count = 0;
 
     // Add or update jobs for each schedule
-    for schedule in schedules {
-        // A one-time schedule has no cron job: process_due_at_schedules fires it.
-        if schedule.cron.starts_with(hot::db::AT_SCHEDULE_PREFIX) {
-            continue;
-        }
-
+    for RecurringSchedule {
+        schedule, org_id, ..
+    } in schedules
+    {
         seen_schedule_ids.insert(schedule.schedule_id);
 
-        // Check for missed executions BEFORE updating/adding the job (only if backfill is enabled)
-        if backfill_enabled {
-            match check_and_backfill_missed_executions(
-                db,
-                event_queue,
-                &schedule,
-                last_sync_time,
-                now,
-            )
-            .await
-            {
-                Ok(count) => {
-                    backfilled_count += count;
-                }
-                Err(e) => {
-                    error!(
-                        "hot.dev: SCHEDULER failed to check for missed executions for schedule {} ({}:{}) with cron '{}': {}",
-                        schedule.schedule_id, schedule.ns, schedule.var, schedule.cron, e
-                    );
-                }
-            }
-        } else {
-            debug!(
-                "Backfill disabled, skipping missed execution check for schedule {} ({}:{})",
-                schedule.schedule_id, schedule.ns, schedule.var
-            );
-        }
+        // Every account with a job to add or update has its policy
+        let policy = policies.get(&org_id).copied().unwrap_or(schedule_policy);
 
         // Check if we already have this job running
         if let Some(existing_job) = jobs_map.get(&schedule.schedule_id) {
             // Check if the job needs to be updated (cron, function, or build changed)
-            if existing_job.cron != schedule.cron
-                || existing_job.ns != schedule.ns
-                || existing_job.var != schedule.var
-                || existing_job.build_id != schedule.build_id
-            {
+            if existing_job.outdated(&schedule) {
                 // Log what changed
                 if existing_job.build_id != schedule.build_id {
                     debug!(
@@ -1236,9 +1342,7 @@ async fn sync_with_database(
                 }
 
                 // Try to add the updated job
-                match create_scheduled_job(db, scheduler, event_queue, &schedule, schedule_policy)
-                    .await
-                {
+                match create_scheduled_job(db, scheduler, event_queue, &schedule, policy).await {
                     Ok(job_info) => {
                         jobs_map.insert(schedule.schedule_id, job_info);
                         updated_count += 1;
@@ -1271,8 +1375,7 @@ async fn sync_with_database(
             }
         } else {
             // Try to add new job
-            match create_scheduled_job(db, scheduler, event_queue, &schedule, schedule_policy).await
-            {
+            match create_scheduled_job(db, scheduler, event_queue, &schedule, policy).await {
                 Ok(job_info) => {
                     jobs_map.insert(schedule.schedule_id, job_info);
                     added_count += 1;
@@ -1379,7 +1482,7 @@ async fn create_scheduled_job(
     scheduler: &JobScheduler,
     event_queue: &Arc<dyn Queue<Message>>,
     schedule: &Schedule,
-    base_policy: SchedulePolicy,
+    policy: SchedulePolicy,
 ) -> Result<ScheduledJobInfo, Box<dyn std::error::Error + Send + Sync>> {
     let schedule_id = schedule.schedule_id;
     let cron = schedule.cron.clone();
@@ -1399,28 +1502,6 @@ async fn create_scheduled_job(
         )));
     }
 
-    let policy = match hot::db::Build::get_env_id_for_build(db, &build_id).await {
-        Ok(env_id) => match hot::db::Env::get_env(db, &env_id).await {
-            Ok(env) => {
-                let features = hot::db::Features::resolve_for_org(db, &env.org_id).await;
-                base_policy.with_features(&features)
-            }
-            Err(e) => {
-                warn!(
-                    "hot.dev: SCHEDULER could not resolve env {} for schedule policy: {}",
-                    env_id, e
-                );
-                base_policy
-            }
-        },
-        Err(e) => {
-            warn!(
-                "hot.dev: SCHEDULER could not resolve build {} env for schedule policy: {}",
-                build_id, e
-            );
-            base_policy
-        }
-    };
     if let Err(e) = hot::db::validate_recurring_schedule_interval(&cron, policy.min_interval_secs) {
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -1536,54 +1617,98 @@ async fn schedule_on_deployed_build(
     }
 }
 
-/// Check for missed executions and backfill them
+/// Check every schedule for missed executions and queue them. Returns how many
+/// it queued. One schedule's failure is its own.
+async fn backfill_missed_executions(
+    db: &Arc<DatabasePool>,
+    event_queue: &Arc<dyn Queue<Message>>,
+    schedules: &[RecurringSchedule],
+    last_sync_time: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+    stopping: &Stopping,
+) -> usize {
+    // Guard 1: Require last sync time
+    let Some(last_sync) = last_sync_time else {
+        debug!("No previous sync time, skipping backfill");
+        return 0;
+    };
+    let failed = |schedule: &Schedule, error: &dyn std::fmt::Display| {
+        error!(
+            "hot.dev: SCHEDULER failed to check for missed executions for schedule {} ({}:{}) with cron '{}': {}",
+            schedule.schedule_id, schedule.ns, schedule.var, schedule.cron, error
+        );
+    };
+
+    // Guard 2: Only a schedule that came due since the last sync can have
+    // missed that, whenever it last executed
+    let mut came_due = Vec::new();
+    for RecurringSchedule { schedule, .. } in schedules {
+        match next_execution(&schedule.cron, last_sync) {
+            Ok(Some(next)) if next < now => came_due.push(schedule),
+            Ok(_) => {}
+            Err(e) => failed(schedule, &e),
+        }
+    }
+
+    // Guard 3: Get the last time those executed (from log table)
+    let ids: Vec<Uuid> = came_due.iter().map(|s| s.schedule_id).collect();
+    let last_executions = match ScheduleLog::get_last_execution_times(db, &ids).await {
+        Ok(times) => times,
+        Err(e) => {
+            error!("Failed to get last execution times of schedules from database: {e}");
+            for schedule in came_due {
+                failed(schedule, &e);
+            }
+            return 0;
+        }
+    };
+
+    let checks: Vec<_> = came_due
+        .into_iter()
+        .map(|schedule| {
+            let last_execution_time = last_executions.get(&schedule.schedule_id).copied();
+            async move {
+                check_and_backfill_missed_executions(
+                    db,
+                    event_queue,
+                    schedule,
+                    last_execution_time,
+                    last_sync,
+                    now,
+                    stopping,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    failed(schedule, &e);
+                    0
+                })
+            }
+        })
+        .collect();
+    stopping
+        .until_begun(checks)
+        .buffer_unordered(dispatch_concurrency(db))
+        .fold(0, |total, count| std::future::ready(total + count))
+        .await
+}
+
+/// Check one schedule for missed executions and backfill them
 /// Returns the number of executions that were backfilled
 async fn check_and_backfill_missed_executions(
     db: &Arc<DatabasePool>,
     event_queue: &Arc<dyn Queue<Message>>,
     schedule: &Schedule,
-    last_sync_time: Option<chrono::DateTime<Utc>>,
+    last_execution_time: Option<chrono::DateTime<Utc>>,
+    last_sync: chrono::DateTime<Utc>,
     now: chrono::DateTime<Utc>,
+    stopping: &Stopping,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-    // Guard 1: Require last sync time
-    let last_sync = match last_sync_time {
-        Some(time) => time,
-        None => {
-            debug!(
-                "No previous sync time, skipping backfill for schedule {}",
-                schedule.schedule_id
-            );
-            return Ok(0);
-        }
-    };
-
-    // Guard 2: Get when this schedule was created
-    let schedule_created_at = get_schedule_creation_time(db, schedule)
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to get creation time for schedule {} from database: {}",
-                schedule.schedule_id, e
-            );
-            e
-        })?;
-
-    // Guard 3: Get the last time this schedule executed (from log table)
-    let last_execution_time = ScheduleLog::get_last_execution_time(db, &schedule.schedule_id)
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to get last execution time for schedule {} from database: {}",
-                schedule.schedule_id, e
-            );
-            e
-        })?;
-
     // Guard 4: Grace period for new schedules (don't backfill within 5 minutes of creation)
     // BUT: only apply grace period if the schedule has NEVER executed
     const GRACE_PERIOD_MINUTES: i64 = 5;
     if last_execution_time.is_none()
-        && now - schedule_created_at < chrono::Duration::minutes(GRACE_PERIOD_MINUTES)
+        && now - get_schedule_creation_time(db, schedule).await?
+            < chrono::Duration::minutes(GRACE_PERIOD_MINUTES)
     {
         debug!(
             "Schedule {} within grace period ({} minutes) and has never executed, skipping backfill",
@@ -1622,8 +1747,7 @@ async fn check_and_backfill_missed_executions(
     }
 
     // Calculate missed executions in the valid window
-    let missed_executions =
-        calculate_missed_executions(&schedule.cron, check_window_start, now).await?;
+    let missed_executions = calculate_missed_executions(&schedule.cron, check_window_start, now)?;
 
     if missed_executions.is_empty() {
         return Ok(0);
@@ -1641,6 +1765,9 @@ async fn check_and_backfill_missed_executions(
     );
 
     for missed_time in &missed_executions {
+        if stopping.begun() {
+            break;
+        }
         warn!(
             "Backfilling missed execution for schedule {} ({}:{}) that should have run at {}",
             schedule.schedule_id, schedule.ns, schedule.var, missed_time
@@ -1652,41 +1779,39 @@ async fn check_and_backfill_missed_executions(
     Ok(missed_executions.len())
 }
 
-/// The schedules whose build this runtime can run. A build it can't, or
-/// can't look up now, keeps its schedules as they are.
-async fn without_builds_awaiting_redeploy(
-    db: &Arc<DatabasePool>,
-    schedules: Vec<Schedule>,
-) -> Vec<Schedule> {
+/// The schedules whose build this runtime can run.
+fn without_builds_awaiting_redeploy(schedules: Vec<RecurringSchedule>) -> Vec<RecurringSchedule> {
     static WARNED: std::sync::OnceLock<std::sync::Mutex<ahash::AHashSet<Uuid>>> =
         std::sync::OnceLock::new();
     let mut paused: AHashMap<Uuid, bool> = AHashMap::new();
-    for schedule in &schedules {
-        if paused.contains_key(&schedule.build_id) {
+    for recurring in &schedules {
+        let build_id = recurring.schedule.build_id;
+        if paused.contains_key(&build_id) {
             continue;
         }
-        let reason = match hot::db::Build::get_build(db, &schedule.build_id).await {
-            Ok(build) => build.runtime_version_error_message(),
-            Err(_) => None,
-        };
+        let reason = hot::db::Build::runtime_version_error(
+            recurring.build_type_id,
+            recurring.engine_version.as_deref(),
+            recurring.hot_std_version.as_deref(),
+        );
         if let Some(reason) = &reason {
             let first = WARNED
                 .get_or_init(Default::default)
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(schedule.build_id);
+                .insert(build_id);
             if first {
                 warn!(
                     "hot.dev: SCHEDULER pauses the schedules of build {} until it's redeployed: {}",
-                    schedule.build_id, reason
+                    build_id, reason
                 );
             }
         }
-        paused.insert(schedule.build_id, reason.is_some());
+        paused.insert(build_id, reason.is_some());
     }
     schedules
         .into_iter()
-        .filter(|schedule| !paused.get(&schedule.build_id).copied().unwrap_or(false))
+        .filter(|recurring| !paused[&recurring.schedule.build_id])
         .collect()
 }
 
@@ -1713,8 +1838,19 @@ async fn get_schedule_creation_time(
     Ok(build.created_at)
 }
 
+/// When a schedule first comes due after `start_time`'s second
+fn next_execution(
+    cron_expr: &str,
+    start_time: chrono::DateTime<Utc>,
+) -> Result<Option<chrono::DateTime<Utc>>, Box<dyn std::error::Error + Send + Sync>> {
+    let cron = hot::db::schedule::parse_cron(&convert_to_scheduler_cron(cron_expr)?)?;
+    let start = chrono::DateTime::from_timestamp(start_time.timestamp(), 0)
+        .ok_or("invalid backfill start")?;
+    Ok(cron.find_next_occurrence(&start, false).ok())
+}
+
 /// Calculate which times a schedule should have executed but didn't
-async fn calculate_missed_executions(
+fn calculate_missed_executions(
     cron_expr: &str,
     start_time: chrono::DateTime<Utc>,
     end_time: chrono::DateTime<Utc>,
@@ -1747,6 +1883,14 @@ async fn calculate_missed_executions(
     Ok(missed)
 }
 
+/// Whose event a schedule's execution is: its build's.
+#[derive(Debug, Clone, Copy)]
+struct ScheduleOwner {
+    env_id: Uuid,
+    project_id: Uuid,
+    created_by_user_id: Uuid,
+}
+
 /// Queue a schedule execution and log it
 async fn queue_schedule_execution(
     db: &Arc<DatabasePool>,
@@ -1755,17 +1899,47 @@ async fn queue_schedule_execution(
     scheduled_time: chrono::DateTime<Utc>,
     is_backfill: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    queue_owned_execution(db, event_queue, schedule, None, scheduled_time, is_backfill)
+        .await
+        .map(|_| ())
+}
+
+/// Where queueing a schedule's execution left it.
+#[derive(Debug, PartialEq)]
+enum Execution {
+    /// Queued and logged, which also spends a one-time schedule.
+    Logged,
+    /// An earlier call logged it. A one-time schedule can still be active.
+    LoggedBefore,
+    /// Another call has the enqueue, or died with it: the outbox sweep then
+    /// delivers the event once that call's lease ends. It isn't logged yet.
+    Held,
+}
+
+/// `queue_schedule_execution`, given the owner if the caller has read it.
+async fn queue_owned_execution(
+    db: &Arc<DatabasePool>,
+    event_queue: &Arc<dyn Queue<Message>>,
+    schedule: &Schedule,
+    owner: Option<ScheduleOwner>,
+    scheduled_time: chrono::DateTime<Utc>,
+    is_backfill: bool,
+) -> Result<Execution, Box<dyn std::error::Error + Send + Sync>> {
     let scheduled_time = chrono::DateTime::from_timestamp(scheduled_time.timestamp(), 0)
         .ok_or("invalid scheduled time")?;
     if ScheduleLog::has_execution_in_second(db, &schedule.schedule_id, scheduled_time).await? {
-        return Ok(());
+        return Ok(Execution::LoggedBefore);
     }
     let occurrence = format!("{}:{}", schedule.schedule_id, scheduled_time.timestamp());
     let event_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, occurrence.as_bytes());
     let run_id = Uuid::new_v5(&event_id, b"run");
 
     // Look up the environment ID for this build
-    let env_id = match hot::db::Build::get_env_id_for_build(db, &schedule.build_id).await {
+    let env_id = match owner {
+        Some(owner) => Ok(owner.env_id),
+        None => hot::db::Build::get_env_id_for_build(db, &schedule.build_id).await,
+    };
+    let env_id = match env_id {
         Ok(env_id) => env_id,
         Err(e) => {
             error!(
@@ -1784,15 +1958,25 @@ async fn queue_schedule_execution(
     let db = &Arc::new(scoped_db);
 
     // Get the build details
-    let build = hot::db::Build::get_build(db, &schedule.build_id)
-        .await
-        .map_err(|e| {
-            error!(
-                "Failed to get build {} from database: {}",
-                schedule.build_id, e
-            );
-            e
-        })?;
+    let owner = match owner {
+        Some(owner) => owner,
+        None => {
+            let build = hot::db::Build::get_build(db, &schedule.build_id)
+                .await
+                .map_err(|e| {
+                    error!(
+                        "Failed to get build {} from database: {}",
+                        schedule.build_id, e
+                    );
+                    e
+                })?;
+            ScheduleOwner {
+                env_id,
+                project_id: build.project_id,
+                created_by_user_id: build.created_by_user_id,
+            }
+        }
+    };
 
     // Create a new stream ID for this scheduled event
     let stream_id = Uuid::new_v5(&event_id, b"stream");
@@ -1872,7 +2056,7 @@ async fn queue_schedule_execution(
         event_data,
         event_time: scheduled_time, // Use the scheduled time, not now
         // Target project from build for routing tie-breaker
-        target_project_id: Some(build.project_id),
+        target_project_id: Some(owner.project_id),
         target_project_name: None, // Will be resolved by worker if needed
     };
 
@@ -1918,13 +2102,14 @@ async fn queue_schedule_execution(
         "hot:schedule",
         &stored_event_data,
         event_time,
-        &build.created_by_user_id,
+        &owner.created_by_user_id,
         None,
         &payload,
     )
     .await?;
+    // The message to enqueue, unless the event is enqueued already
     let message = if inserted {
-        candidate
+        Some(candidate)
     } else {
         use hot::db::event::EnqueueClaim;
         match hot::db::event::Event::claim_enqueue(
@@ -1935,39 +2120,31 @@ async fn queue_schedule_execution(
         )
         .await?
         {
-            EnqueueClaim::Settled => {
-                ScheduleLog::insert(
-                    db,
-                    &schedule.schedule_id,
-                    Some(&event_id),
-                    scheduled_time,
-                    is_backfill,
-                )
-                .await?;
-                return Ok(());
-            }
-            EnqueueClaim::Held => return Ok(()),
+            EnqueueClaim::Settled => None,
+            EnqueueClaim::Held => return Ok(Execution::Held),
             EnqueueClaim::Claimed => {
                 let payload = hot::db::event::Event::enqueue_payload(db, &event_id)
                     .await?
                     .ok_or("Missing schedule enqueue packet")?;
-                serde_json::from_value(payload)?
+                Some(serde_json::from_value(payload)?)
             }
         }
     };
-    if let Err(error) = event_queue.enqueue(message).await {
+    if let Some(message) = message
+        && let Err(error) = event_queue.enqueue(message).await
+    {
         let _ = hot::db::event::Event::release_enqueue(db, &event_id, Utc::now()).await;
         return Err(error);
     }
-    hot::db::event::Event::finish_enqueue(db, &event_id).await?;
 
-    // Log the execution
-    ScheduleLog::insert(
+    // Settle the enqueue, log the execution and spend a one-time schedule
+    ScheduleLog::record_execution(
         db,
         &schedule.schedule_id,
-        Some(&event_id),
+        &event_id,
         scheduled_time,
         is_backfill,
+        schedule.cron.starts_with(hot::db::AT_SCHEDULE_PREFIX),
     )
     .await
     .map_err(|e| {
@@ -1990,7 +2167,7 @@ async fn queue_schedule_execution(
         );
     }
 
-    Ok(())
+    Ok(Execution::Logged)
 }
 
 /// Format a duration in a human-readable way
@@ -2046,13 +2223,39 @@ async fn recover_pending_emails(db: &DatabasePool, email_queue: &dyn Queue<Messa
     }
 }
 
+/// How many due retries one pass takes.
+const RETRY_BATCH: i64 = 50;
+
+/// Where queueing a due retry left it.
+#[derive(Debug, PartialEq)]
+enum RetryOutcome {
+    /// Out of the due window: queued, deferred, or given up for good.
+    Settled,
+    /// Another scheduler has its enqueue, or died with it. It stays due, and
+    /// is queued again once that one's lease ends.
+    Held,
+    /// Still due, for the next tick to try again.
+    Failed,
+}
+
+impl RetryOutcome {
+    fn settled_if(settled: bool) -> Self {
+        if settled { Self::Settled } else { Self::Failed }
+    }
+}
+
 /// Process runs that are pending retry and ready to be retried
 /// Re-creates events for runs whose next_retry_at has passed
+///
+/// Returns whether to run again at once: the batch was full, so more are likely
+/// due. Not after a failure, which leaves its retry due: the next tick is soon
+/// enough to try that one again.
 async fn process_pending_retries(
     db: &Arc<DatabasePool>,
     event_queue: &Arc<dyn Queue<Message>>,
     env_id: Option<Uuid>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    stopping: &Stopping,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     match tokio::time::timeout(
         Duration::from_secs(30),
         hot::lang::event::queue::recover_event_outbox(db, event_queue.as_ref(), env_id),
@@ -2063,208 +2266,270 @@ async fn process_pending_retries(
         Ok(Err(error)) => warn!(%error, "Event outbox sweep failed; continuing run retries"),
         Err(error) => warn!(%error, "Event outbox sweep timed out; continuing run retries"),
     }
-    // Get runs pending retry (batch of 50)
-    let pending_runs = hot::db::run::Run::get_pending_retries_for_environment(db, 50, env_id)
-        .await
-        .map_err(|e| {
-            error!("Failed to get pending retries: {}", e);
-            e
-        })?;
+    // Get a batch of runs pending retry
+    let pending_runs =
+        hot::db::run::Run::get_pending_retries_for_environment(db, RETRY_BATCH, env_id)
+            .await
+            .map_err(|e| {
+                error!("Failed to get pending retries: {}", e);
+                e
+            })?;
 
     if pending_runs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let full = pending_runs.len() as i64 == RETRY_BATCH;
 
     debug!(
         "hot.dev: SCHEDULER processing {} pending retries",
         pending_runs.len()
     );
 
-    for run in pending_runs {
-        let (scoped_db, org_id) = match admitted_environment_db(db, run.env_id).await {
-            Ok(scope) => scope,
-            Err(error) => {
-                // Leave the due window instead of re-occupying every batch: a
-                // suspended tenant's backlog is re-checked with growing backoff.
-                let until = run.deferred_retry_at(Utc::now());
-                if let Err(e) = hot::db::run::Run::defer_pending_retry(db, &run.run_id, until).await
-                {
-                    warn!(run_id = %run.run_id, error = %e, "Failed to defer pending retry");
-                }
-                debug!(run_id = %run.run_id, %error, %until, "Retry remains pending until environment is admitted");
-                continue;
-            }
-        };
-        let db = &Arc::new(scoped_db);
-        // Get the original event to re-send. An attempt without one can't be
-        // retried, and fails as the attempt it ran as.
-        let event_id = match run.event_id {
-            Some(id) => id,
-            None => {
-                warn!(
-                    "Run {} has no event_id, cannot retry - marking as failed",
-                    run.run_id
-                );
-                if let Err(e) = hot::db::run::Run::mark_retry_abandoned(db, &run.run_id).await {
-                    error!("Failed to mark run {} as failed: {}", run.run_id, e);
-                }
-                continue;
-            }
-        };
+    let outcomes: Vec<RetryOutcome> = stopping
+        .until_begun(pending_runs)
+        .map(|run| async move { queue_retry(db, event_queue, &run).await })
+        .buffer_unordered(dispatch_concurrency(db))
+        .collect()
+        .await;
 
-        // Get the original event
-        let original_event = match hot::db::Event::get_event(db, &event_id).await {
-            Ok(evt) => evt,
-            Err(hot::db::event::EventError::NotFound) => {
-                warn!(
-                    "Event {} for retry is gone, marking run {} as failed",
-                    event_id, run.run_id
-                );
-                if let Err(e) = hot::db::run::Run::mark_retry_abandoned(db, &run.run_id).await {
-                    error!("Failed to mark run {} as failed: {}", run.run_id, e);
-                }
-                continue;
+    // Held ones alone don't hold up the rest, but aren't worth another look yet
+    Ok(full
+        && !stopping.begun()
+        && outcomes.contains(&RetryOutcome::Settled)
+        && !outcomes.contains(&RetryOutcome::Failed))
+}
+
+/// Queue one due retry.
+async fn queue_retry(
+    db: &Arc<DatabasePool>,
+    event_queue: &Arc<dyn Queue<Message>>,
+    run: &hot::db::run::Run,
+) -> RetryOutcome {
+    let (scoped_db, org_id) = match admitted_environment_db(db, run.env_id).await {
+        Ok(scope) => scope,
+        Err(error) => {
+            // Leave the due window instead of re-occupying every batch: a
+            // suspended tenant's backlog is re-checked with growing backoff.
+            let until = run.deferred_retry_at(Utc::now());
+            let deferred = hot::db::run::Run::defer_pending_retry(db, &run.run_id, until).await;
+            if let Err(e) = &deferred {
+                warn!(run_id = %run.run_id, error = %e, "Failed to defer pending retry");
             }
-            Err(e) => {
-                // A database error leaves the retry pending for the next tick.
-                warn!(
-                    "Failed to get event {} for retry of run {}: {}",
-                    event_id, run.run_id, e
-                );
-                continue;
-            }
-        };
-
-        // The retry's run, which the attempt names once the retry is queued
-        let new_event_id = Uuid::now_v7();
-        let retry_run_id =
-            run.retry_run_id(new_event_id, &original_event.event_type, run.retry_attempt);
-
-        // Create a new event for this retry (same data, new ID)
-        let event_data_val: Val =
-            serde_json::from_value(original_event.event_data.clone()).unwrap_or(Val::Null);
-
-        // Insert the retry event into the database
-        if let Err(e) = hot::db::Event::insert_event(
-            db,
-            &new_event_id,
-            &run.env_id,
-            &run.stream_id,
-            &original_event.event_type,
-            &original_event.event_data,
-            Utc::now(),
-            &run.by_user_id.unwrap_or_default(),
-            None,
-        )
-        .await
-        {
-            error!("Failed to insert retry event for run {}: {}", run.run_id, e);
-            continue;
+            debug!(run_id = %run.run_id, %error, %until, "Retry remains pending until environment is admitted");
+            return RetryOutcome::settled_if(deferred.is_ok());
         }
-
-        // Create the execution context for the retry
-        let execution_context = ExecutionContext {
-            run_id: retry_run_id.unwrap_or_else(Uuid::now_v7),
-            stream_id: run.stream_id,
-            run_type_id: run.run_type_id,
-            env_id: Some(run.env_id),
-            env_name: None,
-            user_id: run.by_user_id,
-            org_id: Some(org_id),
-            org_slug: None,
-            build_id: run.build_id,
-            build_hash: None,
-            project_id: run.project_id,
-            project_name: run.project_name.clone(),
-            event_id: Some(new_event_id),
-            origin_run_id: Some(run.run_id), // Link to the original failed run
-            retry_attempt: run.retry_attempt, // Already incremented when marked as pending_retry
-            max_retries: 0,
-            retry_delay_ms: 0,
-            secret_keys: ahash::AHashSet::new(), // Will be populated from ctx metadata
-            secret_value_hashes: ahash::AHashSet::new(),
-            secret_values: Default::default(),
-            access_id: run.access_id, // Propagate from original run if available
-            agent_type: None,
-            event_handler_fn: None,
-            queue_timing: None,
-            // Enqueue-only producer context; the worker stamps deadline_at at admission
-            deadline_at: None,
-            trace_calls: true,
-        };
-
-        // Create the event
-        let event = Event {
-            event_id: new_event_id,
-            env_id: run.env_id,
-            stream_id: run.stream_id,
-            event_type: original_event.event_type.clone(),
-            event_data: event_data_val,
-            event_time: Utc::now(),
-            // Propagate project context from original run for routing tie-breaker
-            target_project_id: run.project_id,
-            target_project_name: run.project_name.clone(),
-        };
-
-        // Create event message head
-        let mut head = ahash::AHashMap::new();
-        head.insert("source".to_string(), "retry_scheduler".to_string());
-        head.insert("event_type".to_string(), original_event.event_type.clone());
-        head.insert("retry_of_run_id".to_string(), run.run_id.to_string());
-        head.insert("retry_attempt".to_string(), run.retry_attempt.to_string());
-        // The retry is this handler's alone, not the whole event's
-        if let Some(event_handler_fn) = &run.event_handler_fn {
-            head.insert(RETRIED_HANDLER_HEAD.to_string(), event_handler_fn.clone());
+    };
+    let db = &Arc::new(scoped_db);
+    // Get the original event to re-send. An attempt without one can't be
+    // retried, and fails as the attempt it ran as.
+    let event_id = match run.event_id {
+        Some(id) => id,
+        None => {
+            warn!(
+                "Run {} has no event_id, cannot retry - marking as failed",
+                run.run_id
+            );
+            let abandoned = hot::db::run::Run::mark_retry_abandoned(db, &run.run_id).await;
+            if let Err(e) = &abandoned {
+                error!("Failed to mark run {} as failed: {}", run.run_id, e);
+            }
+            return RetryOutcome::settled_if(abandoned.is_ok());
         }
-        head.insert("timestamp".to_string(), Utc::now().to_rfc3339());
+    };
 
-        // Create the EventMessage
-        let event_message = EventMessage {
-            id: new_event_id,
-            head,
-            body: EventMessageBody {
-                event,
-                execution_context,
-            },
-        };
-
-        // Convert to unified Message format
-        let message: Message = event_message.into();
-
-        // Send to event queue for worker processing
-        match event_queue.enqueue(message).await {
-            Ok(()) => {
-                info!(
-                    "hot.dev: SCHEDULER queued retry attempt {} for run {} (event_fn: {:?})",
-                    run.retry_attempt, run.run_id, run.event_fn
-                );
-
-                // Mark the original run as failed now that we've queued a retry,
-                // naming the retry: a separate run linked via origin_run_id
-                let marked = match &retry_run_id {
-                    Some(retry) => {
-                        hot::db::run::Run::mark_retry_queued(db, &run.run_id, retry).await
-                    }
-                    None => hot::db::run::Run::mark_retry_as_failed(db, &run.run_id).await,
-                };
-                if let Err(e) = marked {
-                    error!(
-                        "Failed to mark run {} as failed after queueing retry: {}",
-                        run.run_id, e
-                    );
-                }
+    // Get the original event
+    let original_event = match hot::db::Event::get_event(db, &event_id).await {
+        Ok(evt) => evt,
+        Err(hot::db::event::EventError::NotFound) => {
+            warn!(
+                "Event {} for retry is gone, marking run {} as failed",
+                event_id, run.run_id
+            );
+            let abandoned = hot::db::run::Run::mark_retry_abandoned(db, &run.run_id).await;
+            if let Err(e) = &abandoned {
+                error!("Failed to mark run {} as failed: {}", run.run_id, e);
             }
-            Err(e) => {
-                error!(
-                    "hot.dev: SCHEDULER failed to queue retry for run {}: {}",
-                    run.run_id, e
-                );
-                // Don't mark as failed - will retry on next tick
-            }
+            return RetryOutcome::settled_if(abandoned.is_ok());
+        }
+        Err(e) => {
+            // A database error leaves the retry pending for the next tick.
+            warn!(
+                "Failed to get event {} for retry of run {}: {}",
+                event_id, run.run_id, e
+            );
+            return RetryOutcome::Failed;
+        }
+    };
+
+    // The attempt may have been cancelled, or its retry queued, since the pass
+    // read it.
+    match hot::db::run::Run::get_version(db, &run.run_id).await {
+        Ok(now) if now.status_id == hot::db::run::RunStatus::PendingRetry.as_id() => {}
+        Ok(_) | Err(hot::db::run::RunError::NotFound) => return RetryOutcome::Settled,
+        Err(e) => {
+            warn!("Failed to check run {} before its retry: {}", run.run_id, e);
+            return RetryOutcome::Failed;
         }
     }
 
-    Ok(())
+    // An attempt's retry is one event, however often it takes to queue it: a
+    // scheduler that stopped after enqueueing it, but before marking the
+    // attempt, left the attempt due.
+    let new_event_id = hot::db::run::Run::retry_event_id(&run.run_id, run.retry_attempt);
+    // The retry's run, which the attempt names once the retry is queued
+    let retry_run_id =
+        run.retry_run_id(new_event_id, &original_event.event_type, run.retry_attempt);
+
+    // Create a new event for this retry (same data, new ID)
+    let event_data_val: Val =
+        serde_json::from_value(original_event.event_data.clone()).unwrap_or(Val::Null);
+
+    // Insert the retry event into the database, its enqueue leased to this
+    // call. It stores no message for the outbox sweep: the attempt itself stays
+    // due until its retry is queued, unless a user cancels it.
+    let leased_until = || Utc::now() + chrono::Duration::minutes(2);
+    let inserted = match hot::db::Event::insert_event_if_absent(
+        db,
+        &new_event_id,
+        &run.env_id,
+        &run.stream_id,
+        &original_event.event_type,
+        &original_event.event_data,
+        Utc::now(),
+        &run.by_user_id.unwrap_or_default(),
+        None,
+        leased_until(),
+    )
+    .await
+    {
+        Ok(inserted) => inserted,
+        Err(e) => {
+            error!("Failed to insert retry event for run {}: {}", run.run_id, e);
+            return RetryOutcome::Failed;
+        }
+    };
+    use hot::db::event::EnqueueClaim;
+    let claim = if inserted {
+        EnqueueClaim::Claimed
+    } else {
+        match hot::db::Event::claim_enqueue(db, &new_event_id, Utc::now(), leased_until()).await {
+            Ok(claim) => claim,
+            Err(e) => {
+                error!("Failed to claim retry event for run {}: {}", run.run_id, e);
+                return RetryOutcome::Failed;
+            }
+        }
+    };
+    if claim == EnqueueClaim::Held {
+        debug!(run_id = %run.run_id, "Retry is being queued elsewhere");
+        return RetryOutcome::Held;
+    }
+
+    // Create the execution context for the retry
+    let execution_context = ExecutionContext {
+        run_id: retry_run_id.unwrap_or_else(Uuid::now_v7),
+        stream_id: run.stream_id,
+        run_type_id: run.run_type_id,
+        env_id: Some(run.env_id),
+        env_name: None,
+        user_id: run.by_user_id,
+        org_id: Some(org_id),
+        org_slug: None,
+        build_id: run.build_id,
+        build_hash: None,
+        project_id: run.project_id,
+        project_name: run.project_name.clone(),
+        event_id: Some(new_event_id),
+        origin_run_id: Some(run.run_id), // Link to the original failed run
+        retry_attempt: run.retry_attempt, // Already incremented when marked as pending_retry
+        max_retries: 0,
+        retry_delay_ms: 0,
+        secret_keys: ahash::AHashSet::new(), // Will be populated from ctx metadata
+        secret_value_hashes: ahash::AHashSet::new(),
+        secret_values: Default::default(),
+        access_id: run.access_id, // Propagate from original run if available
+        agent_type: None,
+        event_handler_fn: None,
+        queue_timing: None,
+        // Enqueue-only producer context; the worker stamps deadline_at at admission
+        deadline_at: None,
+        trace_calls: true,
+    };
+
+    // Create the event
+    let event = Event {
+        event_id: new_event_id,
+        env_id: run.env_id,
+        stream_id: run.stream_id,
+        event_type: original_event.event_type.clone(),
+        event_data: event_data_val,
+        event_time: Utc::now(),
+        // Propagate project context from original run for routing tie-breaker
+        target_project_id: run.project_id,
+        target_project_name: run.project_name.clone(),
+    };
+
+    // Create event message head
+    let mut head = ahash::AHashMap::new();
+    head.insert("source".to_string(), "retry_scheduler".to_string());
+    head.insert("event_type".to_string(), original_event.event_type.clone());
+    head.insert("retry_of_run_id".to_string(), run.run_id.to_string());
+    head.insert("retry_attempt".to_string(), run.retry_attempt.to_string());
+    // The retry is this handler's alone, not the whole event's
+    if let Some(event_handler_fn) = &run.event_handler_fn {
+        head.insert(RETRIED_HANDLER_HEAD.to_string(), event_handler_fn.clone());
+    }
+    // The enqueue this one takes over may have arrived
+    if !inserted {
+        head.insert(
+            hot::lang::event::queue::MAY_REPEAT_HEAD.to_string(),
+            "true".to_string(),
+        );
+    }
+    head.insert("timestamp".to_string(), Utc::now().to_rfc3339());
+
+    // Create the EventMessage
+    let event_message = EventMessage {
+        id: new_event_id,
+        head,
+        body: EventMessageBody {
+            event,
+            execution_context,
+        },
+    };
+
+    // Convert to unified Message format
+    let message: Message = event_message.into();
+
+    // Send to event queue for worker processing, unless it was already
+    if claim == EnqueueClaim::Claimed
+        && let Err(e) = event_queue.enqueue(message).await
+    {
+        error!(
+            "hot.dev: SCHEDULER failed to queue retry for run {}: {}",
+            run.run_id, e
+        );
+        // Don't mark as failed - will retry on next tick
+        let _ = hot::db::Event::release_enqueue(db, &new_event_id, Utc::now()).await;
+        return RetryOutcome::Failed;
+    }
+    info!(
+        "hot.dev: SCHEDULER queued retry attempt {} for run {} (event_fn: {:?})",
+        run.retry_attempt, run.run_id, run.event_fn
+    );
+
+    // Mark the original run as failed now that we've queued a retry,
+    // naming the retry: a separate run linked via origin_run_id
+    let marked =
+        hot::db::run::Run::mark_retry_queued(db, &run.run_id, &new_event_id, retry_run_id.as_ref())
+            .await;
+    if let Err(e) = &marked {
+        error!(
+            "Failed to mark run {} as failed after queueing retry: {}",
+            run.run_id, e
+        );
+    }
+    RetryOutcome::settled_if(marked.is_ok())
 }
 
 /// Process due @at: one-time schedules
@@ -2274,6 +2539,8 @@ async fn process_due_at_schedules(
     db: &Arc<DatabasePool>,
     event_queue: &Arc<dyn Queue<Message>>,
     env_id: Option<Uuid>,
+    stopping: &Stopping,
+    health: &DispatchHealth,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let now = Utc::now();
 
@@ -2294,79 +2561,95 @@ async fn process_due_at_schedules(
         due_schedules.len()
     );
 
-    for schedule_with_project in due_schedules {
-        // Extract the scheduled time from the @at: prefix
-        let scheduled_time = if let Some(datetime_str) = schedule_with_project
-            .cron
-            .strip_prefix(hot::db::AT_SCHEDULE_PREFIX)
-        {
-            match chrono::DateTime::parse_from_rfc3339(datetime_str) {
-                Ok(dt) => dt.with_timezone(&Utc),
-                Err(e) => {
-                    error!(
-                        "Failed to parse @at datetime '{}' for schedule {}: {}",
-                        datetime_str, schedule_with_project.schedule_id, e
-                    );
-                    continue;
-                }
+    stopping
+        .until_begun(due_schedules)
+        .for_each_concurrent(dispatch_concurrency(db), |due| async move {
+            if fire_at_schedule(db, event_queue, &due).await {
+                health.loop_passed(AT_LOOP);
             }
-        } else {
+        })
+        .await;
+
+    Ok(())
+}
+
+/// Fire one due one-time schedule and mark it inactive. A failure is logged
+/// and leaves the schedule due, for the next pass. Returns whether the schedule
+/// is spent.
+async fn fire_at_schedule(
+    db: &Arc<DatabasePool>,
+    event_queue: &Arc<dyn Queue<Message>>,
+    due: &DueSchedule,
+) -> bool {
+    let schedule = &due.schedule;
+    // Extract the scheduled time from the @at: prefix
+    let scheduled_time = match hot::db::ScheduleType::from_cron_field(&schedule.cron) {
+        Ok(hot::db::ScheduleType::At(at)) => at,
+        Ok(hot::db::ScheduleType::Cron(cron)) => {
             error!(
                 "Schedule {} has cron field '{}' but doesn't start with @at: prefix",
-                schedule_with_project.schedule_id, schedule_with_project.cron
+                schedule.schedule_id, cron
             );
-            continue;
-        };
+            return false;
+        }
+        Err(e) => {
+            error!(
+                "Failed to parse the time of @at schedule {}: {}",
+                schedule.schedule_id, e
+            );
+            return false;
+        }
+    };
 
-        // Convert ScheduleWithProject to Schedule for queue_schedule_execution
-        let schedule = Schedule {
-            schedule_id: schedule_with_project.schedule_id,
-            build_id: schedule_with_project.build_id,
-            cron: schedule_with_project.cron.clone(),
-            ns: schedule_with_project.ns.clone(),
-            var: schedule_with_project.var.clone(),
-            meta: schedule_with_project.meta.clone(),
-            value: schedule_with_project.value.clone(),
-            file: schedule_with_project.file.clone(),
-            line: schedule_with_project.line,
-            column: schedule_with_project.column,
-            position: schedule_with_project.position,
-            active: schedule_with_project.active,
-            created_at: schedule_with_project.created_at,
-            deactivated_at: schedule_with_project.deactivated_at,
-        };
+    info!(
+        "hot.dev: SCHEDULER executing @at schedule {} ({}:{}) scheduled for {}",
+        schedule.schedule_id, schedule.ns, schedule.var, scheduled_time
+    );
 
-        info!(
-            "hot.dev: SCHEDULER executing @at schedule {} ({}:{}) scheduled for {}",
-            schedule.schedule_id, schedule.ns, schedule.var, scheduled_time
-        );
-
-        // Queue the execution
-        if let Err(e) =
-            queue_schedule_execution(db, event_queue, &schedule, scheduled_time, false).await
-        {
+    // Queue the execution
+    let owner = ScheduleOwner {
+        env_id: due.env_id,
+        project_id: due.project_id,
+        created_by_user_id: due.build_created_by_user_id,
+    };
+    match queue_owned_execution(
+        db,
+        event_queue,
+        schedule,
+        Some(owner),
+        scheduled_time,
+        false,
+    )
+    .await
+    {
+        Ok(Execution::Logged) => true,
+        // Still due, so a later pass logs and spends it.
+        Ok(Execution::Held) => {
+            debug!(
+                "@at schedule {} is being queued elsewhere",
+                schedule.schedule_id
+            );
+            false
+        }
+        // Only the schedule is left to spend.
+        Ok(Execution::LoggedBefore) => {
+            let spent = Schedule::cancel_schedule(db, &schedule.schedule_id).await;
+            if let Err(e) = &spent {
+                error!(
+                    "Failed to deactivate @at schedule {} after execution: {}",
+                    schedule.schedule_id, e
+                );
+            }
+            spent.is_ok()
+        }
+        Err(e) => {
             error!(
                 "Failed to queue @at schedule execution for {}:{}: {}",
                 schedule.ns, schedule.var, e
             );
-            continue;
-        }
-
-        // Mark the schedule as inactive (one-time schedules are done after execution)
-        if let Err(e) = Schedule::cancel_schedule(db, &schedule.schedule_id).await {
-            error!(
-                "Failed to deactivate @at schedule {} after execution: {}",
-                schedule.schedule_id, e
-            );
-        } else {
-            debug!(
-                "Deactivated @at schedule {} after execution",
-                schedule.schedule_id
-            );
+            false
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2378,13 +2661,87 @@ mod tests {
     async fn backfill_starts_strictly_after_the_last_fired_second() {
         let start = chrono::DateTime::from_timestamp(1_800_000_000, 123_000_000).unwrap();
         let end = start + chrono::Duration::seconds(4);
-        let times = calculate_missed_executions("* * * * * *", start, end)
-            .await
-            .unwrap();
+        let times = calculate_missed_executions("* * * * * *", start, end).unwrap();
         assert_eq!(
             times.iter().map(|at| at.timestamp()).collect::<Vec<_>>(),
             (start.timestamp() + 1..=start.timestamp() + 4).collect::<Vec<_>>()
         );
+    }
+
+    fn start_for_test(
+        db: DatabasePool,
+        singleton: bool,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), String>>,
+        tokio::sync::mpsc::Receiver<()>,
+    ) {
+        let (initial_sync, synced) = tokio::sync::mpsc::channel(1);
+        let scheduler = tokio::spawn(async move {
+            run_for_environment(
+                QueueType::Memory,
+                None,
+                false,
+                Serialization::default(),
+                Some(db),
+                None,
+                None,
+                None,
+                false,
+                SchedulePolicy::self_hosted_default(),
+                singleton,
+                None,
+                None,
+                Some(initial_sync),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        });
+        (scheduler, synced)
+    }
+
+    /// `hot dev` starts its worker on this message.
+    #[tokio::test]
+    async fn the_initial_sync_is_announced_once_it_is_over() {
+        let db = hot::db::test_db().await;
+        let (scheduler, mut synced) = start_for_test(db.clone(), true);
+        let wait = Duration::from_secs(20);
+        let message = tokio::time::timeout(wait, synced.recv()).await.unwrap();
+        assert_eq!(message, Some(()));
+        assert!(
+            SchedulerState::get_last_sync_time(&db)
+                .await
+                .unwrap()
+                .is_some_and(|at| Utc::now() - at < chrono::Duration::minutes(1))
+        );
+        // The sender is gone, so nothing else follows.
+        let end = tokio::time::timeout(wait, synced.recv()).await.unwrap();
+        assert_eq!(end, None);
+        scheduler.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_initial_sync_is_announced_too() {
+        let db = hot::db::test_db().await;
+        let DatabasePool::Sqlite(pool) = &db else {
+            panic!("test_db should use SQLite");
+        };
+        sqlx::query("DROP TABLE scheduler_state")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (scheduler, mut synced) = start_for_test(db.clone(), true);
+        let message = tokio::time::timeout(Duration::from_secs(20), synced.recv())
+            .await
+            .unwrap();
+        assert_eq!(message, Some(()));
+        scheduler.abort();
+    }
+
+    #[tokio::test]
+    async fn a_scheduler_that_cannot_start_announces_no_sync() {
+        let (scheduler, mut synced) = start_for_test(hot::db::test_db().await, false);
+        assert!(scheduler.await.unwrap().is_err());
+        assert_eq!(synced.recv().await, None);
     }
 
     #[tokio::test]
@@ -3022,7 +3379,10 @@ mod tests {
             MemQueue::new(format!("test:schedule-same-time:{}", Uuid::now_v7()))
                 .expect("memory queue"),
         );
-        process_due_at_schedules(&db, &queue, None).await.unwrap();
+        let (stopping, health) = Default::default();
+        process_due_at_schedules(&db, &queue, None, &stopping, &health)
+            .await
+            .unwrap();
 
         let mut fired = Vec::new();
         while let Some(message) = queue.dequeue().await.unwrap() {
@@ -3043,6 +3403,7 @@ mod tests {
         db: Arc<DatabasePool>,
         /// As a deployment of the project holds it.
         env_db: DatabasePool,
+        env_id: Uuid,
         project_id: Uuid,
         user_id: Uuid,
         first: Uuid,
@@ -3053,7 +3414,7 @@ mod tests {
         fn new(
             db: DatabasePool,
             env_db: DatabasePool,
-            [project_id, user_id, first]: [Uuid; 3],
+            [env_id, project_id, user_id, first]: [Uuid; 4],
         ) -> Self {
             let queue: Arc<dyn Queue<Message>> = Arc::new(
                 MemQueue::new(format!("test:schedule-redeploy:{}", Uuid::now_v7()))
@@ -3062,6 +3423,7 @@ mod tests {
             Self {
                 db: Arc::new(db),
                 env_db,
+                env_id,
                 project_id,
                 user_id,
                 first,
@@ -3075,7 +3437,7 @@ mod tests {
             Self::new(
                 db.clone(),
                 db,
-                [data.project_id, data.user_id, data.build_id],
+                [data.env_id, data.project_id, data.user_id, data.build_id],
             )
         }
 
@@ -3118,7 +3480,11 @@ mod tests {
                 operation: MaintenanceOperation::Scheduler,
                 org_id: None,
             });
-            let mut app = Self::new(scheduler_db, env_db, [project_id, user_id, Uuid::nil()]);
+            let mut app = Self::new(
+                scheduler_db,
+                env_db,
+                [env_id, project_id, user_id, Uuid::nil()],
+            );
             app.first = app.build().await;
             app
         }
@@ -3270,6 +3636,839 @@ mod tests {
         assert_eq!(app.fired().await, [(first, schedule.schedule_id)]);
     }
 
+    impl Redeployed {
+        /// A one-time schedule due a second ago, on the first build.
+        async fn due(&self, args: serde_json::Value) -> Uuid {
+            Schedule::insert_dynamic_schedule(
+                &self.env_db,
+                &Uuid::now_v7(),
+                &self.first,
+                &hot::db::ScheduleType::At(Utc::now() - chrono::Duration::seconds(1)),
+                SchedulePolicy::self_hosted_default(),
+                "::app::jobs",
+                "remind",
+                None,
+                Some(&args),
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn poll_due(&self) {
+            process_due_at_schedules(
+                &self.db,
+                &self.queue,
+                Some(self.env_id),
+                &Stopping::default(),
+                &DispatchHealth::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn sync(&self, scheduler: &JobScheduler, jobs: &RunningJobs) -> usize {
+            sync_with_database(
+                scheduler,
+                &self.queue,
+                jobs,
+                &self.db,
+                SyncOptions {
+                    backfill_enabled: true,
+                    schedule_policy: SchedulePolicy::self_hosted_default(),
+                    env_id: Some(self.env_id),
+                },
+                &Stopping::default(),
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn is_armed(&self, schedule_id: &Uuid) -> bool {
+            Schedule::get_schedule(&self.env_db, schedule_id)
+                .await
+                .unwrap()
+                .active
+        }
+    }
+
+    type RunningJobs = Arc<RwLock<AHashMap<Uuid, ScheduledJobInfo>>>;
+
+    /// Schedulers overlap during a rollover. Many times due at once each fire
+    /// once, and one that can't fire neither holds up the others nor is spent.
+    async fn due_times_fire_once_each_from_two_schedulers(app: Redeployed) {
+        let first = app.first;
+        app.activate(&first).await;
+        let mut due = Vec::new();
+        for n in 0..60 {
+            due.push((first, app.due(serde_json::json!([n])).await));
+        }
+        let malformed = app.due(serde_json::json!({"not": "a list"})).await;
+
+        tokio::join!(app.poll_due(), app.poll_due());
+
+        let mut fired = app.fired().await;
+        fired.sort();
+        due.sort();
+        assert_eq!(fired, due);
+        for (_, schedule_id) in &due {
+            assert!(!app.is_armed(schedule_id).await);
+            let logged = ScheduleLog::get_last_execution_times(&app.db, &[*schedule_id])
+                .await
+                .unwrap();
+            assert_eq!(logged.len(), 1, "the execution is logged");
+        }
+        assert!(app.is_armed(&malformed).await);
+
+        app.poll_due().await;
+        assert_eq!(app.fired().await, [], "a spent schedule is left alone");
+    }
+
+    #[tokio::test]
+    async fn due_times_fire_once_each_from_two_schedulers_on_sqlite() {
+        due_times_fire_once_each_from_two_schedulers(Redeployed::on_sqlite().await).await;
+    }
+
+    #[tokio::test]
+    async fn due_times_fire_once_each_from_two_schedulers_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        due_times_fire_once_each_from_two_schedulers(Redeployed::on_postgres(&uri).await).await;
+    }
+
+    /// A queue that takes each message, then lets nobody know: the scheduler
+    /// stopped before it heard.
+    struct StallingQueue {
+        inner: Arc<dyn Queue<Message>>,
+        taken: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Queue<Message> for StallingQueue {
+        async fn enqueue(
+            &self,
+            message: Message,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.enqueue(message).await?;
+            self.taken.notify_one();
+            std::future::pending().await
+        }
+
+        async fn dequeue(
+            &self,
+        ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+
+        async fn len(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(0)
+        }
+
+        async fn move_to_dead_letter_queue(
+            &self,
+            _: Message,
+            _: String,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    /// A queue that takes each message, and asks the scheduler to stop.
+    struct StoppingQueue {
+        inner: Arc<dyn Queue<Message>>,
+        stopping: Stopping,
+    }
+
+    #[async_trait::async_trait]
+    impl Queue<Message> for StoppingQueue {
+        async fn enqueue(
+            &self,
+            message: Message,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.stopping.begin();
+            tokio::task::yield_now().await;
+            self.inner.enqueue(message).await
+        }
+
+        async fn dequeue(
+            &self,
+        ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+
+        async fn len(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(0)
+        }
+
+        async fn move_to_dead_letter_queue(
+            &self,
+            _: Message,
+            _: String,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    impl Redeployed {
+        /// The same app, as a scheduler with `queue` holds it.
+        fn with_queue(&self, queue: Arc<dyn Queue<Message>>) -> Self {
+            Self {
+                db: Arc::clone(&self.db),
+                env_db: self.env_db.clone(),
+                env_id: self.env_id,
+                project_id: self.project_id,
+                user_id: self.user_id,
+                first: self.first,
+                queue,
+            }
+        }
+
+        /// A failed run whose first retry is due.
+        async fn due_retry(&self) -> Uuid {
+            let (event_id, run_id, stream_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+            hot::db::Event::insert_event(
+                &self.env_db,
+                &event_id,
+                &self.env_id,
+                &stream_id,
+                "order:created",
+                &serde_json::json!({"order": 1}),
+                Utc::now(),
+                &self.user_id,
+                None,
+            )
+            .await
+            .unwrap();
+            hot::db::Run::insert_run(
+                &self.env_db,
+                &run_id,
+                &self.env_id,
+                &stream_id,
+                Some(&self.first),
+                hot::db::run::RunType::Event.as_id(),
+                None,
+                &self.user_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let sql = "UPDATE run SET status_id = $1, retry_attempt = 1, next_retry_at = $2, event_id = $3, event_handler_fn = $4 WHERE run_id = $5";
+            let (status, due) = (
+                hot::db::run::RunStatus::PendingRetry.as_id(),
+                Utc::now() - chrono::Duration::seconds(60),
+            );
+            let updated = match &self.env_db {
+                DatabasePool::Postgres(pool) => sqlx::query(sql)
+                    .bind(status)
+                    .bind(due)
+                    .bind(event_id)
+                    .bind("::orders/on-created")
+                    .bind(run_id)
+                    .execute(pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                DatabasePool::Sqlite(pool) => sqlx::query(sql)
+                    .bind(status)
+                    .bind(due)
+                    .bind(event_id)
+                    .bind("::orders/on-created")
+                    .bind(run_id)
+                    .execute(pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+            };
+            assert_eq!(updated, 1);
+            run_id
+        }
+
+        async fn poll_retries(&self) {
+            process_pending_retries(
+                &self.db,
+                &self.queue,
+                Some(self.env_id),
+                &Stopping::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        /// Whether the run still waits for its retry, and the retry it names.
+        async fn retry_of(&self, run_id: &Uuid) -> (bool, Option<String>) {
+            let run = hot::db::Run::get_run(&self.env_db, run_id).await.unwrap();
+            (
+                run.status_id == hot::db::run::RunStatus::PendingRetry.as_id(),
+                run.info
+                    .and_then(|info| info["retry_run_id"].as_str().map(str::to_string)),
+            )
+        }
+
+        /// The messages queued since the last call.
+        async fn queued(&self) -> Vec<EventMessage> {
+            let mut queued = Vec::new();
+            while let Some(message) = self.queue.dequeue().await.unwrap() {
+                queued.push(EventMessage::try_from(message).unwrap());
+            }
+            queued
+        }
+
+        /// A scheduler that stops dead right after its queue took a message
+        /// from `pass`.
+        async fn cut_off<F: Future<Output = ()>>(&self, pass: impl FnOnce(Self) -> F) {
+            let queue = Arc::new(StallingQueue {
+                inner: Arc::clone(&self.queue),
+                taken: tokio::sync::Notify::new(),
+            });
+            tokio::select! {
+                _ = pass(self.with_queue(queue.clone())) => panic!("the pass outlived its enqueue"),
+                _ = queue.taken.notified() => {}
+            }
+        }
+    }
+
+    /// A scheduler that stops between queueing a retry and marking its attempt
+    /// leaves the attempt due. The next one finds the retry it queued.
+    async fn a_retry_is_one_event_however_its_scheduler_stops(app: Redeployed) {
+        let handled = app.due_retry().await;
+        app.cut_off(|app| async move { app.poll_retries().await })
+            .await;
+        let queued = app.queued().await;
+        let [first] = queued.as_slice() else {
+            panic!("one retry is queued: {queued:?}");
+        };
+        let retry = first.body.execution_context.run_id.to_string();
+
+        // Until its lease ends, that scheduler may still be at it.
+        app.poll_retries().await;
+        assert!(app.queued().await.is_empty(), "queued twice");
+        assert_eq!(app.retry_of(&handled).await, (true, None));
+
+        // A worker handled the event: only the mark is owed.
+        hot::db::Event::finish_enqueue(&app.env_db, &first.id)
+            .await
+            .unwrap();
+        app.poll_retries().await;
+        assert!(app.queued().await.is_empty(), "queued twice");
+        assert_eq!(app.retry_of(&handled).await, (false, Some(retry)));
+
+        // Nobody did before the lease ended: the same event is queued again,
+        // marked for the worker to check for the runs of the first.
+        let unhandled = app.due_retry().await;
+        app.cut_off(|app| async move { app.poll_retries().await })
+            .await;
+        let queued = app.queued().await;
+        let [first] = queued.as_slice() else {
+            panic!("one retry is queued: {queued:?}");
+        };
+        hot::db::Event::release_enqueue(&app.env_db, &first.id, Utc::now())
+            .await
+            .unwrap();
+        app.poll_retries().await;
+        let queued = app.queued().await;
+        let [second] = queued.as_slice() else {
+            panic!("the retry is queued again: {queued:?}");
+        };
+        assert_eq!(second.id, first.id);
+        assert!(second.may_repeat());
+        let retry = first.body.execution_context.run_id;
+        assert_eq!(second.body.execution_context.run_id, retry);
+        assert_eq!(
+            app.retry_of(&unhandled).await,
+            (false, Some(retry.to_string()))
+        );
+
+        app.poll_retries().await;
+        assert!(app.queued().await.is_empty(), "nothing is due any more");
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_one_event_however_its_scheduler_stops_on_sqlite() {
+        a_retry_is_one_event_however_its_scheduler_stops(Redeployed::on_sqlite().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_one_event_however_its_scheduler_stops_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        a_retry_is_one_event_however_its_scheduler_stops(Redeployed::on_postgres(&uri).await).await;
+    }
+
+    /// A refused enqueue leaves the attempt due, and the next tick queues the
+    /// event it stored. A retry cancelled before that isn't queued by the
+    /// outbox sweep either.
+    #[tokio::test]
+    async fn a_refused_retry_is_queued_by_the_next_tick_unless_cancelled() {
+        let app = Redeployed::on_sqlite().await;
+        let refusing = app.with_queue(Arc::new(SwitchableQueue {
+            refusing: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+        let (kept, cancelled) = (app.due_retry().await, app.due_retry().await);
+        refusing.poll_retries().await;
+        assert_eq!(app.retry_of(&kept).await, (true, None));
+        assert!(
+            hot::db::Run::cancel_pending_retry(&app.env_db, &cancelled, "not needed")
+                .await
+                .unwrap()
+        );
+
+        app.poll_retries().await;
+        app.poll_retries().await;
+        let queued = app.queued().await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].body.execution_context.origin_run_id, Some(kept));
+        assert!(!app.retry_of(&kept).await.0);
+    }
+
+    /// A queue whose every message is a retry that a user cancels meanwhile.
+    struct CancelledRetryQueue {
+        inner: Arc<dyn Queue<Message>>,
+        env_db: DatabasePool,
+    }
+
+    #[async_trait::async_trait]
+    impl Queue<Message> for CancelledRetryQueue {
+        async fn enqueue(
+            &self,
+            message: Message,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let retry = EventMessage::try_from(message.clone())?;
+            let attempt = retry.body.execution_context.origin_run_id.unwrap();
+            assert!(
+                hot::db::Run::cancel_pending_retry(&self.env_db, &attempt, "not needed").await?
+            );
+            self.inner.enqueue(message).await
+        }
+
+        async fn dequeue(
+            &self,
+        ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+
+        async fn len(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(0)
+        }
+
+        async fn move_to_dead_letter_queue(
+            &self,
+            _: Message,
+            _: String,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    impl Redeployed {
+        async fn status_of(&self, run_id: &Uuid) -> String {
+            hot::db::Run::get_run(&self.env_db, run_id)
+                .await
+                .unwrap()
+                .status
+        }
+
+        /// Why the runs of an event are to be cancelled, if they are.
+        async fn cancel_reason(&self, event_id: &Uuid) -> Option<String> {
+            hot::db::CancelRequest::recent(&self.env_db, chrono::Duration::hours(1))
+                .await
+                .unwrap()
+                .remove(event_id)
+                .map(|(reason, _)| reason)
+        }
+    }
+
+    /// A retry cancelled after the scheduler read that it is due isn't queued.
+    async fn a_retry_cancelled_before_it_is_queued_is_not(app: Redeployed) {
+        let run_id = app.due_retry().await;
+        let run = hot::db::Run::get_run(&app.env_db, &run_id).await.unwrap();
+        assert!(
+            hot::db::Run::cancel_pending_retry(&app.env_db, &run_id, "not needed")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            queue_retry(&app.db, &app.queue, &run).await,
+            RetryOutcome::Settled
+        );
+        assert!(app.queued().await.is_empty(), "a cancelled retry is queued");
+        assert_eq!(app.status_of(&run_id).await, "cancelled");
+    }
+
+    /// A retry cancelled on its way to the queue stays cancelled, and the
+    /// worker is asked to cancel what was queued. One that was queued in time
+    /// is left alone.
+    async fn a_retry_cancelled_while_it_is_queued_is_cancelled(app: Redeployed) {
+        let cancelled = app.due_retry().await;
+        app.with_queue(Arc::new(CancelledRetryQueue {
+            inner: Arc::clone(&app.queue),
+            env_db: app.env_db.clone(),
+        }))
+        .poll_retries()
+        .await;
+        let queued = app.queued().await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(app.status_of(&cancelled).await, "cancelled");
+        assert_eq!(
+            app.cancel_reason(&queued[0].id).await.as_deref(),
+            Some("not needed")
+        );
+
+        let kept = app.due_retry().await;
+        app.poll_retries().await;
+        let queued = app.queued().await;
+        assert_eq!(queued.len(), 1);
+        assert!(
+            !hot::db::Run::cancel_pending_retry(&app.env_db, &kept, "too late")
+                .await
+                .unwrap()
+        );
+        assert_eq!(app.status_of(&kept).await, "failed");
+        assert_eq!(app.cancel_reason(&queued[0].id).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_retry_cancelled_before_it_is_queued_is_not_on_sqlite() {
+        a_retry_cancelled_before_it_is_queued_is_not(Redeployed::on_sqlite().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_cancelled_before_it_is_queued_is_not_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        a_retry_cancelled_before_it_is_queued_is_not(Redeployed::on_postgres(&uri).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_cancelled_while_it_is_queued_is_cancelled_on_sqlite() {
+        a_retry_cancelled_while_it_is_queued_is_cancelled(Redeployed::on_sqlite().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_cancelled_while_it_is_queued_is_cancelled_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        a_retry_cancelled_while_it_is_queued_is_cancelled(Redeployed::on_postgres(&uri).await)
+            .await;
+    }
+
+    /// Notes, at each message, whether the scheduler would look stalled had
+    /// the time a dispatch loop may take passed since `started`.
+    struct StaleQueue {
+        health: Arc<DispatchHealth>,
+        started: Instant,
+        stale: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Queue<Message> for StaleQueue {
+        async fn enqueue(
+            &self,
+            _: Message,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let stale = self
+                .health
+                .problem(self.started + DISPATCH_LOOP_STALE_AFTER);
+            self.stale.lock().unwrap().push(stale.is_some());
+            Ok(())
+        }
+
+        async fn dequeue(
+            &self,
+        ) -> Result<Option<Message>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+
+        async fn len(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(0)
+        }
+
+        async fn move_to_dead_letter_queue(
+            &self,
+            _: Message,
+            _: String,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    /// However many times come due at once, a pass that keeps firing them
+    /// doesn't read as a scheduler that stopped dispatching.
+    #[tokio::test]
+    async fn every_schedule_a_pass_fires_shows_that_the_scheduler_dispatches() {
+        let app = Redeployed::on_sqlite().await;
+        app.activate(&app.first).await;
+        for n in 0..3 {
+            app.due(serde_json::json!([n])).await;
+        }
+        let health = Arc::new(DispatchHealth::default());
+        health.watch_loop(AT_LOOP, Duration::from_secs(1));
+        let queue = Arc::new(StaleQueue {
+            health: Arc::clone(&health),
+            started: Instant::now(),
+            stale: Default::default(),
+        });
+        let enqueue: Arc<dyn Queue<Message>> = queue.clone();
+        process_due_at_schedules(&app.db, &enqueue, None, &Stopping::default(), &health)
+            .await
+            .unwrap();
+        assert_eq!(*queue.stale.lock().unwrap(), [true, false, false]);
+    }
+
+    /// A one-time schedule whose scheduler stopped between queueing its event
+    /// and logging it stays due until it is logged, without firing again.
+    #[tokio::test]
+    async fn a_due_time_is_logged_however_its_scheduler_stops() {
+        let app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        app.activate(&first).await;
+        let due = app.due(serde_json::json!([])).await;
+        app.cut_off(|app| async move { app.poll_due().await }).await;
+        let queued = app.queued().await;
+        assert_eq!(queued.len(), 1);
+
+        let logged = async || {
+            ScheduleLog::get_last_execution_times(&app.db, &[due])
+                .await
+                .unwrap()
+                .len()
+        };
+        app.poll_due().await;
+        assert!(app.is_armed(&due).await, "its log is still owed");
+        assert_eq!(logged().await, 0);
+
+        // The worker handles the event.
+        hot::db::Event::finish_enqueue(&app.env_db, &queued[0].id)
+            .await
+            .unwrap();
+        app.poll_due().await;
+        assert!(!app.is_armed(&due).await);
+        assert_eq!(logged().await, 1);
+        assert_eq!(app.fired().await, [], "it fired once");
+    }
+
+    /// A stopping scheduler finishes the schedules and retries it is queueing,
+    /// and leaves the rest due for the next one.
+    #[tokio::test]
+    async fn a_stopping_pass_finishes_what_it_started_and_starts_no_more() {
+        let app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        app.activate(&first).await;
+        // The activation's own event is due in the outbox, whose sweep comes
+        // before the retries: queueing it there would be what stops the pass.
+        app.poll_retries().await;
+        assert_eq!(app.queued().await.len(), 1);
+
+        for n in 0..3 {
+            app.due(serde_json::json!([n])).await;
+            app.due_retry().await;
+        }
+        let due = async || {
+            let schedules = Schedule::get_due_at_schedules(&app.db, Utc::now())
+                .await
+                .unwrap();
+            let retries = hot::db::Run::get_pending_retries(&app.db, 50)
+                .await
+                .unwrap();
+            (schedules.len(), retries.len())
+        };
+        assert_eq!(due().await, (3, 3));
+
+        let stopping = Stopping::default();
+        let queue: Arc<dyn Queue<Message>> = Arc::new(StoppingQueue {
+            inner: Arc::clone(&app.queue),
+            stopping: stopping.clone(),
+        });
+        process_due_at_schedules(&app.db, &queue, None, &stopping, &DispatchHealth::default())
+            .await
+            .unwrap();
+        // SQLite works on one at a time.
+        assert_eq!(app.queued().await.len(), 1);
+        assert_eq!(due().await, (2, 3));
+
+        let stopping = Stopping::default();
+        let queue: Arc<dyn Queue<Message>> = Arc::new(StoppingQueue {
+            inner: Arc::clone(&app.queue),
+            stopping: stopping.clone(),
+        });
+        let more = process_pending_retries(&app.db, &queue, None, &stopping)
+            .await
+            .unwrap();
+        assert!(!more);
+        let queued = app.queued().await;
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].body.execution_context.origin_run_id.is_some());
+        assert_eq!(due().await, (2, 2));
+
+        app.poll_due().await;
+        app.poll_retries().await;
+        assert_eq!(app.queued().await.len(), 4);
+        assert_eq!(due().await, (0, 0));
+    }
+
+    /// A refused enqueue leaves its schedule armed, and the event it stored is
+    /// the one the next pass queues.
+    #[tokio::test]
+    async fn a_due_time_the_queue_refuses_fires_on_the_next_pass() {
+        let mut app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        app.activate(&first).await;
+        let due = app.due(serde_json::json!([])).await;
+        let queue = std::mem::replace(
+            &mut app.queue,
+            Arc::new(SwitchableQueue {
+                refusing: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }),
+        );
+        app.poll_due().await;
+        assert!(app.is_armed(&due).await);
+
+        app.queue = queue;
+        app.poll_due().await;
+        assert_eq!(app.fired().await, [(first, due)]);
+        assert!(!app.is_armed(&due).await);
+    }
+
+    #[tokio::test]
+    async fn a_due_time_waits_for_its_suspended_environment() {
+        let app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        app.activate(&first).await;
+        let due = app.due(serde_json::json!([])).await;
+        let DatabasePool::Sqlite(pool) = &app.env_db else {
+            unreachable!()
+        };
+        let admit = async |active: bool| {
+            sqlx::query("UPDATE env SET active = ? WHERE env_id = ?")
+                .bind(active)
+                .bind(app.env_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        };
+        // The poll that reads it before the suspension fires nothing either.
+        let read = Schedule::get_due_at_schedules(&app.db, Utc::now())
+            .await
+            .unwrap();
+        admit(false).await;
+        fire_at_schedule(&app.db, &app.queue, &read[0]).await;
+        app.poll_due().await;
+        assert_eq!(app.fired().await, []);
+        assert!(app.is_armed(&due).await);
+
+        admit(true).await;
+        app.poll_due().await;
+        assert_eq!(app.fired().await, [(first, due)]);
+    }
+
+    /// A sync reads an account's plan itself, so a change applies to the next.
+    #[tokio::test]
+    async fn a_changed_plan_applies_to_the_next_sync() {
+        let app = Redeployed::on_sqlite().await;
+        let first = app.first;
+        app.activate(&first).await;
+        let DatabasePool::Sqlite(pool) = &app.env_db else {
+            unreachable!()
+        };
+        let limit = async |features: Option<&str>| {
+            sqlx::query("UPDATE org SET features = ?")
+                .bind(features)
+                .execute(pool)
+                .await
+                .unwrap();
+        };
+        let scheduler = JobScheduler::new().await.unwrap();
+        let jobs: RunningJobs = Arc::default();
+
+        let minutely = app.scheduled(&first, "0 * * * * *", "minutely").await;
+        assert_eq!(app.sync(&scheduler, &jobs).await, 0);
+        limit(Some(r#"{"schedule_min_interval_secs": 3600}"#)).await;
+        let refused = app.scheduled(&first, "30 * * * * *", "refused").await;
+        let daily = app.scheduled(&first, DAILY, "daily").await;
+        assert_eq!(app.sync(&scheduler, &jobs).await, 1);
+        {
+            let jobs = jobs.read().await;
+            assert!(jobs.contains_key(&minutely.schedule_id), "already running");
+            assert!(jobs.contains_key(&daily.schedule_id));
+            assert!(!jobs.contains_key(&refused.schedule_id));
+        }
+        limit(None).await;
+        assert_eq!(app.sync(&scheduler, &jobs).await, 0);
+        assert!(jobs.read().await.contains_key(&refused.schedule_id));
+    }
+
+    /// Counts the statements sqlx sends on this thread, which a current-thread
+    /// runtime runs PostgreSQL's connections on.
+    struct CountStatements(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for CountStatements {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "sqlx::query"
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A sync that starts many schedules sends no more statements than one that
+    /// starts one, and a one-time schedule fires in a fixed few.
+    #[tokio::test]
+    async fn statements_do_not_grow_with_the_schedules_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        let app = Redeployed::on_postgres(&uri).await;
+        let first = app.first;
+        app.activate(&first).await;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // While there is one subscriber, the first thread to log a statement
+        // decides for all whether they are logged. That can be another test's,
+        // which has none. With two, both are asked.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _counting = tracing::subscriber::set_default(CountStatements(Arc::clone(&sent)));
+        let taken = || sent.swap(0, std::sync::atomic::Ordering::SeqCst);
+
+        let scheduler = JobScheduler::new().await.unwrap();
+        let jobs: RunningJobs = Arc::default();
+        app.scheduled(&first, DAILY, "one").await;
+        taken();
+        assert_eq!(app.sync(&scheduler, &jobs).await, 0);
+        let one = taken();
+        assert!(one > 0, "nothing counted");
+        for n in 0..30 {
+            app.scheduled(&first, DAILY, &format!("more-{n}")).await;
+        }
+        taken();
+        assert_eq!(app.sync(&scheduler, &jobs).await, 0);
+        assert_eq!(jobs.read().await.len(), 31);
+        let many = taken();
+        assert!(many <= one, "{many} statements for 30, {one} for one");
+
+        for n in 0..20 {
+            app.due(serde_json::json!([n])).await;
+        }
+        taken();
+        app.poll_due().await;
+        let fired = taken();
+        assert_eq!(app.fired().await.len(), 20);
+        assert!(fired <= 20 * 16, "{fired} statements for 20 fires");
+    }
+
     /// A deployment carries a dynamic schedule to the new build, or merges it
     /// into the identical one the new build already holds.
     #[tokio::test]
@@ -3345,9 +4544,12 @@ mod tests {
                 &queue,
                 &running_jobs,
                 &db,
-                backfill,
-                SchedulePolicy::self_hosted_default(),
-                None,
+                SyncOptions {
+                    backfill_enabled: backfill,
+                    schedule_policy: SchedulePolicy::self_hosted_default(),
+                    env_id: None,
+                },
+                &Stopping::default(),
             )
             .await
             .unwrap();
@@ -3435,14 +4637,14 @@ mod tests {
             MemQueue::new(format!("test:retry-deadline:{}", Uuid::now_v7())).expect("memory queue"),
         );
 
-        process_pending_retries(&db, &queue, Some(Uuid::now_v7()))
+        process_pending_retries(&db, &queue, Some(Uuid::now_v7()), &Stopping::default())
             .await
             .unwrap();
         assert!(
             queue.is_empty().await.unwrap(),
             "Another profile's retries remain pending"
         );
-        process_pending_retries(&db, &queue, Some(data.env_id))
+        process_pending_retries(&db, &queue, Some(data.env_id), &Stopping::default())
             .await
             .expect("process_pending_retries should succeed");
 
@@ -3572,7 +4774,9 @@ mod tests {
             MemQueue::new(format!("test:retry-named:{}", Uuid::now_v7())).expect("memory queue"),
         );
 
-        process_pending_retries(&db, &queue, None).await.unwrap();
+        process_pending_retries(&db, &queue, None, &Stopping::default())
+            .await
+            .unwrap();
         (db, data, queue)
     }
 
@@ -3599,8 +4803,12 @@ mod tests {
                 .expect("memory queue"),
         );
 
-        process_pending_retries(&db, &queue, None).await.unwrap();
-        process_pending_retries(&db, &queue, None).await.unwrap();
+        process_pending_retries(&db, &queue, None, &Stopping::default())
+            .await
+            .unwrap();
+        process_pending_retries(&db, &queue, None, &Stopping::default())
+            .await
+            .unwrap();
 
         assert!(queue.is_empty().await.unwrap(), "nothing to retry");
         let (status, attempt, _) = run_state(&db, data.run_id).await;
@@ -3653,13 +4861,75 @@ mod tests {
             refusing: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         });
 
-        process_pending_retries(&db, &queue, None).await.unwrap();
-        process_pending_retries(&db, &queue, None).await.unwrap();
+        process_pending_retries(&db, &queue, None, &Stopping::default())
+            .await
+            .unwrap();
+        process_pending_retries(&db, &queue, None, &Stopping::default())
+            .await
+            .unwrap();
 
         assert!(queue.is_empty().await.unwrap(), "nothing to retry");
         let (status, attempt, _) = run_state(&db, data.run_id).await;
         assert_eq!(status, hot::db::run::RunStatus::Failed.as_id());
         assert_eq!(attempt, 1, "back at the attempt it ran as, once");
+    }
+
+    /// A backlog of due retries is queued batch after batch, each once; one the
+    /// queue refuses waits for the next tick.
+    #[tokio::test]
+    async fn a_backlog_of_retries_drains_without_waiting_for_the_next_tick() {
+        let (db, data, queue) = queued_retry(None).await;
+        assert!(queue.dequeue().await.unwrap().is_some());
+        let DatabasePool::Sqlite(pool) = db.as_ref() else {
+            panic!("test_db should be SQLite");
+        };
+        let backlog = 2 * RETRY_BATCH as usize + 20;
+        for _ in 0..backlog {
+            sqlx::query(
+                "INSERT INTO run (run_id, env_id, stream_id, build_id, run_type_id, event_id, by_user_id, retry_attempt, status_id, next_retry_at)
+                 SELECT ?, env_id, stream_id, build_id, run_type_id, event_id, by_user_id, 1, ?, ? FROM run WHERE run_id = ?",
+            )
+            .bind(Uuid::now_v7())
+            .bind(hot::db::run::RunStatus::PendingRetry.as_id())
+            .bind(Utc::now() - chrono::Duration::seconds(60))
+            .bind(data.run_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        let refusing: Arc<dyn Queue<Message>> = Arc::new(SwitchableQueue {
+            refusing: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        assert!(
+            !process_pending_retries(&db, &refusing, None, &Stopping::default())
+                .await
+                .unwrap(),
+            "a full batch that failed isn't tried again at once"
+        );
+
+        for more in [true, true, false] {
+            assert_eq!(
+                process_pending_retries(&db, &queue, None, &Stopping::default())
+                    .await
+                    .unwrap(),
+                more
+            );
+        }
+        let mut retried = ahash::AHashSet::new();
+        while let Some(message) = queue.dequeue().await.unwrap() {
+            let context = EventMessage::try_from(message)
+                .unwrap()
+                .body
+                .execution_context;
+            assert!(retried.insert(context.origin_run_id), "queued twice");
+        }
+        assert_eq!(retried.len(), backlog);
+        assert!(
+            !process_pending_retries(&db, &queue, None, &Stopping::default())
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -3689,7 +4959,9 @@ mod tests {
                 .expect("memory queue"),
         );
 
-        process_pending_retries(&db, &queue, None).await.unwrap();
+        process_pending_retries(&db, &queue, None, &Stopping::default())
+            .await
+            .unwrap();
 
         assert!(
             queue.dequeue().await.unwrap().is_none(),

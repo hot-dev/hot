@@ -38,10 +38,10 @@ pub struct SkillSpecRegistry {
     pub entries: IndexMap<String, SkillSpecEntry>,
 }
 
-static REGISTRY: OnceLock<RwLock<SkillSpecRegistry>> = OnceLock::new();
+static REGISTRY: OnceLock<RwLock<Arc<SkillSpecRegistry>>> = OnceLock::new();
 
-fn registry_lock() -> &'static RwLock<SkillSpecRegistry> {
-    REGISTRY.get_or_init(|| RwLock::new(SkillSpecRegistry::default()))
+fn registry_lock() -> &'static RwLock<Arc<SkillSpecRegistry>> {
+    REGISTRY.get_or_init(RwLock::default)
 }
 
 thread_local! {
@@ -72,11 +72,7 @@ impl Drop for ThreadRegistryGuard {
 }
 
 fn with_registry<T>(read: impl FnOnce(&SkillSpecRegistry) -> T) -> T {
-    let scoped = THREAD_REGISTRY.with(|slot| slot.borrow().clone());
-    match scoped {
-        Some(registry) => read(&registry),
-        None => read(&registry_lock().read()),
-    }
+    read(&get_registry())
 }
 
 fn update_registry(update: impl FnOnce(&mut SkillSpecRegistry)) {
@@ -87,7 +83,7 @@ fn update_registry(update: impl FnOnce(&mut SkillSpecRegistry)) {
         }
     });
     if let Some(update) = update {
-        update(&mut registry_lock().write());
+        update(Arc::make_mut(&mut registry_lock().write()));
     }
 }
 
@@ -102,8 +98,12 @@ pub fn replace_registry(registry: SkillSpecRegistry) {
     update_registry(|current| *current = registry);
 }
 
-pub fn get_registry() -> SkillSpecRegistry {
-    with_registry(Clone::clone)
+/// The current scope's metadata as it is now, shared rather than copied: it
+/// has an entry for every function of a program.
+pub fn get_registry() -> Arc<SkillSpecRegistry> {
+    THREAD_REGISTRY
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| registry_lock().read().clone())
 }
 
 pub fn put_entry(entry: SkillSpecEntry) {

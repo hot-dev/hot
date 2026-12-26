@@ -325,14 +325,16 @@ use std::sync::Arc;
 use time;
 use uuid::Uuid;
 
-/// Rehydrate spilled BlobRefs in a persisted JSON payload before rendering it
+/// Rehydrate spilled BlobRefs in persisted JSON payloads before rendering them
 /// in the web app, so users see the actual data rather than a blob reference.
-/// Fail-open: on any error the BlobRef map is kept and the templates render it
-/// as a compact `#blob[...]` summary, so one bad blob cannot break a page.
-pub(crate) async fn rehydrate_json_for_session(
+/// A page passes everything it shows at once, so that it is looked up and read
+/// together. Fail-open: on any error the BlobRef map is kept and the templates
+/// render it as a compact `#blob[...]` summary, so one bad blob cannot break a
+/// page.
+pub(crate) async fn rehydrate_page_for_session(
     blob_store: Option<&Arc<hot::blob::BlobStore>>,
     session: &Session,
-    value: &mut serde_json::Value,
+    values: Vec<&mut serde_json::Value>,
 ) {
     let Some(store) = blob_store else {
         return;
@@ -340,21 +342,23 @@ pub(crate) async fn rehydrate_json_for_session(
     let Some(org_id) = session.current_org_id() else {
         return;
     };
-    if !hot::blob::json_contains_blob_ref(value) {
-        return;
-    }
     let scope = hot::blob::BlobScope {
         org_id,
         env_id: session.current_env_id(),
         run_id: None,
     };
     let budget = hot::blob::RehydrateBudget::from_config(store.config());
-    match store.rehydrate_json(value.clone(), scope, budget).await {
-        Ok(rehydrated) => *value = rehydrated,
-        Err(e) => {
-            tracing::warn!(error = %e, "blob rehydration failed; rendering BlobRef summary")
-        }
+    for e in store.rehydrate_json_page(values, scope, budget).await {
+        tracing::warn!(error = %e, "blob rehydration failed; rendering BlobRef summary");
     }
+}
+
+pub(crate) async fn rehydrate_json_for_session(
+    blob_store: Option<&Arc<hot::blob::BlobStore>>,
+    session: &Session,
+    value: &mut serde_json::Value,
+) {
+    rehydrate_page_for_session(blob_store, session, vec![value]).await;
 }
 
 pub(crate) async fn rehydrate_opt_json_for_session(
@@ -362,9 +366,7 @@ pub(crate) async fn rehydrate_opt_json_for_session(
     session: &Session,
     value: &mut Option<serde_json::Value>,
 ) {
-    if let Some(value) = value {
-        rehydrate_json_for_session(blob_store, session, value).await;
-    }
+    rehydrate_page_for_session(blob_store, session, value.iter_mut().collect()).await;
 }
 
 /// Rehydrate the display payloads of fetched run rows (results).
@@ -373,9 +375,8 @@ pub(crate) async fn rehydrate_runs_for_display(
     session: &Session,
     runs: &mut [hot::db::Run],
 ) {
-    for run in runs {
-        rehydrate_opt_json_for_session(blob_store, session, &mut run.result).await;
-    }
+    let values = runs.iter_mut().filter_map(|run| run.result.as_mut());
+    rehydrate_page_for_session(blob_store, session, values.collect()).await;
 }
 
 /// Rehydrate the display payloads of fetched task rows (args and results).
@@ -384,10 +385,10 @@ pub(crate) async fn rehydrate_tasks_for_display(
     session: &Session,
     tasks: &mut [hot::db::Task],
 ) {
-    for task in tasks {
-        rehydrate_opt_json_for_session(blob_store, session, &mut task.args).await;
-        rehydrate_opt_json_for_session(blob_store, session, &mut task.result).await;
-    }
+    let values = tasks
+        .iter_mut()
+        .flat_map(|task| task.args.iter_mut().chain(task.result.iter_mut()));
+    rehydrate_page_for_session(blob_store, session, values.collect()).await;
 }
 
 /// Rehydrate the display payloads of fetched event rows (event data).
@@ -396,9 +397,8 @@ pub(crate) async fn rehydrate_events_for_display(
     session: &Session,
     events: &mut [hot::db::Event],
 ) {
-    for event in events {
-        rehydrate_json_for_session(blob_store, session, &mut event.event_data).await;
-    }
+    let values = events.iter_mut().map(|event| &mut event.event_data);
+    rehydrate_page_for_session(blob_store, session, values.collect()).await;
 }
 
 // Helper function to format value for display

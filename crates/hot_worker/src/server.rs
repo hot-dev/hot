@@ -1457,7 +1457,7 @@ use hot::context_encryption::ContextEncryption;
 
 // Add imports for emitter and event publisher
 use hot::lang::emitter::EngineEventEmitter;
-use hot::lang::emitter::{ConsoleEngineEventEmitter, DatabaseEngineEventEmitter};
+use hot::lang::emitter::{CallCap, ConsoleEngineEventEmitter, DatabaseEngineEventEmitter};
 use hot::lang::event::{DatabaseEventPublisher, EventPublisher, QueueAndDatabaseEventPublisher};
 
 // Add imports for stream pub/sub
@@ -9566,6 +9566,10 @@ impl EngineEventEmitter for StoppedRunEmitter {
         self.inner.wait_run_start_published()
     }
 
+    fn call_cap(&self, run_id: Uuid) -> Option<Arc<CallCap>> {
+        self.inner.call_cap(run_id)
+    }
+
     fn shutdown(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
@@ -9626,6 +9630,10 @@ impl EngineEventEmitter for RunStartWatch {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         self.inner.wait_run_start_published()
+    }
+
+    fn call_cap(&self, run_id: Uuid) -> Option<Arc<CallCap>> {
+        self.inner.call_cap(run_id)
     }
 
     fn shutdown(
@@ -10005,6 +10013,10 @@ impl EngineEventEmitter for RunStartPublisher {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(self.wait_published())
+    }
+
+    fn call_cap(&self, run_id: Uuid) -> Option<Arc<CallCap>> {
+        self.inner.call_cap(run_id)
     }
 
     fn shutdown(
@@ -16427,6 +16439,9 @@ mod tests {
         }
         impl EngineEventEmitter for GatedFlush {
             fn emit(&self, _event: EngineEvent) {}
+            fn call_cap(&self, _run_id: Uuid) -> Option<Arc<CallCap>> {
+                Some(Arc::default())
+            }
             fn flush_run(
                 &self,
                 _run_id: Uuid,
@@ -16530,6 +16545,10 @@ mod tests {
             stopped: Arc::new(RunStopNote::default()),
             hard_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
+        assert!(
+            active_emitter.call_cap(run_id).is_some(),
+            "a run's cap reaches its VMs through every wrapper"
+        );
         active_emitter.emit(EngineEvent::run_start(&ctx));
         assert!(started2.load(std::sync::atomic::Ordering::Acquire));
 

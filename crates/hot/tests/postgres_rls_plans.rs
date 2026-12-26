@@ -180,6 +180,33 @@ async fn hot_path_statements_keep_their_plans_under_rls() -> Result<(), Box<dyn 
         store_plan.contains("Index Cond") && store_plan.contains("org_id ="),
         "{store_plan}"
     );
+    // A page of tasks filtered by status takes the newest of each status from
+    // that status's own range, sorted by the index but for tied ones. Any other
+    // index reads every task of the environment to find a few, or none, of a
+    // rare status.
+    let environment = ScopedPgPool::new(raw.clone()).with_scope(DatabaseScope::Environment {
+        org_id: Uuid::new_v4(),
+        env_id: Uuid::new_v4(),
+    });
+    let lines: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT page.* FROM task_status ts CROSS JOIN LATERAL (\
+         SELECT t.task_id, t.created_at FROM task t \
+         WHERE t.env_id = $1 AND t.task_status_id = ts.task_status_id \
+         ORDER BY t.created_at DESC, t.task_id DESC LIMIT $2) page \
+         WHERE ts.task_status_id IN (4, 6) \
+         ORDER BY page.created_at DESC, page.task_id DESC LIMIT $2",
+    )
+    .bind(Uuid::new_v4())
+    .bind(10_i64)
+    .fetch_all(&environment)
+    .await?;
+    let task_plan = lines.join("\n");
+    assert!(
+        task_plan.contains("Index Scan using idx_task_env_status_created_at on task t")
+            && task_plan.contains("Presorted Key: t.created_at")
+            && task_plan.matches("Sort Key").count() == 2,
+        "{task_plan}"
+    );
     // Sign-in finds an account through its lowered address, a plain text
     // comparison the policies leave open to an index. A condition on
     // lower(email) would run them over every account instead.
@@ -208,6 +235,31 @@ async fn hot_path_statements_keep_their_plans_under_rls() -> Result<(), Box<dyn 
     assert!(
         verification_plan.contains("Index Cond: (email_lower ="),
         "{verification_plan}"
+    );
+    // A project's page of runs comes from the newest of each of its builds, in
+    // index order, with a generic plan too: not from every run of the
+    // environment.
+    let mut tx = scheduler.begin().await?;
+    (&mut *tx)
+        .execute(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan; \
+             PREPARE project_page(uuid, uuid, bigint, bigint, bigint) AS {}",
+            db::run::project_page_postgres(false, 3)
+        )))
+        .await?;
+    let lines: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN EXECUTE project_page(gen_random_uuid(), gen_random_uuid(), 20, 0, 20)",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    (&mut *tx).execute("DEALLOCATE project_page").await?;
+    tx.rollback().await?;
+    let page_plan = lines.join("\n");
+    assert!(
+        page_plan.contains("Index Only Scan using run_build_start_time_idx")
+            && page_plan.contains("Index Cond: (build_id = b.build_id)")
+            && page_plan.matches("Sort Key").count() == 1,
+        "{page_plan}"
     );
     // Call retention deactivates payload refs a batch at a time through the
     // partial index, even with a generic plan, which can't use an index whose
@@ -239,6 +291,51 @@ async fn hot_path_statements_keep_their_plans_under_rls() -> Result<(), Box<dyn 
         call_refs_plan.contains("blob_ref_call_active_idx")
             && call_refs_plan.contains("Index Cond: ((org_id = $2) AND (created_at < $3))"),
         "{call_refs_plan}"
+    );
+    // The scheduler looks for due one-time schedules every second, so it reads
+    // those alone, however many wait for their time.
+    let mut tx = scheduler.begin().await?;
+    (&mut *tx)
+        .execute(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan; \
+             PREPARE due_at_schedules(timestamptz, uuid) AS {}",
+            db::schedule::DUE_AT_SCHEDULES_PG
+        )))
+        .await?;
+    let lines: Vec<String> = sqlx::query_scalar("EXPLAIN EXECUTE due_at_schedules(now(), NULL)")
+        .fetch_all(&mut *tx)
+        .await?;
+    (&mut *tx).execute("DEALLOCATE due_at_schedules").await?;
+    tx.rollback().await?;
+    let due_plan = lines.join("\n");
+    assert!(
+        due_plan.contains("idx_schedule_active_run_at")
+            && due_plan.contains("Index Cond: (run_at <= $1)"),
+        "{due_plan}"
+    );
+    // Every subscriber of a stream polls its newest runs. They come from the
+    // index in order, so a long stream's history is neither read nor sorted.
+    let mut tx = scheduler.begin().await?;
+    (&mut *tx)
+        .execute(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = force_generic_plan; \
+             PREPARE stream_run_heads(uuid, uuid, bigint) AS {}",
+            db::run::HEADS_BY_STREAM_PG
+        )))
+        .await?;
+    let lines: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN EXECUTE stream_run_heads(gen_random_uuid(), gen_random_uuid(), 100)",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    (&mut *tx).execute("DEALLOCATE stream_run_heads").await?;
+    tx.rollback().await?;
+    let heads_plan = lines.join("\n");
+    assert!(
+        heads_plan.contains("Index Scan using run_stream_start_time_idx")
+            && heads_plan.contains("Index Cond: (stream_id = $1)")
+            && !heads_plan.contains("Sort"),
+        "{heads_plan}"
     );
     raw.close().await;
     admin.close().await;

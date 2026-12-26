@@ -388,3 +388,41 @@ println(::lib::api/take-any(::lib::api/response()))
         );
     }
 }
+
+/// The migrated test database is one for the whole machine, so a project's
+/// status shows it from there.
+#[test]
+fn cache_status_in_a_project_shows_the_shared_test_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    write(
+        &project.join("hot.hot"),
+        "hot.project.app.src.paths [\"./src\"]\nhot.set.project \"app\"\n",
+    );
+    let system_cache = if cfg!(target_os = "macos") {
+        "Library/Caches/hot"
+    } else {
+        ".cache/hot"
+    };
+    let databases = dir.path().join(system_cache).join("cache/sqlite");
+    write(&databases.join("a-database"), &"x".repeat(2048));
+
+    let output = Command::new(hot_binary())
+        .args(["cache", "status"])
+        .current_dir(&project)
+        .env("HOME", dir.path())
+        .env("NO_COLOR", "1")
+        .env_remove("HOT_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let out = String::from_utf8_lossy(&output.stdout);
+    let shown = out.lines().find(|line| line.starts_with("cache/sqlite"));
+    assert!(
+        shown.is_some_and(|line| line.contains("2.00 KB")),
+        "{}",
+        text(&output)
+    );
+}

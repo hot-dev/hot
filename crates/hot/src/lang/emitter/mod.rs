@@ -7,6 +7,7 @@ use crate::val::Val;
 use chrono::{DateTime, Utc};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::val;
@@ -292,6 +293,14 @@ pub trait EngineEventEmitter: Send + Sync {
         Box::pin(async {})
     }
 
+    /// The cap on the calls `run_id` records, for an emitter that has one.
+    ///
+    /// A wrapper has to pass this on: without it the run is recorded alike,
+    /// but its VMs go on building events that the emitter drops.
+    fn call_cap(&self, _run_id: Uuid) -> Option<Arc<CallCap>> {
+        None
+    }
+
     /// Gracefully shutdown the emitter and wait for all events to be processed.
     ///
     /// Default implementation does nothing. Emitters that use background processing
@@ -301,6 +310,7 @@ pub trait EngineEventEmitter: Send + Sync {
     }
 }
 
+pub mod call_cap;
 pub mod console;
 pub mod database;
 #[cfg(test)]
@@ -309,11 +319,13 @@ pub mod database_writer;
 #[cfg(test)]
 pub mod integration_test;
 pub mod postgres_safety;
+pub mod record_json;
 #[cfg(test)]
 pub mod run_events_test;
 #[cfg(test)]
 pub mod test;
 
+pub use call_cap::{CallCap, CallCounter};
 pub use console::ConsoleEngineEventEmitter;
 pub use database::DatabaseEngineEventEmitter;
 
@@ -369,6 +381,10 @@ impl<T: EngineEventEmitter> EngineEventEmitter for FilteredEmitter<T> {
 
     fn wait_run_start_published(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         self.inner.wait_run_start_published()
+    }
+
+    fn call_cap(&self, run_id: Uuid) -> Option<Arc<CallCap>> {
+        self.inner.call_cap(run_id)
     }
 
     fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
-use crate::lang::emitter::{EngineEvent, EngineEventEmitter};
+use crate::lang::emitter::{CallCap, EngineEvent, EngineEventEmitter};
 use crate::lang::event::ExecutionContext;
 use crate::val;
 use crate::val::ValIndexMap;
@@ -19,6 +19,10 @@ fn source_vm(source: &str, jit: Val) -> VirtualMachine {
 /// `source` compiled, with the compiler's checks when `checked`, and its
 /// namespaces initialized, with `jit` as the VM's JIT config.
 fn source_vm_compiled(source: &str, jit: Val, checked: bool) -> VirtualMachine {
+    configured_vm(source, val!({ "jit": jit }), checked)
+}
+
+fn configured_vm(source: &str, conf: Val, checked: bool) -> VirtualMachine {
     let mut program = crate::lang::parser::parse_hot(source).expect("test source parses");
     let mut compiler = crate::lang::compiler::Compiler::new();
     if checked {
@@ -37,7 +41,7 @@ fn source_vm_compiled(source: &str, jit: Val, checked: bool) -> VirtualMachine {
         compiler.get_core_functions_arc(),
         compiler.get_type_implementations_arc(),
         Arc::new(CoreVariableRegistry::new()),
-        Some(val!({ "jit": jit })),
+        Some(conf),
     );
     vm.execute().expect("namespace initialization runs");
     vm
@@ -472,7 +476,7 @@ make fn (label: Str) { (x) { label } }
     let label: Arc<str> = Arc::from("captured");
     for _ in 0..200 {
         let closure =
-            call(&mut vm, "::t/make", &[Val::Str(Arc::clone(&label))]).expect("make runs");
+            call(&mut vm, "::t/make", &[Val::from(Arc::clone(&label))]).expect("make runs");
         drop(closure);
     }
     assert!(vm.jit_has_compiled_function(function_id(&vm, "::t/make")));
@@ -826,6 +830,287 @@ fib fn cond (n: Int): Int {
     assert_eq!(fib_calls(val!({"mode": "enabled", "threshold": 1})), 40);
 }
 
+/// An emitter that records a run's first `max` calls, as the database's does,
+/// and says how many the run made after them.
+struct CappedEvents {
+    events: CallEvents,
+    max: usize,
+    /// The recorded calls that haven't stopped, how many were recorded, and
+    /// how many came after them.
+    calls: Mutex<(AHashSet<String>, usize, u64)>,
+    cap: Arc<CallCap>,
+}
+
+impl EngineEventEmitter for CappedEvents {
+    fn emit(&self, event: EngineEvent) {
+        let Some(Val::Str(id)) = event.event_data.get("call_id") else {
+            return;
+        };
+        let mut calls = self.calls.lock().expect("calls lock");
+        let (open, recorded, unrecorded) = &mut *calls;
+        if event.event_type == "call:start" {
+            if *recorded == self.max {
+                *unrecorded += 1;
+                self.cap.pass();
+                return;
+            }
+            *recorded += 1;
+            open.insert(id.to_string());
+        } else if !open.remove(&*id) {
+            return;
+        }
+        self.events.emit(event);
+    }
+
+    fn call_cap(&self, _run_id: uuid::Uuid) -> Option<Arc<CallCap>> {
+        Some(Arc::clone(&self.cap))
+    }
+}
+
+impl CappedEvents {
+    fn trace(vm: &mut VirtualMachine, max: usize) -> Arc<Self> {
+        trace(vm);
+        let emitter = Arc::new(Self {
+            events: CallEvents::default(),
+            max,
+            calls: Mutex::default(),
+            cap: Arc::default(),
+        });
+        vm.set_emitter(Arc::clone(&emitter) as Arc<dyn EngineEventEmitter>);
+        emitter
+    }
+
+    /// The calls whose events the VM built past the cap.
+    fn built_unrecorded(&self) -> u64 {
+        self.calls.lock().expect("calls lock").2
+    }
+
+    fn untraced(&self) -> u64 {
+        self.built_unrecorded() + self.cap.counted()
+    }
+}
+
+/// Past its cap a run only counts its calls, in the interpreter and in
+/// compiled code, which then calls itself natively. The count is of the same
+/// calls that recording them all finds.
+#[test]
+fn a_run_past_its_cap_counts_the_calls_it_would_have_recorded() {
+    let source = r#"
+::t ns
+
+fib fn cond (n: Int): Int {
+    ::hot::cmp/lte(n, 1) => { n }
+    => { ::hot::math/add(::t/fib(::hot::math/sub(n, 1)), ::t/fib(::hot::math/sub(n, 2))) }
+}
+
+down fn (n: Int): Int {
+    cond {
+        ::hot::cmp/eq(n, 0) => { ::t/fib(3) }
+        => { ::hot::math/add(1, ::t/down(::hot::math/sub(n, 1))) }
+    }
+}
+
+// Calls itself natively with an argument that has to go through the VM too.
+text fn (n: Int, s: Any): Any {
+    cond {
+        ::hot::cmp/eq(n, 0) => { s }
+        => { ::t/text(::hot::math/sub(n, 1), ::t/text(0, s)) }
+    }
+}
+
+count fn (n: Int): Int {
+    cond {
+        ::hot::cmp/eq(n, 0) => { ::t/fib(2) }
+        => { ::t/count(::hot::math/sub(n, 1)) }
+    }
+}
+"#;
+    let run = |vm: &mut VirtualMachine| {
+        for (name, args, result) in [
+            ("::t/fib", vec![val!(9)], val!(34)),
+            ("::t/down", vec![val!(6)], val!(8)),
+            ("::t/text", vec![val!(4), val!("x")], val!("x")),
+            ("::t/count", vec![val!(5)], val!(1)),
+            ("::t/fib", vec![val!(7)], val!(13)),
+        ] {
+            assert_eq!(call(vm, name, &args), Ok(result), "{name}");
+        }
+        assert_eq!(vm.flow_context_depth(), 0, "every flow is closed");
+    };
+    for jit in [
+        val!({"mode": "disabled"}),
+        val!({"mode": "enabled", "threshold": 1}),
+        val!({"mode": "enabled", "threshold": 20}),
+    ] {
+        let mut vm = source_vm_compiled(source, jit.clone(), true);
+        let events = trace(&mut vm);
+        run(&mut vm);
+        let all = events.all();
+        let starts = events.count("call:start", None);
+        assert!(starts > 250, "{starts}");
+
+        for max in [1, 2, 7, 40, 150, starts - 1, starts, starts + 1] {
+            let mut vm = source_vm_compiled(source, jit.clone(), true);
+            let capped = CappedEvents::trace(&mut vm, max);
+            run(&mut vm);
+            let what = format!("{jit:?}, max {max}");
+            let recorded = capped.events.count("call:start", None);
+            assert_eq!(recorded, starts.min(max), "{what}");
+            assert_eq!(capped.events.count("call:stop", None), recorded, "{what}");
+            assert_eq!(recorded as u64 + capped.untraced(), starts as u64, "{what}");
+            assert_eq!(
+                capped.built_unrecorded(),
+                u64::from(starts > max),
+                "{what}: only the call that passes the cap builds events for nothing"
+            );
+            // The recorded calls are the run's first, as they were.
+            let starts_of = |events: &[CallEvent]| {
+                let starts = events.iter().filter(|(kind, ..)| kind == "call:start");
+                starts.take(max).cloned().collect::<Vec<_>>()
+            };
+            assert_eq!(starts_of(&capped.events.all()), starts_of(&all), "{what}");
+        }
+    }
+
+    let fib_kinds = |vm: &mut VirtualMachine| {
+        let fib = function_id(vm, "::t/fib");
+        vm.jit_state_mut().compiled_result_kinds(fib)
+    };
+    let mut vm = source_vm_compiled(source, val!({"mode": "enabled", "threshold": 1}), true);
+    let capped = CappedEvents::trace(&mut vm, 5);
+    assert_eq!(call(&mut vm, "::t/fib", &[val!(4)]), Ok(val!(3)));
+    assert_eq!(call(&mut vm, "::t/fib", &[val!(4)]), Ok(val!(3)));
+    assert_eq!(
+        fib_kinds(&mut vm),
+        vec![JitValueKind::Int],
+        "fib calls itself natively past the cap"
+    );
+    // Each fib(4) makes 9 calls, which are two records: itself and its flow.
+    assert_eq!(capped.untraced(), 2 * 18 - 5);
+
+    // Another run on this VM records again.
+    let next = CappedEvents::trace(&mut vm, 100);
+    assert_eq!(call(&mut vm, "::t/fib", &[val!(4)]), Ok(val!(3)));
+    assert_eq!(next.events.count("call:start", None), 18);
+    assert_eq!(next.untraced(), 0);
+    assert_eq!(capped.untraced(), 2 * 18 - 5);
+}
+
+/// Parallel branches run in VMs of their own, which count into one total.
+#[test]
+fn parallel_branches_past_the_cap_count_into_one_total() {
+    let source = r#"
+::t ns
+
+fib fn cond (n: Int): Int {
+    ::hot::cmp/lte(n, 1) => { n }
+    => { ::hot::math/add(::t/fib(::hot::math/sub(n, 1)), ::t/fib(::hot::math/sub(n, 2))) }
+}
+
+spread fn parallel (n: Int): All<Map> {
+    a ::t/fib(n)
+    b ::t/fib(n)
+    c ::t/fib(::hot::math/sub(n, 1))
+    d ::t/fib(::hot::math/sub(n, 2))
+}
+
+all fn (n: Int): Any { ::t/spread(n) ::t/spread(n) }
+"#;
+    for jit in [
+        val!({"mode": "disabled"}),
+        val!({"mode": "enabled", "threshold": 1}),
+    ] {
+        let fib_sums = val!({"a": 144, "b": 144, "c": 89, "d": 55});
+        let mut vm = source_vm(source, jit.clone());
+        let events = trace(&mut vm);
+        assert_eq!(call(&mut vm, "::t/all", &[val!(12)]), Ok(fib_sums.clone()));
+        let starts = events.count("call:start", None);
+        assert!(starts > 5000, "{starts}");
+        for max in [1, 50, 1000, 2000] {
+            let mut vm = source_vm(source, jit.clone());
+            let capped = CappedEvents::trace(&mut vm, max);
+            assert_eq!(call(&mut vm, "::t/all", &[val!(12)]), Ok(fib_sums.clone()));
+            let recorded = capped.events.count("call:start", None);
+            assert_eq!(recorded, max);
+            assert_eq!(recorded as u64 + capped.untraced(), starts as u64);
+        }
+    }
+}
+
+/// A call refused for its depth never starts, so it isn't counted.
+#[test]
+fn a_refused_call_past_the_cap_is_not_counted() {
+    let source = r#"
+::t ns
+
+sum fn (n: Int): Int {
+    cond {
+        ::hot::cmp/lte(n, 0) => { 0 }
+        => { ::hot::math/add(1, ::t/sum(::hot::math/sub(n, 1))) }
+    }
+}
+"#;
+    // The run's calls, of which the first `max` are recorded.
+    let calls = move |jit: Val, max: usize| {
+        on_vm_thread(move || {
+            let mut vm = source_vm_compiled(source, jit, true);
+            let capped = CappedEvents::trace(&mut vm, max);
+            assert_eq!(call(&mut vm, "::t/sum", &[val!(3)]), Ok(val!(3)));
+            let deep = max_recursion_depth() as i64 + 10;
+            let error = call(&mut vm, "::t/sum", &[Val::Int(deep)]).unwrap_err();
+            assert!(error.contains("recursion limit reached"), "{error}");
+            capped.events.count("call:start", None) as u64 + capped.untraced()
+        })
+    };
+    let recorded = calls(val!({"mode": "disabled"}), usize::MAX);
+    assert_eq!(calls(val!({"mode": "disabled"}), 1), recorded);
+    assert_eq!(
+        calls(val!({"mode": "enabled", "threshold": 1}), 1),
+        recorded
+    );
+}
+
+/// Where a call failed reads the same past the cap: its name, and its depth
+/// below calls that compiled code made to itself.
+#[test]
+fn an_origin_past_the_cap_names_the_same_call() {
+    let source = r#"
+::t ns
+
+sad fn (n: Int): Any { ::hot::exec/fail(n) }
+
+climb fn (n: Int): Any {
+    cond {
+        ::hot::cmp/eq(n, 0) => { ::t/sad(n) }
+        => { ::t/climb(::hot::math/sub(n, 1)) ::t/climb(::hot::math/sub(n, 1)) }
+    }
+}
+"#;
+    let origin = |jit: Val, max: usize| {
+        let mut vm = source_vm(source, jit);
+        CappedEvents::trace(&mut vm, max);
+        let _ = call(&mut vm, "::t/climb", &[val!(6)]);
+        let failure = vm.get_failure().expect("the run failed").data;
+        let origin = failure.get("$origin").expect("a failure has an origin");
+        let Some(Val::Str(id)) = origin.get("call_id") else {
+            panic!("no call id: {origin:?}");
+        };
+        assert!(uuid::Uuid::parse_str(&id).is_ok_and(|id| !id.is_nil()));
+        ["function", "static_scope", "call_depth"].map(|key| origin.get(key))
+    };
+    let recorded = origin(val!({"mode": "disabled"}), 1000);
+    assert_eq!(recorded[0], Some(val!("::t/sad")));
+    assert_eq!(recorded[2], Some(val!(7)));
+    for jit in [
+        val!({"mode": "disabled"}),
+        val!({"mode": "enabled", "threshold": 1}),
+    ] {
+        for max in [1, 3, 1000] {
+            assert_eq!(origin(jit.clone(), max), recorded, "{jit:?}, max {max}");
+        }
+    }
+}
+
 #[test]
 fn profiling_counts_the_stable_signature_without_losing_others() {
     // The fast path counts a repeat of the stable signature apart from the
@@ -870,7 +1155,7 @@ fn shared_code_is_taken_only_where_its_facts_hold() {
     let shadows =
         crate::lang::runtime::native_core::NativeCoreShadows::new(&program, &core_functions);
     let facts = ShareFacts {
-        traced: false,
+        tracing: Some(CallTracing::Off),
         fusing: false,
         param_arrows: Box::new([ParamArrows::None]),
         unbound: Box::new([("::t".into(), "first".into())]),
@@ -881,7 +1166,7 @@ fn shared_code_is_taken_only_where_its_facts_hold() {
     let names = CallNames::new(&unbound, &core_functions, &shadows).param_arrows(&arrows);
     assert!(facts.hold_for(&names));
     assert!(
-        !facts.hold_for(&names.traced(true)),
+        !facts.hold_for(&names.tracing(CallTracing::Recording)),
         "one VM traces its calls"
     );
     assert!(
@@ -1329,7 +1614,7 @@ fn compiled_exits_release_what_they_hold() {
     let held: Arc<str> = Arc::from("held");
     let run = |jit: Val, name: &str, n: i64| {
         let mut vm = source_vm(&source, jit);
-        let args = [Val::Int(n), Val::Str(Arc::clone(&held))];
+        let args = [Val::Int(n), Val::from(Arc::clone(&held))];
         // A halt ends the VM's run, so what comes before it doesn't.
         for _ in 0..5 {
             call(&mut vm, name, &[Val::Int(2), args[1].clone()]).expect("no halt at 2");
@@ -1475,5 +1760,62 @@ up fn (n: Int): Any {{ if(::hot::cmp/lte(n, 0), 0, [up(::hot::math/sub(n, 1))]) 
         });
         assert_eq!(interpreted.is_ok(), fits, "{interpreted:?}");
         assert_eq!(compiled, interpreted, "down({n})");
+    }
+}
+
+/// An emitter that panics when `::t/bad` is called, and says how often
+/// `::t/good` was.
+#[derive(Default)]
+struct PanicsOnBad(CallEvents);
+
+impl EngineEventEmitter for PanicsOnBad {
+    fn emit(&self, event: EngineEvent) {
+        let is_bad = event.event_type == "call:start"
+            && event.event_data.get("function_name") == Some(val!("::t/bad"));
+        assert!(!is_bad, "emitting failed");
+        self.0.emit(event);
+    }
+}
+
+/// A panic can leave a thread's own state half-changed, so no other branch
+/// runs on it, and the flow fails whether or not a thread is left for them.
+#[test]
+fn a_thread_whose_branch_panicked_starts_no_other() {
+    let source = r#"
+::t ns
+
+bad fn (n: Int): Int { n }
+good fn (n: Int): Int { n }
+
+both fn parallel (n: Int): All<Map> {
+    a ::t/bad(n)
+    b ::t/good(n)
+    c ::t/good(n)
+    d ::t/good(n)
+}
+
+all-bad fn parallel (n: Int): All<Map> {
+    a ::t/bad(n)
+    b ::t/bad(n)
+    c ::t/bad(n)
+}
+"#;
+    for jit in [
+        val!({"mode": "disabled"}),
+        val!({"mode": "enabled", "threshold": 1}),
+    ] {
+        for threads in [1, 2] {
+            let conf = val!({"jit": jit.clone(), "engine": {"threads": threads}});
+            let mut vm = configured_vm(source, conf, true);
+            trace(&mut vm);
+            let emitter = Arc::new(PanicsOnBad::default());
+            vm.set_emitter(Arc::clone(&emitter) as Arc<dyn EngineEventEmitter>);
+            let error = call(&mut vm, "::t/both", &[val!(1)]).expect_err("a branch panicked");
+            assert!(error.contains("'a' panicked"), "{error}");
+            let started = emitter.0.count("call:start", Some("::t/good"));
+            assert_eq!(started, if threads == 1 { 0 } else { 3 }, "{jit:?}");
+            let error = call(&mut vm, "::t/all-bad", &[val!(1)]).expect_err("they all did");
+            assert!(error.contains("panicked"), "{error}");
+        }
     }
 }

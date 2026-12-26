@@ -83,6 +83,67 @@ Money type Dec
 Count type Int
 Code type Str
 Temperature enum { Celsius(Dec), Fahrenheit(Dec) }
+Codes type Vec<Str>
+Spot type {
+    x: Int,
+    y: Int?
+}
+
+Grade type Str where in(%, ["a", "b"])
+
+double fn (n: Int): Int { mul(n, 2) }
+triple fn (n: Int): Int { mul(n, 3) }
+untyped fn (x: Any): Any { x }
+
+// `in(value, coll)` is `some(coll, eq(%, value))` for every kind of value.
+test-in-finds-what-eq-calls-equal
+meta ["test"] fn () {
+    values [
+        null, true, false, 0, 1, 1.0, 1.5, "", "1", "é", [], {}, [1], [1.0], [[1]],
+        {a: 1, b: 2}, {b: 2, a: 1}, {a: 1}, {"$type": "x", "$val": 1}, Money(1.0), Money(1.5),
+        Count(1), Code("1"), Temperature.Celsius(1.0), Temperature.Fahrenheit(1.0), Spot({x: 1}),
+        Spot({x: 1, y: 2}), {x: 1}, Codes(["a"]), ["a"], double, triple, (n) { n },
+        ::hot::hex/decode("61"), ::hot::hex/decode("62")
+    ]
+    pairs mapcat(values, (a) { map(values, (b) { [in(a, [b]), eq(b, a)] }) })
+    assert-eq([], filter(pairs, (pair) { ne(pair[0], pair[1]) }))
+    // Each value is only equal to itself, but for the two orders of one Map.
+    assert-eq(add(length(values), 2), length(filter(pairs, first)))
+    assert(all(values, (value) { in(value, values) }))
+    assert-eq([], filter(values, (value) { ne(in(value, rest(values)), some(rest(values), eq(%, value))) }))
+}
+
+test-in-reads-a-type-over-a-vec
+meta ["test"] fn () {
+    assert(in("b", Codes(["a", "b"])))
+    assert-eq(false, in("c", Codes(["a", "b"])))
+    assert-eq(false, in("$type", Codes(["a"])))
+}
+
+test-in-consumes-results-as-eq-does
+meta ["test"] fn () {
+    assert(in(ok(1), [1]), "an Ok is what it holds")
+    assert(in(1, [ok(2), ok(1)]), "so is an element")
+    assert-eq(false, in(3, [ok(2), ok(1)]))
+    assert(in(1, [1, err("later")]), "an Err after the match is not compared")
+    before ::hot::internal::exec/contain(() { in(1, [err("elem"), 1]) })
+    assert-eq("elem", err-value(before), "one before it halts")
+    value ::hot::internal::exec/contain(() { in(err("value"), [1]) })
+    assert-eq("value", err-value(value))
+}
+
+test-in-refuses-what-is-not-a-vec
+meta ["test"] fn () {
+    assert(is-err(in(1, untyped({a: 1}))))
+    assert(is-err(in("a", untyped("abc"))))
+    assert(is-err(in(1, untyped(null))))
+}
+
+test-in-in-a-where-predicate
+meta ["test"] fn () {
+    assert-eq("a", Str(Grade("a")))
+    assert(is-err(Grade(untyped("c"))))
+}
 
 // `Any` hides the type from the checker, as data from outside does.
 gt-any fn (a: Any, b: Any): Any { gt(a, b) }

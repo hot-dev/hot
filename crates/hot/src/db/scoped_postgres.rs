@@ -145,6 +145,9 @@ impl ScopedPgPool {
     pub fn num_idle(&self) -> usize {
         self.pool.num_idle()
     }
+    pub fn max_connections(&self) -> u32 {
+        self.pool.options().get_max_connections()
+    }
 
     // Session advisory locks are infrastructure coordination, not data access.
     // Kept crate-private so request handlers cannot obtain an unscoped executor.

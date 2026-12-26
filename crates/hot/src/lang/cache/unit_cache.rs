@@ -52,13 +52,16 @@
 //! that correctly handles Val::Map with non-string keys. The JSON is then
 //! compressed with zstd.
 
+use crate::bundle_extractions::{is_file_at_path, open_lock_file};
 use crate::hasher::{CacheKeyBuilder, CacheType, HotHasher};
 use crate::lang::ast::{Namespace, NsPath};
-use crate::lang::cache::ast_cache;
+use crate::lang::cache::{UnitEntries, ast_cache};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// A compilation unit (package or source path)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -175,6 +178,20 @@ pub struct UnitCache {
     /// a dependency serves every project; `None` means "same as `cache_dir`"
     /// (used by tests that pin a single directory).
     package_cache_dir: Option<PathBuf>,
+    /// The entries of `cache_dir`, listed by the first save into it.
+    source_entries: OnceLock<UnitEntries>,
+    /// The entries of `package_cache_dir`, likewise.
+    package_entries: OnceLock<UnitEntries>,
+}
+
+/// Exclusive cross-process lock on one unit's entries, released on drop.
+#[must_use]
+pub struct UnitLock(File);
+
+impl Drop for UnitLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl UnitCache {
@@ -183,15 +200,19 @@ impl UnitCache {
         Self {
             cache_dir,
             package_cache_dir: None,
+            source_entries: OnceLock::new(),
+            package_entries: OnceLock::new(),
         }
     }
 
     /// Cache manager that stores package units in a separate (machine-scoped)
     /// directory from source-path units.
     pub fn with_package_dir(cache_dir: PathBuf, package_cache_dir: PathBuf) -> Self {
+        // With `HOT_HOME` set, both are the same directory.
+        let package_cache_dir = (package_cache_dir != cache_dir).then_some(package_cache_dir);
         Self {
-            cache_dir,
-            package_cache_dir: Some(package_cache_dir),
+            package_cache_dir,
+            ..Self::new(cache_dir)
         }
     }
 
@@ -204,6 +225,16 @@ impl UnitCache {
         }
     }
 
+    /// The entries of this unit's directory. The first call lists it, after
+    /// writing `saved`.
+    fn entries_for(&self, unit: &CompilationUnit, saved: &Path) -> &UnitEntries {
+        let entries = match (unit, &self.package_cache_dir) {
+            (CompilationUnit::Package { .. }, Some(_)) => &self.package_entries,
+            _ => &self.source_entries,
+        };
+        entries.get_or_init(|| UnitEntries::list(self.dir_for(unit), saved))
+    }
+
     /// Get the default cache directory.
     ///
     /// Uses smart resolution:
@@ -214,24 +245,23 @@ impl UnitCache {
         super::paths::get_unit_cache_dir()
     }
 
-    /// Acquire a cross-process file lock for a compilation unit.
-    /// Returns the lock file handle (releases lock when dropped).
-    pub fn acquire_file_lock(
-        &self,
-        unit: &CompilationUnit,
-    ) -> Result<fd_lock::RwLock<std::fs::File>, std::io::Error> {
+    /// Wait for a compilation unit's cross-process file lock. It is released
+    /// when the returned guard is dropped.
+    pub fn acquire_file_lock(&self, unit: &CompilationUnit) -> std::io::Result<UnitLock> {
         let dir = self.dir_for(unit);
         std::fs::create_dir_all(dir)?;
 
         let lock_path = dir.join(format!("{}.lock", unit.scoped_fs_id()));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-
-        Ok(fd_lock::RwLock::new(file))
+        loop {
+            let file = open_lock_file(&lock_path)?;
+            file.lock()?;
+            // Housekeeping unlinks an abandoned lock while holding it. One
+            // locked after that excludes nobody: the next saver locks the
+            // path's new file.
+            if is_file_at_path(&file, &lock_path) {
+                return Ok(UnitLock(file));
+            }
+        }
     }
 
     /// Get the cache file path for a compilation unit
@@ -341,8 +371,7 @@ impl UnitCache {
         // on to write its entry, and the lock holder's sweep then deleted that
         // fresh generation. Waiting keeps write-then-prune atomic per unit.
         // Locks are per-unit, so unrelated units still save in parallel.
-        let mut file_lock = self.acquire_file_lock(unit).ok();
-        let file_lock_guard = file_lock.as_mut().and_then(|lock| lock.write().ok());
+        let file_lock = self.acquire_file_lock(unit).ok();
 
         // Check if cache already exists (another process may have just saved it)
         let cache_path = self.cache_path(unit, cache_key);
@@ -384,23 +413,16 @@ impl UnitCache {
         // Opportunistic housekeeping: old-generation entries (superseded
         // versions/formats) are unreachable via their keys and would
         // otherwise accumulate forever.
-        // Collapse this unit to a single live generation, then age-sweep the
-        // rest of the directory.
-        // Only prune while holding this unit's lock. Unsynchronized, two
+        // The first listing age-sweeps the directory; then collapse this unit
+        // to a single live generation.
+        // Only collapse while holding this unit's lock. Unsynchronized, two
         // processes writing different generations would each delete the
         // other's freshly written entry and leave nothing cached.
-        if file_lock_guard.is_some() {
-            let suffix = format!(".{}", CacheType::Ast.extension());
-            super::prune_superseded_entries(
-                self.dir_for(unit),
-                &unit.scoped_fs_id(),
-                &suffix,
-                &cache_path,
-            );
-            super::prune_legacy_unscoped_entries(self.dir_for(unit), &unit.fs_safe_id(), &suffix);
+        let entries = self.entries_for(unit, &cache_path);
+        if file_lock.is_some() {
+            entries.supersede(&unit.scoped_fs_id(), &unit.fs_safe_id(), &cache_path);
         }
-        drop(file_lock_guard);
-        super::prune_stale_cache_files_once(self.dir_for(unit), &cache_path);
+        drop(file_lock);
 
         tracing::debug!(
             "Saved cache for {} ({} namespaces, {} bytes -> {} bytes compressed, {:.1}x)",
@@ -1465,8 +1487,7 @@ MyType -> Str fn (t: MyType): Str {
         };
 
         let holder = UnitCache::new(cache_dir.clone());
-        let mut lock = holder.acquire_file_lock(&unit).expect("acquire lock");
-        let guard = lock.write().expect("hold lock");
+        let guard = holder.acquire_file_lock(&unit).expect("hold lock");
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1544,5 +1565,83 @@ MyType -> Str fn (t: MyType): Str {
                 .is_some(),
             "the surviving entry must be readable"
         );
+    }
+
+    /// A cache lists its directory once, whatever it saves: that listing
+    /// already names what each unit's save supersedes. An entry another
+    /// process adds afterwards goes with that unit's next save instead.
+    #[test]
+    fn one_cache_lists_its_directory_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("unit");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let units: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| CompilationUnit::Package {
+                name: name.to_string(),
+                path: dir.path().join(name),
+            })
+            .collect();
+        let entry = |unit: &CompilationUnit, key: char| {
+            let key = key.to_string().repeat(16);
+            cache_dir.join(format!("{}-{key}.ast.zst", unit.scoped_fs_id()))
+        };
+        let save = |cache: &UnitCache, unit: &CompilationUnit, key: char| {
+            let key = key.to_string().repeat(64);
+            cache.save(unit, &key, &IndexMap::new()).expect("save");
+        };
+        for unit in &units {
+            std::fs::write(entry(unit, '1'), b"old").unwrap();
+        }
+
+        let cache = UnitCache::new(cache_dir.clone());
+        save(&cache, &units[0], '2');
+        std::fs::write(entry(&units[1], '3'), b"another process").unwrap();
+        save(&cache, &units[1], '2');
+        save(&cache, &units[2], '2');
+        for unit in &units {
+            assert!(!entry(unit, '1').exists(), "listed, so superseded");
+            assert!(entry(unit, '2').exists());
+        }
+        assert!(entry(&units[1], '3').exists(), "written after the listing");
+
+        save(&UnitCache::new(cache_dir.clone()), &units[1], '4');
+        assert!(entry(&units[1], '4').exists());
+        assert!(!entry(&units[1], '2').exists());
+        assert!(!entry(&units[1], '3').exists());
+    }
+
+    /// Housekeeping can unlink a lock file another saver waits on. That saver
+    /// must end up holding the file later savers will open, not the old one.
+    #[test]
+    fn lock_waiter_moves_on_from_an_unlinked_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("unit");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let unit = CompilationUnit::Package {
+            name: "mylib".to_string(),
+            path: dir.path().join("mylib"),
+        };
+        let lock_path = cache_dir.join(format!("{}.lock", unit.scoped_fs_id()));
+
+        let sweeper = open_lock_file(&lock_path).unwrap();
+        sweeper.lock().unwrap();
+        let waiter = {
+            let (cache_dir, unit) = (cache_dir.clone(), unit.clone());
+            std::thread::spawn(move || UnitCache::new(cache_dir).acquire_file_lock(&unit))
+        };
+        // Long enough for the waiter to open the file and block on it.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::remove_file(&lock_path).unwrap();
+        sweeper.unlock().unwrap();
+
+        let held = waiter.join().unwrap().expect("lock");
+        let next = open_lock_file(&lock_path).unwrap();
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        next.try_lock().expect("released on drop");
     }
 }

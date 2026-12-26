@@ -987,7 +987,7 @@ pub fn await_task(vm: &mut VirtualMachine, args: &[Val]) -> HotResult<Val> {
             move |id: Uuid, read_timeout| async move {
                 match tokio::time::timeout(
                     read_timeout,
-                    crate::db::Task::get_in_env(db, &id, &env_id),
+                    crate::db::Task::get_finished_in_env(db, &id, &env_id),
                 )
                 .await
                 {
@@ -1252,7 +1252,8 @@ fn await_poll_delay_ms(elapsed: std::time::Duration) -> u64 {
 const TERMINAL_TASK_STATUSES: &[&str] = &["completed", "failed", "timed_out", "cancelled"];
 
 /// Drive `poll` until `task` reaches a terminal status, the await `deadline`
-/// passes, or `is_cancelled` observes a cancellation.
+/// passes, or `is_cancelled` observes a cancellation. `poll` may answer None
+/// for a task that has not finished.
 ///
 /// When `wakeup` is provided, completion notifications wake the loop
 /// immediately to re-read the authoritative row via `poll`; the adaptive
@@ -1279,7 +1280,7 @@ async fn await_task_poll_loop<F, Fut>(
 ) -> Result<crate::db::Task, Val>
 where
     F: FnMut(std::time::Duration) -> Fut,
-    Fut: std::future::Future<Output = Result<crate::db::Task, PollFailure>>,
+    Fut: std::future::Future<Output = Result<Option<crate::db::Task>, PollFailure>>,
 {
     // Cap each sleep slice so cancellation is observed within ~250ms
     // whatever the poll delay is.
@@ -1330,9 +1331,9 @@ where
         }
         let read_timeout = TASK_NATIVE_IO_TIMEOUT.min(remaining_to_deadline);
         match poll(read_timeout).await {
-            Ok(t) => {
+            Ok(polled) => {
                 last_poll_failure = None;
-                task = t;
+                task = polled.unwrap_or(task);
             }
             Err(PollFailure::NotFound) => {
                 return Err(err_val(format!(
@@ -1503,7 +1504,7 @@ async fn await_task_lineage<P, PFut, C, CFut, W, WFut>(
 ) -> Result<crate::db::Task, Val>
 where
     P: FnMut(Uuid, std::time::Duration) -> PFut,
-    PFut: std::future::Future<Output = Result<crate::db::Task, PollFailure>>,
+    PFut: std::future::Future<Output = Result<Option<crate::db::Task>, PollFailure>>,
     C: FnMut(Uuid, std::time::Duration) -> CFut,
     CFut: std::future::Future<Output = Result<Option<crate::db::Task>, PollFailure>>,
     W: FnMut(Uuid, std::time::Duration) -> WFut,
@@ -2175,7 +2176,7 @@ mod tests {
             None,
             |_read_timeout: std::time::Duration| {
                 polls.set(polls.get() + 1);
-                async { Ok(poll_loop_task("completed")) }
+                async { Ok(Some(poll_loop_task("completed"))) }
             },
         )
         .await
@@ -2205,7 +2206,7 @@ mod tests {
                         1 => Err(PollFailure::Transport(
                             "connection reset by peer".to_string(),
                         )),
-                        _ => Ok(poll_loop_task("completed")),
+                        _ => Ok(Some(poll_loop_task("completed"))),
                     }
                 }
             },
@@ -2266,7 +2267,7 @@ mod tests {
                 if read_timeout.is_zero() {
                     return Err(PollFailure::TimedOut(read_timeout));
                 }
-                Ok(poll_loop_task("running"))
+                Ok(None)
             },
         )
         .await
@@ -2331,7 +2332,7 @@ mod tests {
             |_read_timeout: std::time::Duration| {
                 times.borrow_mut().push(start.elapsed().as_millis() as u64);
                 let done = times.borrow().len() == polls;
-                async move { Ok(poll_loop_task(if done { "completed" } else { "running" })) }
+                async move { Ok(done.then(|| poll_loop_task("completed"))) }
             },
         )
         .await
@@ -2391,7 +2392,7 @@ mod tests {
                     let done = child_polls.borrow().len() == 3;
                     lineage_task(child, if done { "completed" } else { "running" })
                 };
-                async move { Ok(row) }
+                async move { Ok(Some(row)) }
             },
             |_parent: Uuid, _read_timeout: std::time::Duration| async move {
                 Ok(Some(lineage_task(child, "queued")))
@@ -2458,7 +2459,7 @@ mod tests {
                     copy.options = row.options.clone();
                     copy
                 });
-                async move { row.ok_or(PollFailure::NotFound) }
+                async move { row.map(Some).ok_or(PollFailure::NotFound) }
             },
             |parent: Uuid, _read_timeout: std::time::Duration| {
                 lookups.set(lookups.get() + 1);
@@ -2601,7 +2602,12 @@ mod tests {
             |_id, _remaining| async { None },
             |id: Uuid, _read_timeout: std::time::Duration| {
                 let done = tokio::time::Instant::now() - start >= std::time::Duration::from_secs(5);
-                async move { Ok(lineage_task(id, if done { "completed" } else { "running" })) }
+                async move {
+                    Ok(Some(lineage_task(
+                        id,
+                        if done { "completed" } else { "running" },
+                    )))
+                }
             },
             |_parent: Uuid, _read_timeout: std::time::Duration| async move {
                 Ok(Some(lineage_task(child, "queued")))
@@ -2620,7 +2626,7 @@ mod tests {
             None,
             |_id, _remaining| async { None },
             |id: Uuid, _read_timeout: std::time::Duration| async move {
-                Ok(lineage_task(id, "running"))
+                Ok(Some(lineage_task(id, "running")))
             },
             |_parent: Uuid, _read_timeout: std::time::Duration| async move {
                 Ok(Some(lineage_task(child, "queued")))
@@ -2717,7 +2723,7 @@ mod tests {
             |id: Uuid, _read_timeout: std::time::Duration| {
                 let db = &db;
                 async move {
-                    crate::db::Task::get_in_env(db, &id, &env_id)
+                    crate::db::Task::get_finished_in_env(db, &id, &env_id)
                         .await
                         .map_err(|e| PollFailure::Transport(e.to_string()))
                 }
@@ -3074,10 +3080,10 @@ mod tests {
             move |_read_timeout: std::time::Duration| {
                 let is_done = completed_poll.load(Ordering::SeqCst);
                 async move {
-                    Ok(lineage_task(
+                    Ok(Some(lineage_task(
                         task_id,
                         if is_done { "completed" } else { "running" },
-                    ))
+                    )))
                 }
             },
         )
@@ -3112,18 +3118,17 @@ mod tests {
 
         let started = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let task =
-            await_task_poll_loop(
-                lineage_task(task_id, "running"),
-                deadline,
-                &|| false,
-                Some(&wakeup),
-                |_read_timeout: std::time::Duration| async move {
-                    Ok(lineage_task(task_id, "completed"))
-                },
-            )
-            .await
-            .expect("stored wakeup permit must prevent lost-wakeup race");
+        let task = await_task_poll_loop(
+            lineage_task(task_id, "running"),
+            deadline,
+            &|| false,
+            Some(&wakeup),
+            |_read_timeout: std::time::Duration| async move {
+                Ok(Some(lineage_task(task_id, "completed")))
+            },
+        )
+        .await
+        .expect("stored wakeup permit must prevent lost-wakeup race");
 
         assert_eq!(task.status, "completed");
         assert!(
@@ -3156,10 +3161,10 @@ mod tests {
                 let n = polls.get() + 1;
                 polls.set(n);
                 async move {
-                    Ok(lineage_task(
+                    Ok(Some(lineage_task(
                         task_id,
                         if n >= 3 { "completed" } else { "running" },
-                    ))
+                    )))
                 }
             },
         )
@@ -3205,7 +3210,7 @@ mod tests {
             &move || cancel_check.load(Ordering::Relaxed),
             Some(&wakeup),
             |_read_timeout: std::time::Duration| async move {
-                Ok(lineage_task(task_id, "running"))
+                Ok(Some(lineage_task(task_id, "running")))
             },
         )
         .await
@@ -3232,7 +3237,7 @@ mod tests {
             &|| false,
             Some(&wakeup2),
             move |_read_timeout: std::time::Duration| async move {
-                Ok(lineage_task(task_id2, "running"))
+                Ok(Some(lineage_task(task_id2, "running")))
             },
         )
         .await
@@ -3316,15 +3321,15 @@ mod tests {
                 let c_done = child_completed_poll.load(Ordering::SeqCst);
                 async move {
                     if id == parent_id {
-                        Ok(infra_interrupted(lineage_task(
+                        Ok(Some(infra_interrupted(lineage_task(
                             parent_id,
                             if p_done { "failed" } else { "running" },
-                        )))
+                        ))))
                     } else {
-                        Ok(lineage_task(
+                        Ok(Some(lineage_task(
                             child_id,
                             if c_done { "completed" } else { "running" },
-                        ))
+                        )))
                     }
                 }
             },
@@ -3412,10 +3417,10 @@ mod tests {
                         move |_read_timeout: std::time::Duration| {
                             let done = flag.load(Ordering::SeqCst);
                             async move {
-                                Ok(lineage_task(
+                                Ok(Some(lineage_task(
                                     task_id,
                                     if done { "completed" } else { "running" },
-                                ))
+                                )))
                             }
                         },
                     )

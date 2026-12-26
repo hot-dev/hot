@@ -12,12 +12,84 @@ type TaskAccountPlan<T> = (
     Option<chrono::DateTime<Utc>>,
 );
 
+/// Lifecycle, org overrides, and active plan of a task's account, in one query
+/// inside the Billing transaction.
+const PG_TASK_ACCOUNT_STATE: &str = "SELECT \
+    (e.active AND o.active AND o.lifecycle_state='active' \
+     AND r.active AND r.lifecycle_state='active' AND r.parent_org_id IS NULL), \
+    r.features, \
+    CASE WHEN op.org_plan_id IS NULL THEN NULL \
+         WHEN op.status_id = 1 THEN COALESCE(p.features,'{}'::jsonb) \
+         ELSE '{}'::jsonb END, \
+    CASE WHEN op.status_id = 1 THEN p.plan_id ELSE NULL END, \
+    op.current_period_start, \
+    op.current_period_end \
+    FROM env e \
+    JOIN org o ON o.org_id=e.org_id \
+    JOIN org r ON r.org_id=CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
+    LEFT JOIN org_plan op ON op.org_id=r.org_id \
+    LEFT JOIN plan p ON p.plan_uuid=op.plan_uuid \
+    WHERE e.env_id=$1 AND e.org_id=$2 AND r.org_id=$3";
+type PgTaskAccountRow = (
+    bool,
+    Option<Value>,
+    Option<Value>,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
+
+const SQLITE_TASK_PLAN: &str = "SELECT CASE WHEN op.status_id = 1 THEN COALESCE(p.features,'{}') ELSE '{}' END,CASE WHEN op.status_id = 1 THEN p.plan_id ELSE NULL END,op.current_period_start,op.current_period_end FROM org_plan op JOIN plan p ON p.plan_uuid=op.plan_uuid WHERE op.org_id=?";
+
 /// Backend-resolved maximum billable execution. The worker computes this from
 /// the same effective resource profile and timeout used to execute the task.
 #[derive(Debug, Clone, Copy)]
 pub struct TaskQuotaReservation {
     pub compute_units: i64,
     pub duration_ms: i64,
+}
+
+/// What an account's limits and usage leave for a container, as read once by
+/// [`Task::container_capacity`].
+pub struct ContainerCapacity {
+    account: Uuid,
+    plan: Option<Value>,
+    overrides: Option<Value>,
+    is_free: bool,
+    usage: (i64, i64, i64, i64, i64),
+}
+
+impl ContainerCapacity {
+    /// The organization that the limits and the usage belong to: the
+    /// environment's own, or its parent.
+    pub fn account(&self) -> Uuid {
+        self.account
+    }
+
+    pub fn features(&self) -> Features {
+        claim_features(self.plan.as_ref(), self.overrides.as_ref())
+    }
+
+    /// The capacity check a claim makes. `AccountLimit` means a claim now would
+    /// be turned away until one of the account's running tasks finishes.
+    pub fn check(&self, reserve: &TaskQuotaReservation) -> Result<(), TaskError> {
+        check_capacity(
+            self.plan.as_ref(),
+            self.overrides.as_ref(),
+            self.is_free,
+            true,
+            reserve,
+            self.usage,
+        )
+    }
+}
+
+/// A box that can be waiting for one of its account's running tasks to finish.
+#[derive(sqlx::FromRow)]
+pub struct WaitingContainer {
+    pub task_id: Uuid,
+    pub env_id: Uuid,
+    pub args: Option<Value>,
 }
 
 impl Task {
@@ -97,6 +169,133 @@ impl Task {
         Ok(rows == 1)
     }
 
+    /// The container capacity of the account of `env_id`, read without the
+    /// claim's account lock. It reserves nothing and admits nothing: only a
+    /// claim does.
+    pub async fn container_capacity(
+        db: &DatabasePool,
+        env_id: &Uuid,
+    ) -> Result<ContainerCapacity, TaskError> {
+        const OWNERS: &str = "SELECT e.org_id,COALESCE(o.parent_org_id,o.org_id) \
+             FROM env e JOIN org o ON o.org_id=e.org_id WHERE e.env_id=$1";
+        let limited =
+            |overrides: &Option<Value>, plan: &Option<Value>, plan_id: &Option<String>| {
+                let is_free = plan_id.as_deref() == Some("hot-free");
+                usage_required(plan.as_ref(), overrides.as_ref(), is_free, true)
+            };
+        let now = Utc::now();
+        let (account, overrides, plan, plan_id, usage) = match db {
+            DatabasePool::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                let (org_id, root_id): (Uuid, Uuid) = sqlx::query_as(OWNERS)
+                    .bind(env_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                DatabaseScope::Maintenance {
+                    operation: MaintenanceOperation::Billing,
+                    org_id: Some(root_id),
+                }
+                .apply_to_connection(&mut tx)
+                .await?;
+                let (_, overrides, plan_features, plan_id, period_start, period_end): PgTaskAccountRow =
+                    sqlx::query_as(PG_TASK_ACCOUNT_STATE)
+                        .bind(env_id)
+                        .bind(org_id)
+                        .bind(root_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let usage = if limited(&overrides, &plan_features, &plan_id) {
+                    let period =
+                        crate::db::subscription::monthly_usage_start(now, period_start, period_end);
+                    crate::db::usage::task_usage_postgres(&mut tx, root_id, period).await?
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
+                tx.commit().await?;
+                (root_id, overrides, plan_features, plan_id, usage)
+            }
+            DatabasePool::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                let (_, root_id): (Uuid, Uuid) = sqlx::query_as(OWNERS)
+                    .bind(env_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let overrides: Option<String> =
+                    sqlx::query_scalar("SELECT features FROM org WHERE org_id=?")
+                        .bind(root_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let plan: Option<TaskAccountPlan<String>> = sqlx::query_as(SQLITE_TASK_PLAN)
+                    .bind(root_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let period = crate::db::subscription::monthly_usage_start(
+                    now,
+                    plan.as_ref().and_then(|p| p.2),
+                    plan.as_ref().and_then(|p| p.3),
+                );
+                let (plan_features, plan_id) = plan.map_or((None, None), |p| (p.0, p.1));
+                let overrides = parse_features(overrides)?;
+                let plan_features = parse_features(plan_features)?;
+                let usage = if limited(&overrides, &plan_features, &plan_id) {
+                    crate::db::usage::task_usage_sqlite(&mut tx, root_id, period).await?
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
+                tx.commit().await?;
+                (root_id, overrides, plan_features, plan_id, usage)
+            }
+        };
+        Ok(ContainerCapacity {
+            account,
+            is_free: plan_id.as_deref() == Some("hot-free"),
+            plan,
+            overrides,
+            usage,
+        })
+    }
+
+    /// Queued containers in the account of the task `beside` that a worker has
+    /// already tried to claim, longest waiting first: those that can be waiting
+    /// for one of the account's running tasks to finish. One no worker has tried
+    /// is still on its way there, or, a policy retry, not due yet.
+    pub async fn waiting_containers(
+        db: &DatabasePool,
+        beside: &Uuid,
+        limit: i64,
+    ) -> Result<Vec<WaitingContainer>, TaskError> {
+        let sql = "SELECT t.task_id,t.env_id,t.args \
+             FROM (SELECT COALESCE(bo.parent_org_id,bo.org_id) AS org_id \
+                   FROM task bt JOIN env be ON be.env_id=bt.env_id \
+                   JOIN org bo ON bo.org_id=be.org_id WHERE bt.task_id=$1) root \
+             JOIN org r ON r.org_id=root.org_id \
+             JOIN org o ON o.org_id=root.org_id OR o.parent_org_id=root.org_id \
+             JOIN env e ON e.org_id=o.org_id \
+             JOIN task t ON t.env_id=e.env_id \
+             JOIN build b ON b.build_id=t.build_id \
+             JOIN project p ON p.project_id=b.project_id \
+             WHERE t.task_status_id=1 AND t.task_type='container' AND t.timing IS NOT NULL \
+               AND e.active=true AND o.active=true AND r.active=true AND p.active=true \
+               AND o.lifecycle_state='active' AND r.lifecycle_state='active' \
+             ORDER BY t.created_at,t.task_id LIMIT $2";
+        Ok(match db {
+            DatabasePool::Postgres(pool) => {
+                sqlx::query_as(sql)
+                    .bind(beside)
+                    .bind(limit)
+                    .fetch_all(pool)
+                    .await?
+            }
+            DatabasePool::Sqlite(pool) => {
+                sqlx::query_as(sql)
+                    .bind(beside)
+                    .bind(limit)
+                    .fetch_all(pool)
+                    .await?
+            }
+        })
+    }
+
     /// Claim and reserve account capacity in one root-locked transaction.
     /// A quota error leaves the task queued for a later delivery. A false result
     /// means another claim or terminal transition already won.
@@ -170,33 +369,6 @@ impl Task {
                 let DatabasePool::Postgres(billing_pool) = &billing else {
                     unreachable!()
                 };
-
-                // Combine lifecycle, org overrides, and active plan lookup into
-                // one query inside the Billing transaction.
-                const PG_TASK_ACCOUNT_STATE: &str = "SELECT \
-                    (e.active AND o.active AND o.lifecycle_state='active' \
-                     AND r.active AND r.lifecycle_state='active' AND r.parent_org_id IS NULL), \
-                    r.features, \
-                    CASE WHEN op.org_plan_id IS NULL THEN NULL \
-                         WHEN op.status_id = 1 THEN COALESCE(p.features,'{}'::jsonb) \
-                         ELSE '{}'::jsonb END, \
-                    CASE WHEN op.status_id = 1 THEN p.plan_id ELSE NULL END, \
-                    op.current_period_start, \
-                    op.current_period_end \
-                    FROM env e \
-                    JOIN org o ON o.org_id=e.org_id \
-                    JOIN org r ON r.org_id=CASE WHEN o.parent_org_id IS NULL THEN o.org_id ELSE o.parent_org_id END \
-                    LEFT JOIN org_plan op ON op.org_id=r.org_id \
-                    LEFT JOIN plan p ON p.plan_uuid=op.plan_uuid \
-                    WHERE e.env_id=$1 AND e.org_id=$2 AND r.org_id=$3";
-                type PgTaskAccountRow = (
-                    bool,
-                    Option<Value>,
-                    Option<Value>,
-                    Option<String>,
-                    Option<DateTime<Utc>>,
-                    Option<DateTime<Utc>>,
-                );
 
                 let mut tx = billing_pool.begin().await?;
                 let (admitted, overrides, plan_features, plan_id, period_start, period_end): PgTaskAccountRow =
@@ -463,9 +635,10 @@ impl Task {
                 if !admitted {
                     return Err(TaskError::Suspended);
                 }
-                let plan: Option<TaskAccountPlan<String>> = sqlx::query_as(
-                    "SELECT CASE WHEN op.status_id = 1 THEN COALESCE(p.features,'{}') ELSE '{}' END,CASE WHEN op.status_id = 1 THEN p.plan_id ELSE NULL END,op.current_period_start,op.current_period_end FROM org_plan op JOIN plan p ON p.plan_uuid=op.plan_uuid WHERE op.org_id=?"
-                ).bind(root_id).fetch_optional(&mut *tx).await?;
+                let plan: Option<TaskAccountPlan<String>> = sqlx::query_as(SQLITE_TASK_PLAN)
+                    .bind(root_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
                 let period = crate::db::subscription::monthly_usage_start(
                     now,
                     plan.as_ref().and_then(|p| p.2),
@@ -792,6 +965,163 @@ mod tests {
             .await,
             Err(TaskError::QuotaExhausted(_))
         ));
+    }
+
+    /// For every kind of limit, with a sibling's container running: the
+    /// read-only check says what a claim would, and reserves nothing.
+    #[tokio::test]
+    async fn the_capacity_check_agrees_with_the_claim() {
+        let kind = |result: Result<(), TaskError>| match result {
+            Ok(()) => "admitted",
+            Err(TaskError::AccountLimit(_)) => "waits",
+            Err(TaskError::QuotaExhausted(_)) => "exhausted",
+            Err(_) => "failed otherwise",
+        };
+        for (features, running, expected) in [
+            (r#"{"runs_per_month":-1}"#, true, "admitted"),
+            (
+                r#"{"runs_per_month":-1,"box_concurrent_tasks":1}"#,
+                false,
+                "admitted",
+            ),
+            (
+                r#"{"runs_per_month":-1,"box_concurrent_tasks":1}"#,
+                true,
+                "waits",
+            ),
+            (
+                r#"{"runs_per_month":-1,"box_concurrent_tasks":2}"#,
+                true,
+                "admitted",
+            ),
+            (
+                r#"{"runs_per_month":-1,"box_concurrent_tasks":0}"#,
+                false,
+                "exhausted",
+            ),
+            (
+                r#"{"runs_per_month":-1,"compute_units_budget":120}"#,
+                true,
+                "admitted",
+            ),
+            (
+                r#"{"runs_per_month":-1,"compute_units_budget":100}"#,
+                true,
+                "waits",
+            ),
+            (
+                r#"{"runs_per_month":-1,"compute_units_budget":50}"#,
+                false,
+                "exhausted",
+            ),
+        ] {
+            let (db, root, e1, e2) = fixture(features).await;
+            let reserve = TaskQuotaReservation {
+                compute_units: 60,
+                duration_ms: 60_000,
+            };
+            if running {
+                let other = queued(&db, e1).await;
+                assert!(
+                    Task::claim_for_worker_with_quota(&db, &other, "w", reserve)
+                        .await
+                        .unwrap()
+                );
+            }
+            let task = queued(&db, e2).await;
+            for _ in 0..2 {
+                let checked = Task::container_capacity(&db, &e2)
+                    .await
+                    .unwrap()
+                    .check(&reserve);
+                assert_eq!(kind(checked), expected, "{features}, running: {running}");
+            }
+            assert_eq!(
+                Task::count_reserved_containers_for_account(&db, &root)
+                    .await
+                    .unwrap(),
+                i64::from(running),
+                "{features}: a check reserves nothing"
+            );
+            let claimed = Task::claim_for_worker_with_quota(&db, &task, "w", reserve)
+                .await
+                .map(|claimed| assert!(claimed));
+            assert_eq!(kind(claimed), expected, "{features}, running: {running}");
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_containers_are_the_tried_ones_oldest_first() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let insert = |task_type: &'static str, tried: bool| {
+            let db = db.clone();
+            async move {
+                let id = Uuid::now_v7();
+                Task::insert(
+                    &db,
+                    &id,
+                    &data.env_id,
+                    &data.stream_id,
+                    &data.build_id,
+                    None,
+                    "::box/run",
+                    None,
+                    None,
+                    task_type,
+                    60_000,
+                    None,
+                )
+                .await
+                .unwrap();
+                if tried {
+                    Task::set_timing(&db, &id, &serde_json::json!({"redelivered": false}))
+                        .await
+                        .unwrap();
+                }
+                id
+            }
+        };
+        let cancelled = insert("container", true).await;
+        let first = insert("container", true).await;
+        // No worker has tried these to a claim: one is on its way, or a
+        // policy retry that must not start before its delay.
+        insert("container", false).await;
+        insert("code", true).await;
+        let second = insert("container", true).await;
+        let third = insert("container", true).await;
+        assert!(Task::cancel(&db, &cancelled, &data.env_id).await.unwrap());
+
+        let waiting = |beside: Uuid, limit| {
+            let db = db.clone();
+            async move {
+                let rows = Task::waiting_containers(&db, &beside, limit).await.unwrap();
+                assert!(rows.iter().all(|row| row.env_id == data.env_id));
+                rows.iter().map(|row| row.task_id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(waiting(cancelled, 10).await, vec![first, second, third]);
+        assert_eq!(waiting(cancelled, 2).await, vec![first, second]);
+        let elsewhere = {
+            let (org, env) = (Uuid::now_v7(), Uuid::now_v7());
+            sqlx::query("INSERT INTO org (org_id,name,slug,org_type,created_by_user_id) VALUES (?,'Other',?,'organization',?)")
+                .bind(org).bind(org.to_string()).bind(data.user_id).execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO env (env_id,org_id,name,created_by_user_id) VALUES (?,?,'development',?)")
+                .bind(env).bind(org).bind(data.user_id).execute(pool).await.unwrap();
+            queued(&db, env).await
+        };
+        assert!(waiting(elsewhere, 10).await.is_empty(), "another account");
+
+        // Its message would be dropped on delivery.
+        sqlx::query("UPDATE project SET active=false WHERE project_id=?")
+            .bind(data.project_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(waiting(cancelled, 10).await.is_empty());
     }
 
     #[tokio::test]

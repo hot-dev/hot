@@ -5,7 +5,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::search::IdSearch;
+use super::search::{IdSearch, id_filter, sqlite_placeholders};
 use super::sqlite::{since_binds, since_clause};
 
 pub(crate) mod quota;
@@ -129,6 +129,30 @@ impl From<&Run> for RunVersion {
     }
 }
 
+/// What a stream subscription checks about a run on every poll. It reads the
+/// full row, which can hold a large result, only when it has something to
+/// report about the run.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct RunHead {
+    pub run_id: Uuid,
+    pub origin_run_id: Option<Uuid>,
+    pub run_type_id: i16,
+    pub stop_time: Option<DateTime<Utc>>,
+    pub retry_attempt: i16,
+}
+
+// Every subscriber runs this every second, so it must read `limit` rows, not
+// the stream's history or the environment's. The `+` is for SQLite, which keeps
+// no statistics here to tell a stream from an environment: it bars the indexes
+// on `env_id`.
+#[doc(hidden)]
+pub const HEADS_BY_STREAM_PG: &str = "\
+    SELECT run_id, origin_run_id, run_type_id, stop_time, retry_attempt FROM run \
+    WHERE stream_id = $1 AND env_id = $2 ORDER BY start_time DESC LIMIT $3";
+const HEADS_BY_STREAM_SQLITE: &str = "\
+    SELECT run_id, origin_run_id, run_type_id, stop_time, retry_attempt FROM run \
+    WHERE stream_id = ? AND +env_id = ? ORDER BY start_time DESC LIMIT ?";
+
 /// What a handler run written by an earlier delivery of the same event means
 /// for a redelivery. Event handler run ids derive from the event, so a
 /// redelivered event finds the rows its earlier delivery wrote.
@@ -224,15 +248,6 @@ fn run_type_filter(run_types: &[&str]) -> String {
     id_filter("r.run_type_id", ids)
 }
 
-fn id_filter(column: &str, ids: impl Iterator<Item = i16>) -> String {
-    let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
-    if ids.is_empty() {
-        "1 = 0".to_string()
-    } else {
-        format!("{column} IN ({})", ids.join(", "))
-    }
-}
-
 /// The function a run executes: what a `hot:call` or `hot:schedule` event
 /// names, else its handler, which outlives its call rows, else its root call
 /// or task. Any other event's data is the publisher's own, so a `fn` key in it
@@ -250,6 +265,57 @@ const RUN_FUNCTION_SQLITE: &str = "COALESCE(CASE WHEN e.event_type IN ('hot:call
      THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, \
      (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), \
      (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1))";
+
+/// Whether a project has so few runs that SQLite had better read a listing from
+/// them than walk the environment, newest first, until the page is full.
+pub(crate) async fn project_has_few_runs(
+    sqlite_pool: &sqlx::SqlitePool,
+    project_id: &Uuid,
+) -> Result<bool, sqlx::Error> {
+    const FEW: i64 = 1000;
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM build b JOIN run r ON r.build_id = b.build_id \
+         WHERE b.project_id = ? LIMIT ?)",
+    )
+    .bind(project_id)
+    .bind(FEW)
+    .fetch_one(sqlite_pool)
+    .await?;
+    Ok(runs < FEW)
+}
+
+/// Keeps the runs in environment `$1`, for a query that also names a project.
+///
+/// The planner takes a run's build and its environment for independent, though
+/// the build implies the environment. It expects few runs to match both, and
+/// reads every run of the environment to intersect two indexes. `IS TRUE` keeps
+/// this off the indexes, which leaves it the project's builds.
+const PROJECT_ENV_POSTGRES: &str = "(r.env_id = $1) IS TRUE";
+
+/// SQL for the IDs of one page of project `$2`'s runs in environment `$1`,
+/// newest first, and by ID among runs that started together, so that no page
+/// repeats or skips one. `$3` is the time range's cutoff, if it has one. The
+/// page's limit, its offset and their sum are bound from `$param` on.
+///
+/// A build's newest runs come from its index in order, so each build reads no
+/// more than the page. That holds only while nothing else narrows the runs.
+#[doc(hidden)]
+pub fn project_page_postgres(has_cutoff: bool, param: usize) -> String {
+    let since = if has_cutoff {
+        " AND r.start_time >= $3"
+    } else {
+        ""
+    };
+    let (limit, offset, end) = (param, param + 1, param + 2);
+    format!(
+        "SELECT newest.run_id FROM build b CROSS JOIN LATERAL (\
+         SELECT r.run_id, r.start_time FROM run r WHERE r.build_id = b.build_id \
+         AND {PROJECT_ENV_POSTGRES} AND r.run_type_id != 7{since} \
+         ORDER BY r.start_time DESC, r.run_id DESC LIMIT ${end}) newest \
+         WHERE b.project_id = $2 \
+         ORDER BY newest.start_time DESC, newest.run_id DESC LIMIT ${limit} OFFSET ${offset}"
+    )
+}
 
 /// The run id of an event's handler (`ns/var`): the same for every delivery of
 /// the event, so a redelivery finds the runs earlier deliveries wrote, and what
@@ -445,6 +511,12 @@ impl RunRowMemo {
 }
 
 impl Run {
+    /// The event that retries run `run_id` as attempt `retry_attempt`: the same
+    /// one however often it takes to queue it.
+    pub fn retry_event_id(run_id: &Uuid, retry_attempt: i16) -> Uuid {
+        Uuid::new_v5(run_id, format!("retry:{retry_attempt}").as_bytes())
+    }
+
     /// The run a retry of this run's handler will be, on the retry's event and
     /// as its attempt. A run from before runs named their handler retries on
     /// all the event's handlers, so no one run is its retry.
@@ -635,8 +707,11 @@ impl Run {
                 .await?
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                // Left to choose, SQLite takes the full (env, status, start)
+                // index and reads every run's row for its type. The partial
+                // index already leaves task runs out.
                 sqlx::query_as(
-                    "SELECT status_id, COUNT(*) FROM run WHERE env_id = ? AND run_type_id != 7 GROUP BY status_id",
+                    "SELECT status_id, COUNT(*) FROM run INDEXED BY idx_run_env_status_start_non_task WHERE env_id = ? AND run_type_id != 7 GROUP BY status_id",
                 )
                 .bind(env_id)
                 .fetch_all(sqlite_pool)
@@ -970,6 +1045,11 @@ impl Run {
     ) -> Result<Vec<Run>, RunError> {
         let limit = limit.unwrap_or(10);
         let offset = offset.unwrap_or(0);
+        let id_search = IdSearch::parse(search_term);
+        let page_first = scope.project_id.is_some()
+            && scope.stream_id.is_none()
+            && scope.function.is_none()
+            && id_search.is_none();
 
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
@@ -999,8 +1079,6 @@ impl Run {
                     where_clauses.push(format!("r.start_time >= ${}", param_count));
                     param_count += 1;
                 }
-
-                let id_search = IdSearch::parse(search_term);
 
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
@@ -1034,20 +1112,39 @@ impl Run {
                 }
 
                 // Add status and run type filters
-                if let Some(statuses) = statuses.filter(|names| !names.is_empty()) {
+                let statuses = statuses.filter(|names| !names.is_empty());
+                let run_types = run_types.filter(|names| !names.is_empty());
+                if let Some(statuses) = statuses {
                     where_clauses.push(status_filter(statuses));
                 }
-                if let Some(run_types) = run_types.filter(|names| !names.is_empty()) {
+                if let Some(run_types) = run_types {
                     where_clauses.push(run_type_filter(run_types));
                 }
 
-                let where_clause = where_clauses.join(" AND ");
-
+                // The page of a project's runs is chosen from the runs alone, and
+                // joined to the rest after. With a status or type filter, a build
+                // could be read to its end for a match, where the environment's
+                // indexes have the matching runs in order.
+                let page_first = page_first && statuses.is_none() && run_types.is_none();
+                let (source, rest) = if page_first {
+                    let page = project_page_postgres(time_range_cutoff.is_some(), param_count);
+                    (
+                        format!("({page}) page JOIN run r ON r.run_id = page.run_id"),
+                        "ORDER BY r.start_time DESC, r.run_id DESC".to_string(),
+                    )
+                } else {
+                    (
+                        "run r".to_string(),
+                        format!(
+                            "WHERE {} ORDER BY r.start_time DESC, r.run_id DESC LIMIT ${} OFFSET ${}",
+                            where_clauses.join(" AND "),
+                            param_count,
+                            param_count + 1
+                        ),
+                    )
+                };
                 let query = format!(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE {} ORDER BY r.start_time DESC LIMIT ${} OFFSET ${}",
-                    where_clause,
-                    param_count,
-                    param_count + 1
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM {source} JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id {rest}"
                 );
 
                 let mut q =
@@ -1102,6 +1199,9 @@ impl Run {
 
                 // Bind limit and offset
                 q = q.bind(limit).bind(offset);
+                if page_first {
+                    q = q.bind(limit.saturating_add(offset));
+                }
 
                 let runs = q.fetch_all(pg_pool).await?;
                 Ok(runs)
@@ -1127,8 +1227,6 @@ impl Run {
                 if time_cutoff.is_some() {
                     where_clauses.push(since_clause("r.start_time"));
                 }
-
-                let id_search = IdSearch::parse(search_term);
 
                 if let Some(search) = &id_search
                     && search.uuid().is_some()
@@ -1163,9 +1261,39 @@ impl Run {
 
                 let where_clause = where_clauses.join(" AND ");
 
+                // Runs that started together come as they were inserted, which is the
+                // order that the indexes have them in.
+                // A project with few runs has its page chosen first, from those. Any
+                // other comes from the environment's runs, newest first. A `+` keeps
+                // it on that path: it bars the index on `build_id`, which would have
+                // it read and sort the whole project.
+                let page_first = match scope.project_id {
+                    Some(project_id) if page_first => {
+                        project_has_few_runs(sqlite_pool, project_id).await?
+                    }
+                    _ => false,
+                };
+                let (source, build_id, rest) = if page_first {
+                    (
+                        format!(
+                            "(SELECT r.run_id FROM build b JOIN run r ON r.build_id = b.build_id \
+                             WHERE {where_clause} ORDER BY r.start_time DESC, r.rowid LIMIT ? OFFSET ?) page \
+                             JOIN run r ON r.run_id = page.run_id"
+                        ),
+                        "r.build_id",
+                        "ORDER BY r.start_time DESC, r.rowid".to_string(),
+                    )
+                } else {
+                    (
+                        "run r".to_string(),
+                        "+r.build_id",
+                        format!(
+                            "WHERE {where_clause} ORDER BY r.start_time DESC, r.rowid LIMIT ? OFFSET ?"
+                        ),
+                    )
+                };
                 let query = format!(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE {} ORDER BY r.start_time DESC LIMIT ? OFFSET ?",
-                    where_clause
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM {source} JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON {build_id} = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id {rest}"
                 );
 
                 let mut q =
@@ -1252,6 +1380,16 @@ impl Run {
         } else {
             ""
         };
+        // Only the search reads a project's name, and only the project filter a
+        // build's project. SQLite doesn't drop the joins itself, and reads every
+        // run's row for them.
+        let project_join = if id_search.is_some() {
+            " LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id"
+        } else if scope.project_id.is_some() {
+            " LEFT JOIN build b ON r.build_id = b.build_id"
+        } else {
+            ""
+        };
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 // Build dynamic WHERE clauses (exclude task-type runs from counts)
@@ -1263,6 +1401,14 @@ impl Run {
 
                 // Add the filters that narrow what the listing covers
                 if scope.project_id.is_some() {
+                    // The environment's indexes find runs of one status or type.
+                    let narrowed = [statuses, run_types]
+                        .into_iter()
+                        .flatten()
+                        .any(|names| !names.is_empty());
+                    if !narrowed {
+                        where_clauses[0] = PROJECT_ENV_POSTGRES.to_string();
+                    }
                     where_clauses.push(format!("b.project_id = ${}", param_count));
                     param_count += 1;
                 }
@@ -1319,12 +1465,17 @@ impl Run {
                 let where_clause = where_clauses.join(" AND ");
 
                 let query = format!(
-                    "SELECT COUNT(*) FROM run r{run_type_join} LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id{event_join} WHERE {}",
+                    "SELECT COUNT(*) FROM run r{run_type_join}{project_join}{event_join} WHERE {}",
                     where_clause
                 );
 
-                let mut q =
-                    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query.as_str())).bind(env_id);
+                // Without a project, planned for this environment each time: a
+                // reused plan is one for an average environment, and counts the
+                // runs of a large one without the parallel workers that they are
+                // worth. A project's count has the better plan when it is reused.
+                let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query.as_str()))
+                    .persistent(scope.project_id.is_some())
+                    .bind(env_id);
 
                 // Bind what narrows the listing, in the order of its clauses
                 if let Some(proj_id) = scope.project_id {
@@ -1420,7 +1571,7 @@ impl Run {
                 let where_clause = where_clauses.join(" AND ");
 
                 let query = format!(
-                    "SELECT COUNT(*) FROM run r{run_type_join} LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id{event_join} WHERE {}",
+                    "SELECT COUNT(*) FROM run r{run_type_join}{project_join}{event_join} WHERE {}",
                     where_clause
                 );
 
@@ -3901,20 +4052,30 @@ impl Run {
 
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                let runs = sqlx::query_as::<_, Run>(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = $1 AND r.env_id = $2 ORDER BY r.start_time DESC LIMIT $3 OFFSET $4"
-                )
-                .bind(stream_id)
-                .bind(env_id)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(pg_pool)
-                .await?;
+                // Postgres assumes that an offset it is given as a parameter skips
+                // rows. The reused plan then looks so much worse that it plans the
+                // query again on every call, which takes longer than running it.
+                let paging = if offset == 0 {
+                    "LIMIT $3"
+                } else {
+                    "LIMIT $3 OFFSET $4"
+                };
+                let query = format!(
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = $1 AND r.env_id = $2 ORDER BY r.start_time DESC, r.run_id DESC {paging}"
+                );
+                let mut rows = sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(query.as_str()))
+                    .bind(stream_id)
+                    .bind(env_id)
+                    .bind(limit);
+                if offset != 0 {
+                    rows = rows.bind(offset);
+                }
+                let runs = rows.fetch_all(pg_pool).await?;
                 Ok(runs)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let runs = sqlx::query_as::<_, Run>(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = ? AND r.env_id = ? ORDER BY r.start_time DESC LIMIT ? OFFSET ?"
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.stream_id = ? AND r.env_id = ? ORDER BY r.start_time DESC, r.rowid LIMIT ? OFFSET ?"
                 )
                 .bind(stream_id)
                 .bind(env_id)
@@ -3925,6 +4086,68 @@ impl Run {
                 Ok(runs)
             }
         }
+    }
+
+    /// The [`RunHead`]s of the runs [`Run::get_runs_by_stream`] returns for the
+    /// same `limit`, in the same order but for runs that started together.
+    pub async fn get_heads_by_stream(
+        db: &crate::db::DatabasePool,
+        stream_id: &Uuid,
+        env_id: &Uuid,
+        limit: i64,
+    ) -> Result<Vec<RunHead>, RunError> {
+        let heads = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as(HEADS_BY_STREAM_PG)
+                    .bind(stream_id)
+                    .bind(env_id)
+                    .bind(limit)
+                    .fetch_all(pg_pool)
+                    .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                sqlx::query_as(HEADS_BY_STREAM_SQLITE)
+                    .bind(stream_id)
+                    .bind(env_id)
+                    .bind(limit)
+                    .fetch_all(sqlite_pool)
+                    .await?
+            }
+        };
+        Ok(heads)
+    }
+
+    /// The rows [`Run::get_runs_by_stream`] returns for `run_ids`, in the order
+    /// of `run_ids`. The IDs come from [`Run::get_heads_by_stream`], which
+    /// checks the stream and environment; repeating that here would let
+    /// PostgreSQL read the whole stream instead of these rows.
+    pub async fn get_runs_by_ids(
+        db: &crate::db::DatabasePool,
+        run_ids: &[Uuid],
+    ) -> Result<Vec<Run>, RunError> {
+        let mut runs = match db {
+            crate::db::DatabasePool::Postgres(pg_pool) => {
+                sqlx::query_as::<_, Run>(
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.run_id = ANY($1)"
+                )
+                .bind(run_ids)
+                .fetch_all(pg_pool)
+                .await?
+            }
+            crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                let q = format!(
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.run_id IN ({})",
+                    sqlite_placeholders(run_ids.len())
+                );
+                let mut query = sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(q));
+                for run_id in run_ids {
+                    query = query.bind(run_id);
+                }
+                query.fetch_all(sqlite_pool).await?
+            }
+        };
+        runs.sort_by_cached_key(|run| run_ids.iter().position(|id| *id == run.run_id));
+        Ok(runs)
     }
 
     /// Get count of runs by stream_id
@@ -4016,7 +4239,7 @@ impl Run {
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
                 let runs = sqlx::query_as::<_, Run>(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at, r.access_id, r.agent_type FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.env_id = $1 AND r.agent_type = $2 ORDER BY r.start_time DESC LIMIT $3 OFFSET $4",
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN e.event_data->>'fn' END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at, r.access_id, r.agent_type FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.env_id = $1 AND r.agent_type = $2 ORDER BY r.start_time DESC, r.run_id DESC LIMIT $3 OFFSET $4",
                 )
                 .bind(env_id)
                 .bind(agent_type)
@@ -4028,7 +4251,7 @@ impl Run {
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 let runs = sqlx::query_as::<_, Run>(
-                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at, r.access_id, r.agent_type FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.env_id = ? AND r.agent_type = ? ORDER BY r.start_time DESC LIMIT ? OFFSET ?",
+                    "SELECT r.run_id, r.env_id, r.stream_id, r.build_id, r.run_type_id, rt.run_type, r.origin_run_id, r.event_id, r.start_time, r.stop_time, r.status_id, rs.status, r.by_user_id, r.result, r.info, r.retry_attempt, r.next_retry_at, b.project_id, p.name as project_name, COALESCE(CASE WHEN e.event_type IN ('hot:call', 'hot:schedule') THEN json_extract(e.event_data, '$.fn') END, r.event_handler_fn, (SELECT function_name FROM call WHERE run_id = r.run_id AND parent_call_id IS NULL ORDER BY COALESCE(line, 0) > 0 DESC, start_time DESC, call_id DESC LIMIT 1), (SELECT function_name FROM task WHERE run_id = r.run_id LIMIT 1)) as event_fn, e.created_at as queued_at, r.access_id, r.agent_type FROM run r JOIN run_status rs ON r.status_id = rs.status_id JOIN run_type rt ON r.run_type_id = rt.run_type_id LEFT JOIN build b ON r.build_id = b.build_id LEFT JOIN project p ON b.project_id = p.project_id LEFT JOIN event e ON r.event_id = e.event_id WHERE r.env_id = ? AND r.agent_type = ? ORDER BY r.start_time DESC, r.rowid LIMIT ? OFFSET ?",
                 )
                 .bind(env_id)
                 .bind(agent_type)
@@ -4192,8 +4415,9 @@ impl Run {
         }
     }
 
-    /// Cancel a failed run whose retry is due later. Returns whether it was
-    /// still waiting for one.
+    /// Cancel a failed run that waits for its retry. Returns whether it still
+    /// did. The retry may be on its way to the queue, or in it, before the run
+    /// is marked, so the retry's event is cancelled as well.
     pub async fn cancel_pending_retry(
         db: &crate::db::DatabasePool,
         run_id: &Uuid,
@@ -4202,60 +4426,92 @@ impl Run {
         let result = cancellation(reason);
         let query =
             "UPDATE run SET status_id = $1, stop_time = $2, next_retry_at = NULL, result = $3
-             WHERE run_id = $4 AND status_id = $5";
-        let updated = match db {
-            crate::db::DatabasePool::Postgres(pool) => sqlx::query(query)
-                .bind(RunStatus::Cancelled.as_id())
-                .bind(Utc::now())
-                .bind(&result)
-                .bind(run_id)
-                .bind(RunStatus::PendingRetry.as_id())
-                .execute(pool)
-                .await?
-                .rows_affected(),
-            crate::db::DatabasePool::Sqlite(pool) => sqlx::query(query)
-                .bind(RunStatus::Cancelled.as_id())
-                .bind(Utc::now())
-                .bind(&result)
-                .bind(run_id)
-                .bind(RunStatus::PendingRetry.as_id())
-                .execute(pool)
-                .await?
-                .rows_affected(),
-        };
-        Ok(updated > 0)
+             WHERE run_id = $4 AND status_id = $5 RETURNING env_id, retry_attempt";
+        macro_rules! cancel {
+            ($pool:expr, $now:literal $(, $bound:expr)?) => {{
+                let mut tx = $pool.begin().await?;
+                let waiting: Option<(Uuid, i16)> = sqlx::query_as(query)
+                    .bind(RunStatus::Cancelled.as_id())
+                    .bind(Utc::now())
+                    .bind(&result)
+                    .bind(run_id)
+                    .bind(RunStatus::PendingRetry.as_id())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let Some((env_id, retry_attempt)) = waiting else {
+                    return Ok(false);
+                };
+                sqlx::query(concat!(
+                    "INSERT INTO cancel_request (target_id, env_id, reason, created_at) \
+                     VALUES ($1, $2, $3, ",
+                    $now,
+                    ") ON CONFLICT (target_id) DO NOTHING"
+                ))
+                .bind(Self::retry_event_id(run_id, retry_attempt))
+                .bind(env_id)
+                .bind(reason)
+                $(.bind($bound))?
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }};
+        }
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => cancel!(pool, "now()"),
+            crate::db::DatabasePool::Sqlite(pool) => cancel!(pool, "$4", Utc::now()),
+        }
+        Ok(true)
     }
 
-    /// Mark a pending retry whose retry is queued as failed, and record the
-    /// retry's run in `info.retry_run_id`, in one statement, so the attempt
-    /// names its retry from the moment it reads as failed.
+    /// Mark a pending retry whose retry is queued as failed, settle the enqueue
+    /// of the retry's event, and record the retry's run, if it is one, in
+    /// `info.retry_run_id`. All at once, so the attempt names its retry from the
+    /// moment it reads as failed, and an attempt still due isn't settled. One
+    /// that was cancelled meanwhile stays so.
     pub async fn mark_retry_queued(
         db: &crate::db::DatabasePool,
         run_id: &Uuid,
-        retry_run_id: &Uuid,
+        retry_event_id: &Uuid,
+        retry_run_id: Option<&Uuid>,
     ) -> Result<(), RunError> {
+        let retry = retry_run_id.map(Uuid::to_string);
         match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
+                // `IS TRUE` keeps this off the index of the status, which has
+                // every run that waits for its retry.
                 sqlx::query(
-                    "UPDATE run SET status_id = 3, next_retry_at = NULL, \
-                     info = COALESCE(info, '{}'::jsonb) || jsonb_build_object('retry_run_id', $2::text) \
-                     WHERE run_id = $1",
+                    "WITH settled AS ( \
+                         UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL \
+                         WHERE event_id = $3 AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL) \
+                     ) \
+                     UPDATE run SET status_id = 3, next_retry_at = NULL, \
+                     info = CASE WHEN $2::text IS NULL THEN info \
+                         ELSE COALESCE(info, '{}'::jsonb) || jsonb_build_object('retry_run_id', $2::text) END \
+                     WHERE run_id = $1 AND (status_id = 5) IS TRUE",
                 )
                 .bind(run_id)
-                .bind(retry_run_id.to_string())
+                .bind(retry)
+                .bind(retry_event_id)
                 .execute(pg_pool)
                 .await?;
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
+                let mut tx = sqlite_pool.begin().await?;
+                sqlx::query("UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL WHERE event_id = ? AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)")
+                    .bind(retry_event_id)
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query(
                     "UPDATE run SET status_id = 3, next_retry_at = NULL, \
-                     info = json_set(COALESCE(info, '{}'), '$.retry_run_id', ?) \
-                     WHERE run_id = ?",
+                     info = CASE WHEN $1 IS NULL THEN info \
+                         ELSE json_set(COALESCE(info, '{}'), '$.retry_run_id', $1) END \
+                     WHERE run_id = $2 AND status_id = 5",
                 )
-                .bind(retry_run_id.to_string())
+                .bind(retry)
                 .bind(run_id)
-                .execute(sqlite_pool)
+                .execute(&mut *tx)
                 .await?;
+                tx.commit().await?;
             }
         }
         Ok(())
@@ -4320,6 +4576,97 @@ mod tests {
             Run::get_version(&db, &Uuid::now_v7()).await,
             Err(RunError::NotFound)
         ));
+    }
+
+    /// A subscription's poll reads `get_heads_by_stream`, and the rows it needs
+    /// by ID, in place of `get_runs_by_stream`.
+    #[tokio::test]
+    async fn stream_heads_and_rows_by_id_match_the_streams_runs() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let start = Utc::now();
+        let mut origin = None;
+        for i in 1..=5i64 {
+            let run_id = Uuid::now_v7();
+            Run::insert_run(
+                &db,
+                &run_id,
+                &data.env_id,
+                &data.stream_id,
+                Some(&data.build_id),
+                RunType::Event.as_id(),
+                origin.as_ref(),
+                &data.user_id,
+                // Not in ID order.
+                Some(start + chrono::Duration::seconds(i * 7 % 5 + 1)),
+                None,
+            )
+            .await
+            .unwrap();
+            if i % 2 == 0 {
+                Run::fail_run(&db, &run_id, "böom 💥").await.unwrap();
+            }
+            origin = Some(run_id);
+        }
+
+        for limit in [0, 1, 4, 6, 100] {
+            let runs =
+                Run::get_runs_by_stream(&db, &data.stream_id, &data.env_id, Some(limit), None)
+                    .await
+                    .unwrap();
+            assert_eq!(runs.len() as i64, limit.min(6));
+            let heads = Run::get_heads_by_stream(&db, &data.stream_id, &data.env_id, limit)
+                .await
+                .unwrap();
+            let expected: Vec<RunHead> = runs
+                .iter()
+                .map(|run| RunHead {
+                    run_id: run.run_id,
+                    origin_run_id: run.origin_run_id,
+                    run_type_id: run.run_type_id,
+                    stop_time: run.stop_time,
+                    retry_attempt: run.retry_attempt,
+                })
+                .collect();
+            assert_eq!(heads, expected);
+            // The first ID names a run that is gone.
+            let mut ids = vec![Uuid::now_v7()];
+            ids.extend(heads.iter().map(|head| head.run_id));
+            let mut by_id = Run::get_runs_by_ids(&db, &ids).await.unwrap();
+            assert_eq!(format!("{by_id:?}"), format!("{runs:?}"));
+            ids.reverse();
+            by_id.reverse();
+            let reversed = Run::get_runs_by_ids(&db, &ids).await.unwrap();
+            assert_eq!(format!("{reversed:?}"), format!("{by_id:?}"));
+        }
+        assert!(Run::get_runs_by_ids(&db, &[]).await.unwrap().is_empty());
+        for (stream_id, env_id) in [
+            (data.stream_id, Uuid::now_v7()),
+            (Uuid::now_v7(), data.env_id),
+        ] {
+            let heads = Run::get_heads_by_stream(&db, &stream_id, &env_id, 100).await;
+            assert!(heads.unwrap().is_empty());
+        }
+
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {HEADS_BY_STREAM_SQLITE}"
+        )))
+        .bind(data.stream_id)
+        .bind(data.env_id)
+        .bind(100)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan,
+            ["SEARCH run USING INDEX run_stream_start_time_idx (stream_id=?)"]
+        );
     }
 
     #[tokio::test]

@@ -716,9 +716,19 @@ async fn populated_upgrades_use_non_bypass_owner_and_reprovision_runtime_grants(
                 (rows.sibling_env, rows.org, "\"case:1\""),
                 (rows.sibling_env, rows.org, "7"),
                 (rows.other_env, rows.other_org, "\"other\""),
+                (rows.other_env, rows.other_org, "{\"a\":1}"),
             ] {
                 sqlx::query("INSERT INTO store_map_entry(org_id,env_id,store_name,key,value) VALUES($1,$2,'prefix-backfill',$3::jsonb,'1')")
                     .bind(org).bind(env).bind(key).execute(&fixture.admin).await?;
+            }
+            for (var, cron, active) in [
+                ("pending", "@at:2030-01-01T09:00:00+09:00", true),
+                ("spent", "@at:2020-01-01T00:00:00Z", false),
+                ("unreadable", "@at:soon", true),
+                ("recurring", "0 0 9 * * *", true),
+            ] {
+                sqlx::query("INSERT INTO schedule(schedule_id,build_id,cron,ns,var,active) VALUES($1,$2,$3,'::run-at',$4,$5)")
+                    .bind(Uuid::now_v7()).bind(rows.build).bind(cron).bind(var).bind(active).execute(&fixture.admin).await?;
             }
             let old_ledger = ledger(&fixture.owner).await?;
             let owner_privileged: bool = sqlx::query_scalar("SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb FROM pg_roles WHERE rolname=current_user")
@@ -732,14 +742,30 @@ async fn populated_upgrades_use_non_bypass_owner_and_reprovision_runtime_grants(
             assert_eq!(ledger(&fixture.owner).await?, final_ledger);
             // 022 adds the key text prefix reads compare, and 023 fills it in
             // for existing string keys, though the non-bypass owner updates
-            // one environment at a time.
-            let key_texts: Vec<(Uuid, String, Option<String>)> = sqlx::query_as("SELECT env_id, key::text, key_text FROM store_map_entry WHERE store_name='prefix-backfill' ORDER BY seq")
+            // one environment at a time. 064 and 065 do the same for the hash
+            // of every other key.
+            let keys: Vec<(Uuid, String, Option<String>, Option<bool>)> = sqlx::query_as("SELECT env_id, key::text, key_text, key_hash = jsonb_hash_extended(key, 0) FROM store_map_entry WHERE store_name='prefix-backfill' ORDER BY seq")
                 .fetch_all(&fixture.admin).await?;
-            assert_eq!(key_texts, [
-                (rows.sibling_env, "\"case:1\"".to_string(), Some("case:1".to_string())),
-                (rows.sibling_env, "7".to_string(), None),
-                (rows.other_env, "\"other\"".to_string(), Some("other".to_string())),
+            assert_eq!(keys, [
+                (rows.sibling_env, "\"case:1\"".to_string(), Some("case:1".to_string()), None),
+                (rows.sibling_env, "7".to_string(), None, Some(true)),
+                (rows.other_env, "\"other\"".to_string(), Some("other".to_string()), None),
+                (rows.other_env, "{\"a\": 1}".to_string(), None, Some(true)),
             ]);
+            // 053 stores when a one-time schedule is due, and 054 fills it in
+            // for the pending ones; a spent one gets it when it's armed again.
+            let run_ats = "SELECT var, to_char(run_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') FROM schedule WHERE ns='::run-at' ORDER BY var";
+            let due: Vec<(String, Option<String>)> = sqlx::query_as(run_ats).fetch_all(&fixture.admin).await?;
+            let expected = |spent: Option<&str>| [
+                ("pending", Some("2030-01-01 00:00")),
+                ("recurring", None),
+                ("spent", spent),
+                ("unreadable", None),
+            ].map(|(var, at)| (var.to_string(), at.map(str::to_string)));
+            assert_eq!(due, expected(None));
+            sqlx::query("UPDATE schedule SET active=true WHERE ns='::run-at'").execute(&fixture.admin).await?;
+            let due: Vec<(String, Option<String>)> = sqlx::query_as(run_ats).fetch_all(&fixture.admin).await?;
+            assert_eq!(due, expected(Some("2020-01-01 00:00")));
             // 020 retires management credentials: the key one issued is kept
             // but deactivated, and the management tables stay for 3.0.0
             // readers with no issuer rows and every credential revoked.
@@ -1182,6 +1208,137 @@ async fn migrations_retry_after_waiting_out_a_lock_timeout() -> TestResult {
     result
 }
 
+/// 054 updates the pending one-time schedules, then builds an index on them,
+/// while the previous release serves. A cancel that waits for one of those rows
+/// must neither be killed by, nor kill, the index build that waits for it.
+#[tokio::test]
+async fn a_cancelled_schedule_and_the_run_at_index_wait_for_each_other_in_turn() -> TestResult {
+    let Ok(admin_uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+        return Ok(());
+    };
+    // 16 is the Hot 3.0.0 schema.
+    let fixture = UpgradeDatabase::new(&admin_uri, 16).await?;
+    let result: TestResult = async {
+        let rows = ExistingRows::seed(&fixture.admin).await?;
+        for var in ["cancelled", "written"] {
+            sqlx::query("INSERT INTO schedule(schedule_id,build_id,cron,ns,var,active) VALUES($1,$2,'@at:2030-01-01T00:00:00Z','::run-at',$3,true)")
+                .bind(Uuid::now_v7()).bind(rows.build).bind(var).execute(&fixture.admin).await?;
+        }
+        let migrator = connect(&fixture.owner_uri).await?;
+        migrations_through(53).await?.run(&migrator).await?;
+
+        // A write under way holds the second row, so the update stops there
+        // with the first one locked, and the cancel of the first comes next.
+        let waiting = async |sessions: i64| {
+            for _ in 0..500 {
+                let blocked: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname=current_database() AND wait_event_type='Lock'",
+                )
+                .fetch_one(&fixture.admin)
+                .await?;
+                if blocked >= sessions {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(sqlx::Error::Protocol(format!("{sessions} sessions never waited")))
+        };
+        let server = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(fixture.admin.connect_options().as_ref().clone())
+            .await?;
+        let mut write = server.begin().await?;
+        sqlx::query("UPDATE hot.schedule SET active=active WHERE var='written'")
+            .execute(&mut *write)
+            .await?;
+        let last = migrations_through(54).await?;
+        // Without the retry of `run_migrations`, which would hide a deadlock.
+        let (migrated, cancelled) = tokio::join!(last.run(&migrator), async {
+            waiting(1).await?;
+            let cancel = sqlx::query("UPDATE hot.schedule SET active=false WHERE var='cancelled'")
+                .execute(&server);
+            let (cancelled, released) = tokio::join!(cancel, async {
+                waiting(2).await?;
+                write.commit().await
+            });
+            released?;
+            cancelled
+        });
+        assert_eq!(cancelled?.rows_affected(), 1, "the cancel goes through");
+        migrated?;
+        server.close().await;
+        migrator.close().await;
+
+        let schedules: Vec<(String, bool, bool)> = sqlx::query_as(
+            "SELECT var, active, run_at IS NOT NULL FROM hot.schedule WHERE ns='::run-at' ORDER BY var",
+        )
+        .fetch_all(&fixture.admin)
+        .await?;
+        assert_eq!(
+            schedules,
+            [("cancelled".to_string(), false, true), ("written".to_string(), true, true)]
+        );
+        fixture.upgrade().await?;
+        assert_latest_ledger(&fixture.owner).await?;
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+/// A server that doesn't check the schema version can start while migrations
+/// run. Until 065 has hashed every store key that is not a string, a read at one
+/// must fail, not report that there is no entry.
+#[tokio::test]
+async fn store_reads_by_key_hash_fail_until_every_key_has_one() -> TestResult {
+    use hot::store::Store;
+    let Ok(admin_uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+        return Ok(());
+    };
+    let fixture = UpgradeDatabase::new(&admin_uri, 63).await?;
+    let result: TestResult = async {
+        let (user, org, env) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO \"user\"(user_id,email,created_by_user_id) VALUES($1,'store@example.test',$1)")
+            .bind(user).execute(&fixture.admin).await?;
+        sqlx::query("INSERT INTO org(org_id,name,slug,created_by_user_id) VALUES($1,'store','store',$2)")
+            .bind(org).bind(user).execute(&fixture.admin).await?;
+        sqlx::query("INSERT INTO env(env_id,org_id,name,created_by_user_id) VALUES($1,$2,'production',$3)")
+            .bind(env).bind(org).bind(user).execute(&fixture.admin).await?;
+        sqlx::query("INSERT INTO store_map_entry(org_id,env_id,store_name,key,value) VALUES($1,$2,'s','7','1'),($1,$2,'s','\"7\"','2')")
+            .bind(org).bind(env).execute(&fixture.admin).await?;
+
+        let pool = db::create_db_pool(&hot::val!({
+            "uri": fixture.owner_uri.clone(),
+            "rls": {"enforce": false},
+        }))
+        .await?;
+        let store = hot::store::postgres::PgStore::new(std::sync::Arc::new(pool), org, env);
+        let (number, text) = (serde_json::json!(7), serde_json::json!("7"));
+        for through in [64, 65, 66] {
+            migrations_through(through).await?.run(&fixture.owner).await?;
+            for error in [
+                store.get("s", &number).await.err(),
+                store.increment("s", number.clone(), 1).await.err(),
+                store.delete("s", &number).await.err(),
+            ] {
+                let error = error.ok_or("a read by key hash should fail")?;
+                assert!(error.contains("store_key_hash"), "{through}: {error}");
+            }
+            assert!(store.get("s", &text).await?.is_some(), "{through}");
+        }
+        fixture.upgrade().await?;
+        assert_eq!(store.increment("s", number.clone(), 1).await?, 2);
+        assert!(store.delete("s", &number).await?);
+        assert_eq!(store.length("s").await?, 1);
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
 /// Both pollers run this at once, so it must not match its own text.
 const BUILD_SESSION: &str = "SELECT pid FROM pg_stat_activity \
      WHERE datname=current_database() AND state='active' \
@@ -1232,6 +1389,21 @@ async fn call_index_build_waits_for_old_transactions_and_replaces_a_dead_build()
         drop(build);
         dead.close().await;
         assert_eq!(valid("call_env_start_time_size_idx").await?, Some(false));
+        // A statement timeout set on the role must not cancel a build or its
+        // cleanup, and applies again to everything else.
+        fixture
+            .admin
+            .execute(sqlx::AssertSqlSafe(format!(
+                "ALTER ROLE {} IN DATABASE {} SET statement_timeout='1h'; \
+                 CREATE FUNCTION public.check_timeout() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN \
+                   IF current_query() NOT LIKE '%_sqlx_migrations%' AND current_setting('statement_timeout') <> \
+                     (CASE WHEN current_query() ~ '(-- no-transaction|^DROP INDEX CONCURRENTLY)' THEN '0' ELSE '1h' END) \
+                   THEN RAISE EXCEPTION 'statement_timeout is % in %', current_setting('statement_timeout'), current_query(); \
+                   END IF; END $$; \
+                 CREATE EVENT TRIGGER check_timeout ON ddl_command_start EXECUTE FUNCTION public.check_timeout()",
+                fixture.owner_role, fixture.database
+            )))
+            .await?;
         let until_building = |admin: PgPool| async move {
             for _ in 0..500 {
                 let session: Option<i32> = sqlx::query_scalar(BUILD_SESSION)
@@ -1291,6 +1463,10 @@ async fn call_index_build_waits_for_old_transactions_and_replaces_a_dead_build()
         });
         first?;
         second?;
+        fixture
+            .admin
+            .execute("DROP EVENT TRIGGER check_timeout")
+            .await?;
         let (still_building, migrator_blocked) = during_build.await??;
         assert!(still_building, "the build waits out the lock timeout");
         assert!(!migrator_blocked, "the second migrator queues by polling");
@@ -1361,6 +1537,346 @@ async fn runtime_refuses_missing_grants_and_a_schema_behind_its_release() -> Tes
             .to_string();
         assert!(error.contains("migration 21"), "{error}");
         assert!(error.contains("hot db migrate"), "{error}");
+        Ok(())
+    }
+    .await;
+    fixture.cleanup().await?;
+    result
+}
+
+/// The tables whose read policies `scope_lists_once_per_statement` changes, and
+/// one that reads through a changed policy, with an id for each row.
+const LISTED_TABLES: [(&str, &str); 9] = [
+    ("env", "env_id"),
+    ("run", "run_id"),
+    ("task", "task_id"),
+    ("call", "call_id"),
+    ("file", "file_id"),
+    ("blob_object", "blob_object_id"),
+    ("store_map_entry", "(key#>>'{}')::uuid"),
+    ("alert", "alert_id"),
+    ("alert_delivery", "alert_delivery_id"),
+];
+
+/// What a scope grants, stated apart from the policies.
+#[derive(Default)]
+struct Grant {
+    orgs: Vec<Uuid>,
+    envs: Vec<Uuid>,
+    /// Billing: everything these organizations and their environments own.
+    account: Vec<Uuid>,
+    /// Organizations whose environments it may list, and nothing in them.
+    directory: Vec<Uuid>,
+    /// Tables this scope reads whole.
+    whole: &'static [&'static str],
+}
+
+impl Grant {
+    /// The granted rows, read by a superuser, whom no policy restricts.
+    async fn rows(&self, admin: &PgPool, table: &str) -> TestResult<Vec<Uuid>> {
+        let id = LISTED_TABLES.iter().find(|t| t.0 == table).unwrap().1;
+        let granted = match table {
+            "env" => "r.env_id=ANY($2) OR r.org_id=ANY($3) OR r.org_id=ANY($4)",
+            "run" | "task" | "call" => {
+                "r.env_id=ANY($2) OR EXISTS(SELECT 1 FROM env e WHERE e.env_id=r.env_id AND e.org_id=ANY($3))"
+            }
+            "file" | "blob_object" => {
+                "r.org_id=ANY($1) AND (r.env_id IS NULL OR r.env_id=ANY($2)) OR r.org_id=ANY($3)"
+            }
+            "store_map_entry" => "r.org_id=ANY($1) AND r.env_id=ANY($2) OR r.org_id=ANY($3)",
+            "alert" => "r.org_id=ANY($1) AND r.env_id=ANY($2)",
+            "alert_delivery" => {
+                "EXISTS(SELECT 1 FROM alert a WHERE a.alert_id=r.alert_id AND a.org_id=ANY($1) AND a.env_id=ANY($2))"
+            }
+            _ => unreachable!("{table}"),
+        };
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {id} FROM {table} r WHERE ($5 OR {granted}) AND ($1::uuid[],$2::uuid[],$3::uuid[],$4::uuid[]) IS NOT NULL ORDER BY 1"
+        )))
+        .bind(&self.orgs)
+        .bind(&self.envs)
+        .bind(&self.account)
+        .bind(&self.directory)
+        .bind(self.whole.contains(&table))
+        .fetch_all(admin)
+        .await?)
+    }
+}
+
+async fn visible_rows(runtime: &mut sqlx::PgConnection, table: &str) -> TestResult<Vec<Uuid>> {
+    let id = LISTED_TABLES.iter().find(|t| t.0 == table).unwrap().1;
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {id} FROM {table} ORDER BY 1"
+    )))
+    .fetch_all(runtime)
+    .await?)
+}
+
+/// `scope_lists_once_per_statement` reads a scope's tenant lists once per
+/// statement instead of once per row. Under every kind of scope each table must
+/// show exactly the rows that it showed before the migration and that the scope
+/// names, and let no other row be written.
+#[tokio::test]
+async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
+    let Ok(admin_uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+        return Ok(());
+    };
+    let lists = migrations_through(i64::MAX)
+        .await?
+        .iter()
+        .find(|migration| migration.description == "scope lists once per statement")
+        .expect("the migration ships")
+        .version;
+    let fixture = UpgradeDatabase::new(&admin_uri, lists - 1).await?;
+    let result: TestResult = async {
+        fixture.provision_ok().await?;
+        let admin = &fixture.admin;
+        let ids = || std::array::from_fn::<Uuid, 4, _>(|_| Uuid::new_v4());
+        // Two accounts with a child each, and one whose environments are too
+        // many for hot.apply_scope to list.
+        let ([a, a_child, b, b_child], [a1, a2, a3, b1], [b2, large, user, _]) =
+            (ids(), ids(), ids());
+        let mut seed = admin.begin().await?;
+        // Rows no trigger would accept, whose organization doesn't own their
+        // environment, must be judged as before too.
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *seed)
+            .await?;
+        for (org, parent) in [
+            (a, None),
+            (a_child, Some(a)),
+            (b, None),
+            (b_child, Some(b)),
+            (large, None),
+        ] {
+            sqlx::query("INSERT INTO org(org_id,parent_org_id,name,slug,created_by_user_id) VALUES($1,$2,'lists',$1::uuid::text,$3)")
+                .bind(org).bind(parent).bind(user).execute(&mut *seed).await?;
+        }
+        for (env, org) in [(a1, a), (a2, a), (a3, a_child), (b1, b), (b2, b_child)] {
+            sqlx::query("INSERT INTO env(env_id,org_id,name,created_by_user_id) VALUES($1,$2,$1::uuid::text,$3)")
+                .bind(env).bind(org).bind(user).execute(&mut *seed).await?;
+        }
+        sqlx::query("INSERT INTO env(env_id,org_id,name,created_by_user_id) SELECT gen_random_uuid(),$1,n::text,$2 FROM generate_series(1,257) n")
+            .bind(large).bind(user).execute(&mut *seed).await?;
+        for insert in [
+            "INSERT INTO run(run_id,env_id,stream_id,build_id,run_type_id) SELECT gen_random_uuid(),env_id,gen_random_uuid(),gen_random_uuid(),1 FROM env",
+            "INSERT INTO task(task_id,env_id,stream_id,build_id,function_name) SELECT gen_random_uuid(),env_id,gen_random_uuid(),gen_random_uuid(),'f' FROM env",
+            "INSERT INTO call(call_id,run_id,env_id,function_name,static_scope,runtime_path,call_depth,start_time) SELECT gen_random_uuid(),gen_random_uuid(),env_id,'f','root','root',0,now() FROM env",
+            "INSERT INTO file(file_id,path,size,storage_backend,org_id,env_id,created_by_user_id) SELECT gen_random_uuid(),gen_random_uuid()::text,1,'local',o.org_id,e.env_id,o.created_by_user_id FROM org o CROSS JOIN (SELECT env_id FROM env UNION ALL SELECT NULL) e",
+            "INSERT INTO blob_object(blob_object_id,org_id,env_id,hash,size,storage_backend,storage_path) SELECT gen_random_uuid(),o.org_id,e.env_id,gen_random_uuid()::text,1,'local','p' FROM org o CROSS JOIN (SELECT env_id FROM env UNION ALL SELECT NULL) e",
+            "INSERT INTO store_map_entry(org_id,env_id,store_name,key,value) SELECT o.org_id,e.env_id,'s',to_jsonb(gen_random_uuid()::text),'1' FROM org o CROSS JOIN env e",
+            "INSERT INTO alert(alert_id,org_id,env_id,channel,data) SELECT gen_random_uuid(),o.org_id,e.env_id,'c','{}' FROM org o CROSS JOIN env e",
+            "INSERT INTO alert_delivery(alert_delivery_id,alert_id,subscription_id,destination_id) SELECT gen_random_uuid(),alert_id,gen_random_uuid(),gen_random_uuid() FROM alert",
+        ] {
+            sqlx::query(insert).execute(&mut *seed).await?;
+        }
+        seed.commit().await?;
+
+        let environment = |org_id, env_id| DatabaseScope::Environment { org_id, env_id };
+        let read_set = |orgs: &[Uuid], envs: &[Uuid]| DatabaseScope::ReadSet {
+            org_ids: orgs.to_vec(),
+            env_ids: envs.to_vec(),
+        };
+        let maintenance = |operation, org_id| DatabaseScope::Maintenance { operation, org_id };
+        let billing = |org| maintenance(MaintenanceOperation::Billing, Some(org));
+        let owns = |orgs: &[Uuid], envs: &[Uuid]| Grant {
+            orgs: orgs.to_vec(),
+            envs: envs.to_vec(),
+            ..Default::default()
+        };
+        let account = |orgs: &[Uuid]| Grant {
+            account: orgs.to_vec(),
+            ..Default::default()
+        };
+        let directory = |listed: &[Uuid], orgs: &[Uuid]| Grant {
+            orgs: orgs.to_vec(),
+            directory: listed.to_vec(),
+            ..Default::default()
+        };
+        let whole = |whole: &'static [&'static str]| Grant {
+            whole,
+            ..Default::default()
+        };
+        let nothing = Grant::default;
+        let mut scopes = vec![
+            (environment(a, a1), owns(&[a], &[a1])),
+            (environment(b_child, b2), owns(&[b_child], &[b2])),
+            // An environment of another organization grants none of its rows.
+            (environment(b, a1), owns(&[b], &[])),
+            (DatabaseScope::Organization { org_id: a }, directory(&[a], &[a])),
+            (read_set(&[a], &[a1, a2]), owns(&[a], &[a1, a2])),
+            (read_set(&[a, a_child, b], &[a1, a3, b1, a1]), owns(&[a, a_child, b], &[a1, a3, b1])),
+            (read_set(&[a], &[a1, a3, b1]), owns(&[a], &[a1])),
+            (read_set(&[a, b], &[]), owns(&[a, b], &[])),
+            (read_set(&[Uuid::new_v4()], &[a1]), nothing()),
+            (billing(a), account(&[a, a_child])),
+            (billing(a_child), account(&[a_child])),
+            (billing(b), account(&[b, b_child])),
+            (billing(large), account(&[large])),
+            (billing(Uuid::new_v4()), nothing()),
+            (maintenance(MaintenanceOperation::Queue, None), whole(&["env", "run", "task", "call"])),
+            (maintenance(MaintenanceOperation::Scheduler, None), whole(&["env", "run", "task", "call"])),
+            (
+                maintenance(MaintenanceOperation::Retention, None),
+                whole(&["env", "run", "task", "call", "file", "alert", "alert_delivery"]),
+            ),
+            (
+                maintenance(MaintenanceOperation::Alerts, None),
+                whole(&["env", "run", "task", "call", "alert", "alert_delivery"]),
+            ),
+            (maintenance(MaintenanceOperation::BlobGc, None), whole(&["env", "blob_object"])),
+            (maintenance(MaintenanceOperation::Email, None), nothing()),
+            (maintenance(MaintenanceOperation::StoreProvisioning, None), nothing()),
+            (
+                maintenance(MaintenanceOperation::OrganizationProvisioning, Some(a)),
+                directory(&[a, a_child], &[]),
+            ),
+            (DatabaseScope::User { user_id: user }, nothing()),
+        ];
+        for operation in [
+            BootstrapOperation::Authentication,
+            BootstrapOperation::Routing,
+            BootstrapOperation::Membership,
+            BootstrapOperation::Onboarding,
+        ] {
+            scopes.push((DatabaseScope::Bootstrap(operation), whole(&["env"])));
+        }
+        scopes.push((
+            DatabaseScope::Bootstrap(BootstrapOperation::BillingWebhook),
+            nothing(),
+        ));
+
+        let mut granted = Vec::new();
+        for (scope, grant) in &scopes {
+            for (table, ..) in LISTED_TABLES {
+                granted.push((scope, table, grant.rows(admin, table).await?));
+            }
+        }
+
+        // One connection throughout, so each statement stays prepared while
+        // the policies and the scope change under it.
+        let runtime = connect(&fixture.runtime_uri).await?;
+        let mut session = runtime.acquire().await?;
+        for version in [lists - 1, lists] {
+            let owner = connect(&fixture.owner_uri).await?;
+            migrations_through(version).await?.run(&owner).await?;
+            owner.close().await;
+            for plan in ["auto", "force_generic_plan"] {
+                session
+                    .execute(sqlx::AssertSqlSafe(format!("SET plan_cache_mode={plan}")))
+                    .await?;
+                for scope_rows in granted.chunks(LISTED_TABLES.len()) {
+                    let mut tx = sqlx::Connection::begin(&mut *session).await?;
+                    scope_rows[0].0.apply_to_connection(&mut tx).await?;
+                    for (scope, table, rows) in scope_rows {
+                        assert_eq!(
+                            &visible_rows(&mut tx, table).await?,
+                            rows,
+                            "{table} at {version} under {scope:?}"
+                        );
+                    }
+                    tx.rollback().await?;
+                }
+                for (table, ..) in LISTED_TABLES {
+                    assert!(visible_rows(&mut session, table).await?.is_empty());
+                }
+            }
+        }
+
+        // Applying another scope in the same transaction takes effect at the
+        // next statement, whose plan is already prepared.
+        let mut tx = sqlx::Connection::begin(&mut *session).await?;
+        let switches = granted.chunks(LISTED_TABLES.len());
+        for scope_rows in switches.clone().chain(switches.rev()) {
+            // A read set also makes the transaction read-only for good.
+            scope_rows[0].0.apply_to_connection(&mut tx).await?;
+            for (scope, table, rows) in scope_rows {
+                assert_eq!(
+                    &visible_rows(&mut tx, table).await?,
+                    rows,
+                    "{table} after switching to {scope:?}"
+                );
+            }
+        }
+        tx.rollback().await?;
+
+        // A list set without hot.apply_scope is unverified and grants nothing.
+        let mut tx = sqlx::Connection::begin(&mut *session).await?;
+        sqlx::query("SELECT set_config('hot.scope_mode','read_set',true),set_config('hot.scope_orgs',$1,true),set_config('hot.scope_envs',$2,true)")
+            .bind(serde_json::json!([a]).to_string())
+            .bind(serde_json::json!([a1]).to_string())
+            .execute(&mut *tx)
+            .await?;
+        assert!(visible_rows(&mut tx, "run").await?.is_empty());
+        assert!(visible_rows(&mut tx, "store_map_entry").await?.is_empty());
+        tx.rollback().await?;
+
+        for (scope, _) in &scopes {
+            let mut tx = sqlx::Connection::begin(&mut *session).await?;
+            scope.apply_to_connection(&mut tx).await?;
+            for (table, ..) in LISTED_TABLES {
+                // Reading a list per row is what made these policies slow.
+                let plan: Vec<String> =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN SELECT * FROM {table}")))
+                        .fetch_all(&mut *tx)
+                        .await?;
+                // `env` still parses a read set's own lists: they are its size.
+                let per_row: &[&str] = match table {
+                    "env" => &["scope_billing_org("],
+                    _ => &["scope_billing_org(", "::uuid[]", "::jsonb"],
+                };
+                for filter in plan.iter().filter(|line| line.contains("Filter: ")) {
+                    for call in per_row {
+                        assert!(!filter.contains(call), "{table}: {filter}");
+                    }
+                }
+            }
+            tx.rollback().await?;
+        }
+
+        // Reading an account never allows changing it, and an environment
+        // changes only its own rows.
+        for (scope, changed) in [
+            (billing(a), 0),
+            (DatabaseScope::Organization { org_id: a }, 0),
+            (environment(b, a1), 0),
+            (environment(a, a1), 1),
+        ] {
+            for (table, column) in [("task", "worker_id"), ("run", "agent_type")] {
+                let mut tx = sqlx::Connection::begin(&mut *session).await?;
+                scope.apply_to_connection(&mut tx).await?;
+                let update = format!("UPDATE {table} SET {column}='changed'");
+                assert_eq!(
+                    sqlx::query(sqlx::AssertSqlSafe(update))
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected(),
+                    changed,
+                    "{table} under {scope:?}"
+                );
+                tx.rollback().await?;
+            }
+        }
+        let mut tx = sqlx::Connection::begin(&mut *session).await?;
+        read_set(&[a], &[a1]).apply_to_connection(&mut tx).await?;
+        assert!(
+            sqlx::query("UPDATE task SET worker_id='changed'")
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await?;
+        let mut tx = sqlx::Connection::begin(&mut *session).await?;
+        environment(a, a1).apply_to_connection(&mut tx).await?;
+        assert!(
+            sqlx::query("INSERT INTO store_map_entry(org_id,env_id,store_name,key,value) VALUES($1,$2,'s','\"forged\"','1')")
+                .bind(b)
+                .bind(b1)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await?;
         Ok(())
     }
     .await;

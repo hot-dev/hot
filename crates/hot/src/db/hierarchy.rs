@@ -1,3 +1,4 @@
+use ahash::AHashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -126,32 +127,36 @@ pub async fn build_hierarchy(
 
 /// Build tree structure from flat call list
 fn build_tree(calls: &[CallHeader]) -> Vec<HierarchyNode> {
-    // Get root calls (no parent)
-    let root_calls: Vec<&CallHeader> = calls
-        .iter()
-        .filter(|c| c.parent_call_id.is_none())
-        .collect();
+    // Index each call's children, in list order. Root calls have no parent; a
+    // call whose parent is not in the list is never reached.
+    let mut children: AHashMap<Option<Uuid>, Vec<&CallHeader>> = AHashMap::new();
+    for call in calls {
+        children.entry(call.parent_call_id).or_default().push(call);
+    }
 
-    // Build tree recursively
-    root_calls
-        .iter()
-        .map(|call| build_call_node(call, calls))
+    build_call_nodes(None, &children)
+}
+
+/// Build the nodes of the calls made by `parent`, with their children
+fn build_call_nodes(
+    parent: Option<Uuid>,
+    children: &AHashMap<Option<Uuid>, Vec<&CallHeader>>,
+) -> Vec<HierarchyNode> {
+    children
+        .get(&parent)
+        .into_iter()
+        .flatten()
+        .map(|call| build_call_node(call, children))
         .collect()
 }
 
 /// Build a call node with its children
-fn build_call_node(call: &CallHeader, all_calls: &[CallHeader]) -> HierarchyNode {
-    // Get child calls
-    let child_calls: Vec<&CallHeader> = all_calls
-        .iter()
-        .filter(|c| c.parent_call_id == Some(call.call_id))
-        .collect();
-
+fn build_call_node(
+    call: &CallHeader,
+    children_by_parent: &AHashMap<Option<Uuid>, Vec<&CallHeader>>,
+) -> HierarchyNode {
     // Build children recursively
-    let mut children: Vec<HierarchyNode> = child_calls
-        .iter()
-        .map(|child_call| build_call_node(child_call, all_calls))
-        .collect();
+    let mut children = build_call_nodes(Some(call.call_id), children_by_parent);
 
     // Sort children by start time
     children.sort_by_key(|a| a.start_time());
@@ -205,6 +210,71 @@ mod tests {
             "$val": {"id": "abc", "size": 12345},
         }));
         assert_eq!(slim_flow(&flow), None);
+    }
+
+    fn call(id: u128, parent: Option<u128>, started_ms: i64) -> CallHeader {
+        CallHeader {
+            call_id: Uuid::from_u128(id),
+            run_id: Uuid::nil(),
+            function_name: format!("f{id}"),
+            static_scope: String::new(),
+            parent_call_id: parent.map(Uuid::from_u128),
+            call_depth: 0,
+            start_time: DateTime::from_timestamp_millis(started_ms).unwrap(),
+            stop_time: None,
+            duration_us: None,
+            runtime_path: None,
+            has_args: false,
+            has_return_value: false,
+            flow: None,
+            file: None,
+            line: None,
+            column: None,
+            position: None,
+        }
+    }
+
+    /// Each node as `name(children)`.
+    fn outline(nodes: &[HierarchyNode]) -> String {
+        let nodes: Vec<String> = nodes
+            .iter()
+            .map(|node| match node {
+                HierarchyNode::Call { name, children, .. } if children.is_empty() => name.clone(),
+                HierarchyNode::Call { name, children, .. } => {
+                    format!("{name}({})", outline(children))
+                }
+                HierarchyNode::Var { name, .. } => name.clone(),
+            })
+            .collect();
+        nodes.join(" ")
+    }
+
+    #[test]
+    fn tree_nests_calls_in_start_order_and_drops_orphans() {
+        assert_eq!(outline(&build_tree(&[])), "");
+        // Listed by start time, where a child can come before its parent and
+        // calls that start together keep their listed order.
+        let calls = [
+            call(5, Some(2), 1),
+            call(1, None, 2),
+            call(2, Some(1), 3),
+            call(4, Some(1), 3),
+            call(3, Some(1), 3),
+            call(8, Some(99), 4),
+            call(9, Some(8), 5),
+            call(6, None, 6),
+            call(7, Some(2), 7),
+            call(10, Some(10), 8),
+        ];
+        assert_eq!(outline(&build_tree(&calls)), "f1(f2(f5 f7) f4 f3) f6");
+        // Children are put in start order; roots stay as listed.
+        let calls = [
+            call(1, None, 9),
+            call(2, None, 1),
+            call(3, Some(1), 8),
+            call(4, Some(1), 7),
+        ];
+        assert_eq!(outline(&build_tree(&calls)), "f1(f4 f3) f2");
     }
 
     #[test]

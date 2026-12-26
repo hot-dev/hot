@@ -5391,3 +5391,116 @@ async fn test_get_run_rehydrates_spilled_result() {
     // The API caller sees the full original value, not a BlobRef map.
     assert_eq!(json["data"]["result"]["result"], payload);
 }
+
+/// Every list that shows payloads shows each row its own, next to rows that
+/// were never spilled and one whose blob can't be read.
+#[tokio::test]
+async fn test_lists_rehydrate_each_spilled_payload() {
+    let db = create_test_db().await;
+    let (_api_key_id, api_key) = create_test_api_key(&db.0).await;
+    let (org_id, user_id) = hot::db::get_default_org_and_user_ids(&db.0).await.unwrap();
+    let env = Env::get_default_env(&db.0).await.unwrap();
+    let (blob_store, _temp_dir) = build_blob_store(&db).await;
+    let DatabasePool::Sqlite(pool) = &*db.0 else {
+        panic!("Expected SQLite database for tests");
+    };
+    let project_id = create_test_project(&db.0, &env.env_id, &user_id).await;
+    let build_id = create_test_build(&db.0, &project_id, &user_id, false).await;
+    let scope = hot::blob::BlobScope {
+        org_id,
+        env_id: Some(env.env_id),
+        run_id: None,
+    };
+
+    let event_id = Uuid::now_v7();
+    let mut results = std::collections::HashMap::new();
+    let mut event_data = std::collections::HashMap::new();
+    for i in 0..5 {
+        let large = |c: &str| c.repeat(2000 + i);
+        let payload = match i {
+            0 => val!({"n": 0}),
+            1 => val!({"n": 1, "a": (large("é")), "b": [(large("b"))]}),
+            _ => val!({"n": (i as i64), "a": (large("a"))}),
+        };
+        let mut stored = Vec::new();
+        for kind in ["run", "event"] {
+            let spilled = blob_store
+                .spill_large_val(
+                    payload.clone(),
+                    scope,
+                    hot::blob::SpillSource::Manual,
+                    Some(&format!("{kind}-{i}")),
+                )
+                .await
+                .unwrap();
+            stored.push(serde_json::to_value(&spilled).unwrap());
+        }
+        let shown = |stored: &Value| match i {
+            4 => stored.clone(),
+            _ => serde_json::to_value(&payload).unwrap(),
+        };
+
+        let (run_id, stream_id) = create_test_run(&db.0, &env.env_id, &build_id, &user_id).await;
+        let id = if i == 0 { event_id } else { Uuid::now_v7() };
+        Event::insert_event(
+            &db.0,
+            &id,
+            &env.env_id,
+            &stream_id,
+            "test.event",
+            &stored[1],
+            chrono::Utc::now(),
+            &user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE run SET event_id = ?, result = ? WHERE run_id = ?")
+            .bind(event_id)
+            .bind(stored[0].to_string())
+            .bind(run_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        results.insert(run_id.to_string(), shown(&stored[0]));
+        event_data.insert(id.to_string(), shown(&stored[1]));
+    }
+    sqlx::query("UPDATE blob_ref SET active = 0 WHERE source_id IN ('run-4', 'event-4')")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let api_v1_routes = axum::Router::new()
+        .route("/v1/runs", axum::routing::get(hot_api::handlers::list_runs))
+        .route(
+            "/v1/events",
+            axum::routing::get(hot_api::handlers::list_events),
+        )
+        .route(
+            "/v1/events/{event_id}/runs",
+            axum::routing::get(hot_api::handlers::get_event_runs),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            db.clone(),
+            hot_api::auth::api_key_auth_middleware,
+        ));
+    let app = axum::Router::new()
+        .merge(api_v1_routes)
+        .layer(axum::Extension(Some(blob_store.clone())))
+        .with_state(db.clone());
+
+    let event_runs = format!("/v1/events/{event_id}/runs");
+    for (uri, id, field, expected) in [
+        ("/v1/runs", "run_id", "result", &results),
+        (event_runs.as_str(), "run_id", "result", &results),
+        ("/v1/events", "event_id", "event_data", &event_data),
+    ] {
+        let (status, json) = make_request(&app, Method::GET, uri, &api_key, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let rows = json["data"].as_array().unwrap();
+        assert_eq!(rows.len(), expected.len(), "{uri}");
+        for row in rows {
+            assert_eq!(row[field], expected[row[id].as_str().unwrap()], "{uri}");
+        }
+    }
+}

@@ -23,6 +23,7 @@ mod http_signup_policy;
 mod http_stores;
 mod http_sub_orgs;
 mod http_unknown_address;
+mod postgres_project_dashboard;
 mod postgres_scope;
 mod postgres_signup_policy;
 mod signup_flow;

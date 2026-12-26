@@ -5,10 +5,12 @@ use crate::lang::bytecode::{
     RegisterId, ScopeType,
 };
 use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::emitter::{CallCap, CallCounter};
 use crate::lang::moves::flag;
 use crate::lang::runtime::error::RuntimeError;
 use crate::lang::runtime::jit::{
-    CallNames, CodeMemoryStatus, JitConfig, JitFunctionProfile, JitRuntimeState, ParamArrows,
+    CallNames, CallTracing, CodeMemoryStatus, JitConfig, JitFunctionProfile, JitRuntimeState,
+    ParamArrows,
 };
 use crate::lang::runtime::native_core::NativeCoreShadows;
 use crate::val::Val;
@@ -17,10 +19,12 @@ use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use uuid::Uuid;
 
+mod built;
 mod constraints;
+pub(crate) mod native_wrapper;
 pub(crate) use constraints::ParamCheck;
 
 /// Default maximum Hot-level recursion depth. Each user-visible function call
@@ -316,11 +320,88 @@ impl FailureState {
 /// an argument count when it has no other (see `Vm::local_dispatch`).
 type LocalDispatch = (Arc<str>, Option<(FunctionId, usize)>);
 
-/// Thread-safe failure state holder
-#[derive(Debug)]
+/// The failure a VM recorded. `failed` says that `failure` holds one, so
+/// both change under `failure`'s lock.
+#[derive(Debug, Default)]
 pub struct VmFailureState {
-    pub failed: AtomicBool,
-    pub failure: RwLock<Option<FailureState>>,
+    failed: AtomicBool,
+    failure: RwLock<Option<FailureState>>,
+    /// For a branch of a `parallel` flow, the state of the VM that runs the
+    /// flow. A failure there is the branch's too, but not the branch's to
+    /// clear.
+    flow: Option<Arc<VmFailureState>>,
+}
+
+impl VmFailureState {
+    /// The state of one branch of a flow that a VM with the state `flow` runs.
+    fn of_branch(flow: &Arc<VmFailureState>) -> Arc<Self> {
+        Arc::new(Self {
+            flow: Some(Arc::clone(flow)),
+            ..Self::default()
+        })
+    }
+
+    /// Record `failure`, and return true, unless one is recorded: the first
+    /// one wins.
+    pub(crate) fn set(&self, failure: FailureState) -> bool {
+        let mut recorded = self.failure.write().unwrap_or_else(|e| e.into_inner());
+        if recorded.is_some() {
+            return false;
+        }
+        *recorded = Some(failure);
+        self.failed.store(true, Ordering::Release);
+        true
+    }
+
+    /// Clear this state's own failure, and no flow's.
+    pub(crate) fn reset(&self) {
+        let mut recorded = self.failure.write().unwrap_or_else(|e| e.into_inner());
+        self.failed.store(false, Ordering::Release);
+        *recorded = None;
+    }
+
+    /// Whether this VM has failed, or a flow it runs a branch of.
+    #[inline]
+    pub(crate) fn has_failed(&self) -> bool {
+        let mut state = self;
+        loop {
+            if state.failed.load(Ordering::Acquire) {
+                return true;
+            }
+            match &state.flow {
+                Some(flow) => state = flow,
+                None => return false,
+            }
+        }
+    }
+
+    /// The failure [`Self::has_failed`] tells of, this state's own first.
+    pub(crate) fn get(&self) -> Option<FailureState> {
+        let mut state = self;
+        loop {
+            if let Some(failure) = state.own() {
+                return Some(failure);
+            }
+            state = state.flow.as_deref()?;
+        }
+    }
+
+    fn own(&self) -> Option<FailureState> {
+        if !self.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.failure
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Make the failure a branch ended with its flow's.
+    fn publish(&self) {
+        if let (Some(flow), Some(failure)) = (&self.flow, self.own()) {
+            flow.set(failure);
+        }
+    }
 }
 
 /// Cancellation state that can be shared across threads for parallel execution
@@ -364,6 +445,7 @@ pub(crate) struct VmHostContext {
     sorted_key_indices: Option<Arc<Vec<usize>>>,
     meta_calls_read: Arc<AtomicBool>,
     run_row_memo: Arc<crate::db::run::RunRowMemo>,
+    zip_directories: Arc<crate::lang::hot::zip::Directories>,
 }
 
 /// Thread-safe cancellation state holder
@@ -603,12 +685,19 @@ fn is_moved_binding(value: &Val) -> bool {
     matches!(value, Val::Box(boxed) if boxed.as_any().is::<MovedBinding>())
 }
 
-/// Whether taking `value` out of its binding is worth it and safe: a Vec
-/// or a Map is what a writer copies while it is shared. A callable value
-/// stays, since a call through its name looks the binding up when it runs.
+/// Whether `holed` (see `LexicalScope::holed`) has the variable at `position`.
+fn is_holed(holed: u64, position: usize) -> bool {
+    holed != 0 && position < 64 && holed & (1 << position) != 0
+}
+
+/// Whether taking `value` out of its binding is worth it and safe: a Vec,
+/// a Map or a long Str is what a writer copies while it is shared. A callable
+/// value stays, since a call through its name looks the binding up when it
+/// runs; a Str that names a function is short.
 fn is_takeable(value: &Val) -> bool {
     match value {
         Val::Vec(_) => true,
+        Val::Str(text) => text.is_long(),
         Val::Map(map) => !matches!(
             crate::val::tagged_type_name(map),
             Some("::hot::type/Fn" | "::hot::type/FunctionAlias")
@@ -642,6 +731,10 @@ pub(crate) type NameMap<K, V> = IndexMap<K, V, std::hash::BuildHasherDefault<aha
 pub struct LexicalScope {
     /// Variables in this scope (ordered by insertion)
     variables: NameMap<String, Val>,
+    /// The variables a part was taken out of, as a bit for each of the first
+    /// 64 (see `VirtualMachine::take_field`). Only the loads the plan marked
+    /// for it may read one.
+    holed: u64,
     /// Local type implementations in this scope: (source_type, target_type) -> implementation_function_name
     local_implementations: NameMap<(String, String), String>,
     /// The frame of a call to a top-level function. A name lookup that
@@ -708,61 +801,26 @@ pub struct FlowContext {
     parallel: Option<Box<ParallelFlowContext>>,
 }
 
-/// Call execution context for tracking function invocations
+/// A call of a function that is running, while calls are traced or counted.
 #[derive(Debug, Clone)]
-pub struct CallContext {
-    /// Unique identifier for this call execution
-    pub call_id: uuid::Uuid,
-    /// Function name being called
-    pub function_name: String,
-    /// Static scope path from AST (e.g., "::demo::schedule/send-daily-newsletter")
-    pub static_scope: String,
-    /// Parent call ID (for nested calls)
-    pub parent_call_id: Option<uuid::Uuid>,
+struct CallContext {
+    /// Nil for a call that is only counted.
+    call_id: Uuid,
+    function: FunctionId,
     /// Call depth (0 = top-level, 1 = first nested call, etc.)
-    pub call_depth: usize,
-    /// Start time of this call (relative to run start)
-    pub start_time: chrono::DateTime<chrono::Utc>,
-    /// Monotonic start instant for precise timing
-    pub start_instant: std::time::Instant,
+    call_depth: usize,
+    /// When the call started. A call that is only counted doesn't say.
+    start_time: chrono::DateTime<chrono::Utc>,
 }
 
-impl CallContext {
-    pub fn new(
-        function_name: String,
-        static_scope: String,
-        parent_call_id: Option<uuid::Uuid>,
-        call_depth: usize,
-        run_start_time: chrono::DateTime<chrono::Utc>,
-        run_start_instant: std::time::Instant,
-    ) -> Self {
-        let now_instant = std::time::Instant::now();
-        let elapsed = now_instant.duration_since(run_start_instant);
-        let start_time = run_start_time
-            + chrono::Duration::from_std(elapsed).unwrap_or(chrono::Duration::zero());
-
-        Self {
-            call_id: Uuid::now_v7(),
-            function_name,
-            static_scope,
-            parent_call_id,
-            call_depth,
-            start_time,
-            start_instant: now_instant,
-        }
-    }
-
-    /// Generate runtime execution path for this call
-    /// Format: "call_<call_id>" or "call_<parent_id>/call_<call_id>" for nested calls
-    pub fn runtime_path(&self) -> String {
-        format!("call_{}", self.call_id)
-    }
-
-    /// Calculate duration in microseconds from start_time to now
-    pub fn duration_us(&self) -> i64 {
-        let end_time = chrono::Utc::now();
-        (end_time - self.start_time).num_microseconds().unwrap_or(0)
-    }
+/// How a VM traces its calls, and what it needs to.
+enum CallTrace {
+    /// To be found out by the next call: the emitter or the run changed.
+    Unknown,
+    Off,
+    Recording(Option<Arc<CallCap>>),
+    /// The run has passed its cap.
+    Counting(CallCounter),
 }
 
 /// Deferred variable thunk for TRUE parallel execution
@@ -793,6 +851,7 @@ impl LexicalScope {
     pub fn root_namespace() -> Self {
         Self {
             variables: NameMap::default(),
+            holed: 0,
             local_implementations: NameMap::default(),
             is_boundary: false,
             frame_id: 0,
@@ -808,6 +867,7 @@ impl LexicalScope {
     pub fn new(scope_type: ScopeType, _parent_depth: Option<usize>) -> Self {
         Self {
             variables: NameMap::default(),
+            holed: 0,
             local_implementations: NameMap::default(),
             is_boundary: false,
             frame_id: NEXT_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -833,6 +893,22 @@ impl LexicalScope {
                 .insert(name.clone(), args.get(idx).cloned().unwrap_or(Val::Null));
         }
         frame
+    }
+
+    /// The value of `name` here, for a lookup no plan knows of. `Err` when
+    /// it, or a part of it, was moved out.
+    fn held(&self, name: &str) -> Option<Result<&Val, ()>> {
+        let (position, _, value) = self.variables.get_full(name)?;
+        let whole = !is_moved_binding(value) && !is_holed(self.holed, position);
+        Some(whole.then_some(value).ok_or(()))
+    }
+
+    /// Bind `name`, in place of what it was bound to here.
+    fn bind(&mut self, name: String, value: Val) {
+        let (position, _) = self.variables.insert_full(name, value);
+        if position < 64 {
+            self.holed &= !(1 << position);
+        }
     }
 
     /// Add a local type implementation to this scope
@@ -867,11 +943,43 @@ macro_rules! static_key {
     }};
 }
 
+/// The contents of `storage` when nothing else holds it. A cache that knows
+/// it by its `ShapeIdentity` is no holder, and forgets it here.
+fn sole_holder<T: Clone>(storage: &mut Arc<T>) -> Option<&mut T> {
+    if Arc::strong_count(storage) != 1 {
+        return None;
+    }
+    Some(Arc::make_mut(storage))
+}
+
 /// Take the Vec or Map at `key` out of `object`, to be written and put back
-/// there (`moves::flag::PART`). Null keeps its place. `None`, with nothing
-/// taken, when something else holds the object too, or when reading the part
-/// does more than look it up. Compiled code takes parts with it too.
+/// there (`moves::flag::PART`). Null keeps its place. A part that is
+/// not worth taking stays, and is copied. `None`, with nothing taken, when
+/// something else holds the object too, or when reading the part does more
+/// than look it up. Compiled code takes parts with it too.
 pub(crate) fn take_part_of(object: &mut Val, key: &Val) -> Option<Val> {
+    replace_part_of(object, key, Val::Null).map(|(part, _)| part)
+}
+
+/// [`take_part_of`], for a part that is not read there again
+/// (`moves::flag::FIELD`). What it leaves fails a read. Also whether it left
+/// that, and not the part it copied.
+pub(crate) fn take_field_of(object: &mut Val, key: &Val) -> Option<(Val, bool)> {
+    // Reading a part looks through every constructed value around it, and a
+    // spread, which may come next, only through the outermost.
+    if let Val::Map(map) = &*object
+        && crate::val::is_tagged_wrapper(map)
+        && let Some(Val::Map(held)) = map.get(static_key!("$val"))
+        && crate::val::hot_tag(held).is_some()
+    {
+        return None;
+    }
+    replace_part_of(object, key, Val::Box(Box::new(MovedBinding)))
+}
+
+/// Take the part at `key` out of `object`, leaving `hole` in its place. The
+/// flag is false when the part was copied, and stayed.
+fn replace_part_of(object: &mut Val, key: &Val, hole: Val) -> Option<(Val, bool)> {
     fn part<'a>(object: &'a mut Val, key: &Val) -> Option<&'a mut Val> {
         match object {
             Val::Map(map) => {
@@ -881,26 +989,34 @@ pub(crate) fn take_part_of(object: &mut Val, key: &Val) -> Option<Val> {
                     Some(_) if crate::val::is_tagged_wrapper(map) => true,
                     Some(_) => return None,
                 };
-                let map = Arc::get_mut(map)?;
+                let map = sole_holder(map)?;
                 if wrapped {
                     part(map.get_mut(static_key!("$val"))?, key)
                 } else {
                     map.get_mut(key)
                 }
             }
+            Val::Vec(items) if items.shares_items() => None,
             Val::Vec(items) => {
                 let index = match key {
                     Val::Int(index) => usize::try_from(*index).ok()?,
                     Val::Str(index) => index.parse().ok()?,
                     _ => return None,
                 };
-                Arc::get_mut(items)?.get_mut(index)
+                sole_holder(items)?.get_mut(index)
             }
             _ => None,
         }
     }
     let part = part(object, key)?;
-    (is_takeable(part) && !part.is_err()).then(|| std::mem::replace(part, Val::Null))
+    if is_takeable(part) {
+        return (!part.is_err()).then(|| (std::mem::replace(part, hole), true));
+    }
+    match part {
+        Val::Null | Val::Box(_) | Val::Map(_) => None,
+        // Looking it up again would find the same.
+        _ => Some((part.clone(), false)),
+    }
 }
 
 /// Default number of engine threads for parallel execution
@@ -951,6 +1067,21 @@ struct OverloadSet {
     /// holds can settle a tie between them.
     by_contents: bool,
 }
+
+/// What the VMs of a run have read from their program to dispatch calls. A
+/// branch's VM takes from here what it would otherwise read again, and keeps
+/// it in its own caches.
+#[derive(Default)]
+struct DispatchTables {
+    param_types: parking_lot::RwLock<AHashMap<FunctionId, Option<Arc<[String]>>>>,
+    overload_sets: parking_lot::RwLock<AHashMap<FunctionId, Option<Arc<OverloadSet>>>>,
+    constraint_specs: parking_lot::RwLock<Arc<constraints::ConstraintSpecCache>>,
+}
+
+/// A table a VM took from [`DispatchTables`]: every call clones it, and would
+/// contend with the other branches for the shared count.
+#[allow(clippy::redundant_allocation)]
+type TakenTable<T> = std::rc::Rc<Arc<T>>;
 
 /// The overload that takes a call's arguments best by their types.
 #[derive(Clone)]
@@ -1382,6 +1513,104 @@ fn current_pre_admitted_execution() -> Option<(uuid::Uuid, uuid::Uuid, uuid::Uui
     PRE_ADMITTED_EXECUTION.with(|cell| cell.get())
 }
 
+/// A VM's configuration, and what the VM reads from it.
+#[derive(Clone)]
+struct VmSettings {
+    conf: Val,
+    thread_count: usize,
+    isolation_enabled: bool,
+    jit: JitConfig,
+    code_memory_status: CodeMemoryStatus,
+}
+
+impl VmSettings {
+    fn new(conf: Val) -> Self {
+        Self {
+            // Matches hot.engine.threads in hot.hot
+            thread_count: conf
+                .get_int_or_default("engine.threads", DEFAULT_ENGINE_THREADS as i64)
+                .max(1) as usize,
+            // Matches hot.engine.isolation in hot.hot
+            isolation_enabled: conf.get_bool_or_default("engine.isolation", false),
+            jit: JitConfig::from_conf(&conf),
+            code_memory_status: CodeMemoryStatus::detect(),
+            conf,
+        }
+    }
+}
+
+/// What the VMs that run a VM's `parallel` branches or `pmap` workers start
+/// with (see [`VirtualMachine::fork`]).
+pub(crate) struct VmFork {
+    program: Arc<BytecodeProgram>,
+    hot_ast: Option<Arc<crate::lang::ast::HotAst>>,
+    function_mapping: Arc<IndexMap<String, FunctionId>>,
+    core_functions: Arc<IndexMap<String, FunctionId>>,
+    type_implementations: Arc<IndexMap<(String, String), String>>,
+    core_variables: Arc<CoreVariableRegistry>,
+    dispatch_tables: Arc<DispatchTables>,
+    settings: VmSettings,
+    host_context: Arc<VmHostContext>,
+    namespace_variables: Arc<NamespaceVars>,
+    current_namespace: String,
+    parallel_depth: usize,
+    call_depth: usize,
+}
+
+impl VmFork {
+    /// A VM for one branch or worker.
+    pub(crate) fn vm(&self) -> VirtualMachine {
+        let mut vm = VirtualMachine::with_settings(
+            Arc::clone(&self.program),
+            self.hot_ast.clone(),
+            Arc::clone(&self.function_mapping),
+            Arc::clone(&self.core_functions),
+            Arc::clone(&self.type_implementations),
+            Arc::clone(&self.core_variables),
+            self.settings.clone(),
+        );
+        vm.dispatch_tables = Arc::clone(&self.dispatch_tables);
+        vm.inherit_host_context(&self.host_context);
+        // It runs the program without initializing its namespaces, so it
+        // needs them as they are: a branch can call functions that switch
+        // namespaces and read package-level constants.
+        vm.namespace_variables = Arc::clone(&self.namespace_variables);
+        vm.current_namespace = self.current_namespace.clone();
+        vm.inherit_parallel_depths(self.parallel_depth, self.call_depth);
+        vm
+    }
+
+    /// Define `variables` in the current namespace of the VMs to come.
+    fn define(&mut self, variables: &IndexMap<String, Val>) {
+        for (name, value) in variables {
+            insert_into_namespaces(
+                &mut self.namespace_variables,
+                &self.current_namespace,
+                name.clone(),
+                value.clone(),
+            );
+        }
+    }
+}
+
+/// Insert a variable into `namespace` using copy-on-write on the shared
+/// `NamespaceVars` map so untouched static namespaces remain zero-copy shared.
+fn insert_into_namespaces(
+    namespaces: &mut Arc<NamespaceVars>,
+    namespace: &str,
+    name: String,
+    value: Val,
+) {
+    let outer = Arc::make_mut(namespaces);
+    if let Some(ns_arc) = outer.get_mut(namespace) {
+        Arc::make_mut(ns_arc).insert(name, value);
+    } else {
+        let mut ns_map = IndexMap::new();
+        ns_map.insert(name, value);
+        outer.insert(namespace.to_string(), Arc::new(ns_map));
+    }
+}
+
 /// High-performance virtual machine for Hot bytecode
 pub struct VirtualMachine {
     pub program: Arc<BytecodeProgram>,
@@ -1407,6 +1636,10 @@ pub struct VirtualMachine {
     flow_frame_base: usize,
     /// Call context stack for tracking function invocations and runtime paths
     call_stack: Vec<CallContext>,
+    call_trace: CallTrace,
+    /// How many calls compiled code has open to itself, below the call the VM
+    /// is running for it. They have no context in `call_stack`.
+    native_calls_open: usize,
     /// Hot AST for namespace and metadata access
     hot_ast: Option<Arc<crate::lang::ast::HotAst>>,
     /// Qualified names whose AST initializers `lookup_qualified_variable`
@@ -1432,6 +1665,8 @@ pub struct VirtualMachine {
     pub(crate) current_namespace: String,
     /// Engine event emitter for variable tracking
     emitter: Option<Arc<dyn crate::lang::emitter::EngineEventEmitter>>,
+    /// Clears what the thread keeps to record values again, once this VM goes.
+    _thread_records: crate::lang::emitter::database::ThreadRecords,
     /// Execution context for emitter events
     execution_context: Option<crate::lang::event::ExecutionContext>,
     /// Last durable admission on this VM; retries also deduplicate in SQL.
@@ -1484,9 +1719,11 @@ pub struct VirtualMachine {
     /// through to its base.
     pub(crate) exact_check: bool,
     /// Constraint specs of named types, from the program's table.
-    constraint_spec_cache: constraints::ConstraintSpecCache,
+    constraint_spec_cache: Arc<constraints::ConstraintSpecCache>,
     /// What the checks read of the type names values are tagged with.
     tag_cache: std::cell::RefCell<constraints::TagCache>,
+    /// Collections known to be stored by a constructor as they are.
+    built_cache: built::BuiltCache,
     /// Set by `ProvenArgs` for the call that follows it.
     pub(crate) pending_proven: Option<(FunctionId, u64)>,
     /// The running call's proven arguments: its function, and the
@@ -1499,10 +1736,9 @@ pub struct VirtualMachine {
     /// Hashes of the `ctx` defaults this run uses: values in source code, not
     /// secrets, even under a key declared secret.
     pub ctx_default_hashes: AHashSet<u64>,
-    /// Engine configuration (includes thread count, etc.)
-    conf: Val,
-    /// Thread count for parallel execution (cached from conf)
-    thread_count: usize,
+    /// Engine configuration, and the thread count, isolation mode and JIT
+    /// configuration read from it.
+    settings: VmSettings,
     /// Function dispatch cache: maps (function_name_hash, arity) → FunctionId.
     /// Avoids repeated string formatting and multi-map probing in unified_function_lookup.
     /// Populated lazily on first resolution; valid for the lifetime of the program.
@@ -1514,14 +1750,16 @@ pub struct VirtualMachine {
     /// Used by the `CallUserFunction` opcode handler to apply implicit
     /// `Source -> Target` coercions when the runtime arg types differ from
     /// the declared param types (the type checker has already vetted the call).
-    coercion_param_cache: AHashMap<FunctionId, Option<std::rc::Rc<[String]>>>,
+    coercion_param_cache: AHashMap<FunctionId, Option<TakenTable<[String]>>>,
     /// The arrow `implicit_arrow` found for a value type and parameter type,
     /// misses included: a scan of the arrows for each call is too slow.
     coercion_target_cache: AHashMap<String, AHashMap<String, Option<(String, String)>>>,
     /// Per-function-id cache of the same-arity overload set a function belongs
     /// to (`None` when it has no same-arity siblings), used for runtime
     /// overload dispatch (`overload_for_args`).
-    overload_set_cache: AHashMap<FunctionId, Option<std::rc::Rc<OverloadSet>>>,
+    overload_set_cache: AHashMap<FunctionId, Option<TakenTable<OverloadSet>>>,
+    /// Where these two caches, and `constraint_spec_cache`, look first.
+    dispatch_tables: Arc<DispatchTables>,
     /// Overload chosen per (resolved function, runtime argument type names)
     /// hash, so repeated calls skip ranking.
     /// `None` where no overload accepts the arguments' types.
@@ -1535,6 +1773,8 @@ pub struct VirtualMachine {
     /// For each function compiled code has called: its short name when it
     /// is a core function with a direct path (see `core_fast_name`).
     core_fast_names: AHashMap<FunctionId, Option<&'static str>>,
+    /// The functions that only wrap a native, which calls reach directly.
+    native_wrappers: native_wrapper::NativeWrappers,
     /// Per-function cache of detected HOF fusion pipelines. The plans depend
     /// only on the function's (immutable) instruction list and the program, so
     /// they are computed once on first invocation instead of rescanning the
@@ -1558,9 +1798,16 @@ pub struct VirtualMachine {
     /// Whether this run's row is known to be in the database. Shared with
     /// worker VMs so parallel branches insert it once between them.
     run_row_memo: Arc<crate::db::run::RunRowMemo>,
+    /// The zip archives read last, parsed. Shared with worker VMs, so that
+    /// parallel branches reading one archive parse it once between them.
+    zip_directories: Arc<crate::lang::hot::zip::Directories>,
     /// The name of a binding that was read after its value was taken (see
     /// `note_moved_read`), until the instruction that read it fails.
     moved_read: std::cell::RefCell<Option<String>>,
+    /// The variable a `LoadVar` marked `moves::flag::FIELD` has just read
+    /// (its scope, and its position there), for the property access after it.
+    /// `None` when that access must leave the variable whole.
+    field_source: Option<(usize, usize)>,
     /// The program's closures over functions declared in bodies, by the
     /// function's qualified name, to their constants: for the first
     /// `.0` constants of the program (see `stand_in_closure`).
@@ -1579,8 +1826,6 @@ pub struct VirtualMachine {
     failure_state: Arc<VmFailureState>,
     /// Cancellation state (thread-safe for parallel execution)
     cancellation_state: Arc<VmCancellationState>,
-    /// Isolation mode for multi-tenant environments (cached from conf)
-    isolation_enabled: bool,
     /// Stream publisher for real-time stream data delivery
     stream_publisher: Option<Arc<crate::stream::StreamPubSub>>,
     /// Task queue for enqueuing task requests (set by worker infrastructure)
@@ -1783,33 +2028,65 @@ impl VirtualMachine {
         core_variables: Arc<CoreVariableRegistry>,
         conf: Option<Val>,
     ) -> Self {
+        let mut vm = Self::with_settings(
+            program,
+            hot_ast,
+            function_mapping,
+            core_functions,
+            type_implementations,
+            core_variables,
+            VmSettings::new(conf.unwrap_or_else(Val::map_empty)),
+        );
+
+        // Ensure the default namespace has a ns variable. Failure here would
+        // indicate an internal setup bug, not user input — log and continue with
+        // an empty namespace so we never panic during VM construction.
+        if let Err(e) = vm.ensure_namespace_has_ns_variable("::hot::main") {
+            tracing::error!(
+                error = %e,
+                "Failed to seed ::hot::main namespace during VM construction"
+            );
+        }
+
+        vm
+    }
+
+    /// A VM with no namespaces yet.
+    fn with_settings(
+        program: Arc<BytecodeProgram>,
+        hot_ast: Option<Arc<crate::lang::ast::HotAst>>,
+        function_mapping: Arc<IndexMap<String, crate::lang::bytecode::FunctionId>>,
+        core_functions: Arc<IndexMap<String, crate::lang::bytecode::FunctionId>>,
+        type_implementations: Arc<IndexMap<(String, String), String>>,
+        core_variables: Arc<CoreVariableRegistry>,
+        settings: VmSettings,
+    ) -> Self {
         let register_count = program.entry_register_count as usize;
 
         // Initialize with a global namespace scope
         let scope_stack = vec![LexicalScope::root_namespace()];
 
-        // Get conf with defaults
-        let conf = conf.unwrap_or_else(Val::map_empty);
+        tracing::debug!(
+            "VM: Initializing with thread_count = {}",
+            settings.thread_count
+        );
+        tracing::debug!(
+            "VM: Isolation mode enabled = {}",
+            settings.isolation_enabled
+        );
 
-        // Extract thread count from conf (matches hot.engine.threads in hot.hot)
-        let thread_count = conf
-            .get_int_or_default("engine.threads", DEFAULT_ENGINE_THREADS as i64)
-            .max(1) as usize;
-
-        // Extract isolation mode from conf (matches hot.engine.isolation in hot.hot)
-        let isolation_enabled = conf.get_bool_or_default("engine.isolation", false);
-
-        tracing::debug!("VM: Initializing with thread_count = {}", thread_count);
-        tracing::debug!("VM: Isolation mode enabled = {}", isolation_enabled);
-
-        let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
+        let mut jit = JitRuntimeState::with_config(
+            program.functions.len(),
+            settings.jit.clone(),
+            settings.code_memory_status.clone(),
+        );
         jit.attach_shared(&program);
 
         let initial_len = register_count.max(1);
         let mut registers = Vec::with_capacity(initial_len.max(64));
         registers.resize(initial_len, Val::Null);
 
-        let mut vm = Self {
+        Self {
             program,
             registers,
             register_base: 0,
@@ -1822,6 +2099,8 @@ impl VirtualMachine {
             flow_contexts: Vec::new(),
             flow_frame_base: 0,
             call_stack: Vec::new(),
+            call_trace: CallTrace::Unknown,
+            native_calls_open: 0,
             hot_ast,
             ast_initializers_in_progress: Vec::new(),
             current_debug_function: None,
@@ -1833,6 +2112,7 @@ impl VirtualMachine {
             namespace_registry: AHashMap::new(),
             current_namespace: "::hot::main".to_string(),
             emitter: None,
+            _thread_records: Default::default(),
             execution_context: None,
             admitted_execution: None,
             work_admitted_at: None,
@@ -1855,40 +2135,40 @@ impl VirtualMachine {
             exact_check: false,
             constraint_spec_cache: Default::default(),
             tag_cache: Default::default(),
+            built_cache: Default::default(),
             pending_proven: None,
             entry_proven: None,
             context_storage: AHashMap::new(),
             secret_keys: AHashSet::new(),
             ctx_default_hashes: AHashSet::new(),
-            conf,
-            thread_count,
+            settings,
             dispatch_cache: AHashMap::new(),
             coercion_param_cache: AHashMap::new(),
             coercion_target_cache: AHashMap::new(),
             overload_set_cache: AHashMap::new(),
+            dispatch_tables: Arc::default(),
             overload_choice_cache: AHashMap::new(),
             sorted_key_indices: None,
             jit,
             core_fast_names: AHashMap::new(),
+            native_wrappers: Default::default(),
             hof_plan_cache: AHashMap::new(),
             native_core_shadows: std::cell::OnceCell::new(),
             core_name_memo: Default::default(),
             variadic_memo: Default::default(),
             meta_calls_read: Arc::new(AtomicBool::new(false)),
             run_row_memo: Arc::default(),
+            zip_directories: Arc::default(),
             moved_read: std::cell::RefCell::new(None),
+            field_source: None,
             local_closures: std::cell::RefCell::new((0, AHashMap::new())),
             stored_locals: std::cell::RefCell::new((0, AHashMap::new())),
             local_dispatch: (0, AHashMap::new()),
-            failure_state: Arc::new(VmFailureState {
-                failed: AtomicBool::new(false),
-                failure: RwLock::new(None),
-            }),
+            failure_state: Arc::default(),
             cancellation_state: Arc::new(VmCancellationState {
                 cancelled: AtomicBool::new(false),
                 cancellation: RwLock::new(None),
             }),
-            isolation_enabled,
             stream_publisher: None,
             task_queue: None,
             task_receiver: None,
@@ -1896,19 +2176,30 @@ impl VirtualMachine {
             cancel_poll_budget: std::cell::Cell::new(0),
             run_capture: Arc::default(),
             task_id: None,
-        };
-
-        // Ensure the default namespace has a ns variable. Failure here would
-        // indicate an internal setup bug, not user input — log and continue with
-        // an empty namespace so we never panic during VM construction.
-        if let Err(e) = vm.ensure_namespace_has_ns_variable("::hot::main") {
-            tracing::error!(
-                error = %e,
-                "Failed to seed ::hot::main namespace during VM construction"
-            );
         }
+    }
 
-        vm
+    /// What the VMs for this VM's `parallel` branches or `pmap` workers start
+    /// with. They count as one parallel level deeper and go on counting calls
+    /// from this VM's depth, so that recursion through parallel work meets a
+    /// limit: `Err` past it.
+    pub(crate) fn fork(&self, host_context: Arc<VmHostContext>) -> VmResult<VmFork> {
+        let (parallel_depth, call_depth) = self.parallel_branch_depths()?;
+        Ok(VmFork {
+            program: Arc::clone(&self.program),
+            hot_ast: self.hot_ast.clone(),
+            function_mapping: Arc::clone(&self.function_mapping),
+            core_functions: Arc::clone(&self.core_functions),
+            type_implementations: Arc::clone(&self.type_implementations),
+            core_variables: Arc::clone(&self.core_variables),
+            dispatch_tables: Arc::clone(&self.dispatch_tables),
+            settings: self.settings.clone(),
+            host_context,
+            namespace_variables: Arc::clone(&self.namespace_variables),
+            current_namespace: self.current_namespace.clone(),
+            parallel_depth,
+            call_depth,
+        })
     }
 
     /// Get function mapping (for debugging/introspection)
@@ -1918,7 +2209,7 @@ impl VirtualMachine {
 
     /// Check if isolation mode is enabled (for multi-tenant environments)
     pub fn is_isolation_enabled(&self) -> bool {
-        self.isolation_enabled
+        self.settings.isolation_enabled
     }
 
     /// Build runtime execution path from current execution context
@@ -2058,12 +2349,14 @@ impl VirtualMachine {
             sorted_key_indices: self.sorted_key_indices.as_ref().map(Arc::clone),
             meta_calls_read: Arc::clone(&self.meta_calls_read),
             run_row_memo: Arc::clone(&self.run_row_memo),
+            zip_directories: Arc::clone(&self.zip_directories),
         }
     }
 
     pub(crate) fn inherit_host_context(&mut self, context: &VmHostContext) {
         self.emitter = context.emitter.clone();
         self.execution_context = context.execution_context.clone();
+        self.call_trace = CallTrace::Unknown;
         self.database_pool = context.database_pool.clone();
         self.file_storage = context.file_storage.clone();
         self.store = context.store.clone();
@@ -2082,6 +2375,7 @@ impl VirtualMachine {
         self.run_start_instant = context.run_start_instant;
         self.meta_calls_read = Arc::clone(&context.meta_calls_read);
         self.run_row_memo = Arc::clone(&context.run_row_memo);
+        self.zip_directories = Arc::clone(&context.zip_directories);
         // A worker runs the same program, so it shares what was computed.
         let _ = self
             .native_core_shadows
@@ -2149,41 +2443,19 @@ impl VirtualMachine {
             .get_or_init(|| Arc::new(NativeCoreShadows::new(&self.program, &self.core_functions)))
     }
 
-    /// Insert a variable into `namespace` using copy-on-write on the shared
-    /// `NamespaceVars` map so untouched static namespaces remain zero-copy shared.
+    /// Insert a variable into `namespace` (see [`insert_into_namespaces`]).
     pub(crate) fn insert_namespace_var(&mut self, namespace: &str, name: String, value: Val) {
-        let outer = Arc::make_mut(&mut self.namespace_variables);
-        if let Some(ns_arc) = outer.get_mut(namespace) {
-            Arc::make_mut(ns_arc).insert(name, value);
-        } else {
-            let mut ns_map = IndexMap::new();
-            ns_map.insert(name, value);
-            outer.insert(namespace.to_string(), Arc::new(ns_map));
-        }
-    }
-
-    /// Capture realized namespace state for a worker VM (zero-copy `Arc` clone).
-    pub(crate) fn namespace_variables_snapshot(&self) -> Arc<NamespaceVars> {
-        Arc::clone(&self.namespace_variables)
-    }
-
-    /// Inherit realized namespace variables when a worker VM is forked.
-    ///
-    /// Worker VMs execute the same program as the parent, but they do not run
-    /// top-level namespace initialization. Sharing the parent registry via `Arc`
-    /// keeps package/global variables available with zero deep-cloning.
-    pub(crate) fn inherit_namespace_variables(&mut self, state: &Arc<NamespaceVars>) {
-        self.namespace_variables = Arc::clone(state);
+        insert_into_namespaces(&mut self.namespace_variables, namespace, name, value);
     }
 
     /// Get the thread count for parallel execution
     pub fn get_thread_count(&self) -> usize {
-        self.thread_count
+        self.settings.thread_count
     }
 
     /// Get the engine configuration
     pub fn get_conf(&self) -> &Val {
-        &self.conf
+        &self.settings.conf
     }
 
     /// Get the run start time
@@ -2417,6 +2689,7 @@ impl VirtualMachine {
     /// Set the emitter for variable tracking
     pub fn set_emitter(&mut self, emitter: Arc<dyn crate::lang::emitter::EngineEventEmitter>) {
         self.emitter = Some(emitter);
+        self.call_trace = CallTrace::Unknown;
     }
 
     /// Get the emitter reference
@@ -2424,15 +2697,66 @@ impl VirtualMachine {
         &self.emitter
     }
 
-    /// Whether calls and inline flows are traced: an emitter is attached and
-    /// the run hasn't turned call tracing off. Run lifecycle events only need
-    /// the emitter.
-    fn traces_calls(&self) -> bool {
-        self.emitter.is_some()
-            && self
-                .execution_context
-                .as_ref()
-                .is_none_or(|context| context.trace_calls)
+    /// How calls and inline flows are traced now. They are when an emitter is
+    /// attached and the run hasn't turned call tracing off, until the run
+    /// passes the emitter's cap. Run lifecycle events only need the emitter.
+    fn call_tracing(&mut self) -> CallTracing {
+        match &self.call_trace {
+            CallTrace::Off => CallTracing::Off,
+            CallTrace::Counting(_) => CallTracing::Counting,
+            CallTrace::Recording(None) => CallTracing::Recording,
+            CallTrace::Recording(Some(cap)) if !cap.is_passed() => CallTracing::Recording,
+            CallTrace::Recording(Some(_)) | CallTrace::Unknown => self.update_call_trace(),
+        }
+    }
+
+    #[cold]
+    fn update_call_trace(&mut self) -> CallTracing {
+        let cap = match std::mem::replace(&mut self.call_trace, CallTrace::Off) {
+            CallTrace::Recording(cap) => Some(cap),
+            _ => match (&self.emitter, &self.execution_context) {
+                (Some(_), Some(context)) if !context.trace_calls => None,
+                (Some(emitter), Some(context)) => Some(emitter.call_cap(context.run_id)),
+                (Some(_), None) => Some(None),
+                (None, _) => None,
+            },
+        };
+        let (trace, tracing) = match cap {
+            None => (CallTrace::Off, CallTracing::Off),
+            Some(Some(cap)) if cap.is_passed() => (
+                CallTrace::Counting(CallCounter::new(cap)),
+                CallTracing::Counting,
+            ),
+            Some(cap) => (CallTrace::Recording(cap), CallTracing::Recording),
+        };
+        self.call_trace = trace;
+        self.jit.trace_calls(tracing);
+        tracing
+    }
+
+    /// Count a call the run no longer records.
+    fn count_call(&self) {
+        if let CallTrace::Counting(counter) = &self.call_trace {
+            counter.add_one();
+        }
+    }
+
+    /// Where compiled code counts the calls it makes to itself, while calls
+    /// are counted.
+    pub(crate) fn call_counter(&self) -> Option<Arc<AtomicU64>> {
+        match &self.call_trace {
+            CallTrace::Counting(counter) => Some(counter.count()),
+            _ => None,
+        }
+    }
+
+    /// Compiled code calls the VM from `calls` calls to itself down.
+    pub(crate) fn enter_native_calls(&mut self, calls: usize) {
+        self.native_calls_open += calls;
+    }
+
+    pub(crate) fn leave_native_calls(&mut self, calls: usize) {
+        self.native_calls_open -= calls;
     }
 
     /// Set the stream publisher for real-time stream data delivery
@@ -2533,15 +2857,10 @@ impl VirtualMachine {
         }
     }
 
-    fn guard_native(
-        &self,
-        name: &str,
-        args: &[Val],
-    ) -> VmResult<Option<crate::lang::hot::native_io::Scope>> {
-        self.poll_execution_cancelled()?;
-        // Scalar/collection operations do not need an I/O context. Iterators
-        // can perform I/O when consumed by an otherwise pure collection native.
-        let pure = [
+    /// Whether the native `name` is a scalar or collection operation, which
+    /// needs no I/O context.
+    fn is_memory_native(name: &str) -> bool {
+        [
             "::hot::coll/",
             "::hot::math/",
             "::hot::num/",
@@ -2550,9 +2869,19 @@ impl VirtualMachine {
             "::hot::bool/",
         ]
         .iter()
-        .any(|prefix| name.starts_with(prefix));
+        .any(|prefix| name.starts_with(prefix))
+    }
+
+    fn guard_native(
+        &self,
+        name: &str,
+        args: &[Val],
+    ) -> VmResult<Option<crate::lang::hot::native_io::Scope>> {
+        self.poll_execution_cancelled()?;
+        // Iterators can perform I/O when consumed by an otherwise pure
+        // collection native.
         let iterator = args.iter().any(|arg| matches!(arg, Val::Box(_)));
-        if !pure || iterator {
+        if !Self::is_memory_native(name) || iterator {
             // Check immediately before an operation that can perform I/O or
             // durable work, even between the periodic CPU polls.
             self.check_execution_cancelled()?;
@@ -2585,6 +2914,7 @@ impl VirtualMachine {
         execution_context: crate::lang::event::ExecutionContext,
     ) {
         self.execution_context = Some(execution_context);
+        self.call_trace = CallTrace::Unknown;
     }
 
     /// Sync secret_keys from VM to execution_context for database masking
@@ -2665,6 +2995,10 @@ impl VirtualMachine {
     /// The memo that keeps this run's row from being inserted more than once.
     pub fn run_row_memo(&self) -> &Arc<crate::db::run::RunRowMemo> {
         &self.run_row_memo
+    }
+
+    pub(crate) fn zip_directories(&self) -> &Arc<crate::lang::hot::zip::Directories> {
+        &self.zip_directories
     }
 
     /// Execute a list of additional instructions on the already-initialized VM (for cached bytecode + eval code)
@@ -2916,9 +3250,9 @@ impl VirtualMachine {
             Ok(result_val) => {
                 // Check if VM has failed or cancelled (e.g., via fail()/cancel() functions) even though execution returned Ok
                 // This happens because HotResult::Err from hotlib functions gets wrapped in Ok(Result{err: ...})
-                if self.has_failed() {
-                    if let (Some(failure_state), Some(emitter), Some(execution_context)) =
-                        (self.get_failure(), &self.emitter, &self.execution_context)
+                if let Some(failure_state) = self.get_failure() {
+                    if let (Some(emitter), Some(execution_context)) =
+                        (&self.emitter, &self.execution_context)
                     {
                         let failure = if is_terminal_payload(&failure_state.data) {
                             failure_state.data
@@ -3046,9 +3380,9 @@ impl VirtualMachine {
                 }
             }
             Err(e) => {
-                if self.has_failed() {
-                    if let (Some(failure_state), Some(emitter), Some(execution_context)) =
-                        (self.get_failure(), &self.emitter, &self.execution_context)
+                if let Some(failure_state) = self.get_failure() {
+                    if let (Some(emitter), Some(execution_context)) =
+                        (&self.emitter, &self.execution_context)
                     {
                         let failure = if is_terminal_payload(&failure_state.data) {
                             failure_state.data
@@ -3712,13 +4046,7 @@ impl VirtualMachine {
                 let flow_type = *flow_type;
                 let result_modifier = *result_modifier;
                 let origin_name = *origin_name;
-                // Only the call:start event needs the source; skip the Box
-                // clone on the hot untraced path.
-                let source = if self.traces_calls() {
-                    source.clone()
-                } else {
-                    None
-                };
+                let tracing = self.call_tracing();
                 // Begin a flow execution context
                 tracing::trace!(
                     "VM: Beginning flow execution (type: {:?}, result_modifier: {:?})",
@@ -3726,16 +4054,11 @@ impl VirtualMachine {
                     result_modifier
                 );
 
-                // Fast path: For Cond/Match flows without emitter, skip UUID generation
-                // and use a nil UUID since flow_id is only needed for observability
-                let flow_id = if self.emitter.is_none()
-                    && matches!(
-                        flow_type,
-                        FlowType::Cond | FlowType::Match | FlowType::Serial
-                    ) {
-                    Uuid::nil()
-                } else {
+                // Only recorded calls name the flow they were made in.
+                let flow_id = if tracing == CallTracing::Recording {
                     Uuid::now_v7()
+                } else {
+                    Uuid::nil()
                 };
 
                 // A parallel flow collects its deferred bindings; the next
@@ -3750,17 +4073,21 @@ impl VirtualMachine {
 
                 // For non-serial inline flows, emit a call:start event to track as a call record
                 // Serial flows are the default and don't need tracking
-                let (call_id, start_time) = if flow_type != FlowType::Serial && self.traces_calls()
-                {
-                    let origin = origin_name.and_then(|id| self.get_string_constant(id).ok());
-                    self.trace_inline_flow_start(
-                        flow_type,
-                        flow_id,
-                        origin.as_deref(),
-                        source.as_deref(),
-                    )
-                } else {
-                    (None, None)
+                let (call_id, start_time) = match tracing {
+                    CallTracing::Recording if flow_type != FlowType::Serial => {
+                        let origin = origin_name.and_then(|id| self.get_string_constant(id).ok());
+                        self.trace_inline_flow_start(
+                            flow_type,
+                            flow_id,
+                            origin.as_deref(),
+                            source.as_deref(),
+                        )
+                    }
+                    CallTracing::Counting if flow_type != FlowType::Serial => {
+                        self.count_call();
+                        (None, None)
+                    }
+                    _ => (None, None),
                 };
 
                 let flow_context = FlowContext {
@@ -4180,10 +4507,8 @@ impl VirtualMachine {
                 parts_count,
             } => {
                 let dest = *dest;
-                let parts = (0..*parts_count)
-                    .map(|i| self.get_register(parts_start + i as RegisterId).cloned())
-                    .collect::<VmResult<Vec<Val>>>()?;
-                let value = self.interpolate_template(&parts)?;
+                let parts = self.consume_registers(*parts_start, *parts_count as usize, moves)?;
+                let value = self.interpolate_template(parts)?;
                 self.set_register(dest, value)?;
                 self.instruction_pointer += 1;
             }
@@ -4197,8 +4522,8 @@ impl VirtualMachine {
                     name,
                     var_name
                 );
-                let value = if moves & (flag::VAR | flag::REBOUND) != 0 {
-                    self.take_variable(&name)?
+                let value = if moves & (flag::VAR | flag::REBOUND | flag::FIELD) != 0 {
+                    self.take_variable(&name, moves)?
                 } else {
                     self.load_variable(&name)?
                 };
@@ -4223,8 +4548,8 @@ impl VirtualMachine {
                 );
 
                 // Try to load the variable, but use default if it doesn't exist
-                let found = if moves & flag::REBOUND != 0 {
-                    self.take_variable(&name)
+                let found = if moves & (flag::REBOUND | flag::FIELD) != 0 {
+                    self.take_variable(&name, moves)
                 } else {
                     self.lookup_variable(&name)
                 };
@@ -4463,9 +4788,14 @@ impl VirtualMachine {
                 let property = *property;
                 // Execute dot access (property access)
                 let key = self.get_constant(property)?;
-                if moves & flag::PART != 0
-                    && let Some(part) = self.take_part(object, &key)
-                {
+                let taken = if moves & flag::PART != 0 {
+                    self.take_part(object, &key)
+                } else if moves & flag::FIELD != 0 {
+                    self.take_field(object, &key)
+                } else {
+                    None
+                };
+                if let Some(part) = taken {
                     self.set_register(dest, part)?;
                     self.instruction_pointer += 1;
                     return Ok(());
@@ -4839,7 +5169,7 @@ impl VirtualMachine {
                 let spread_mask = *spread_mask;
                 // Create vector from consecutive registers, spreading elements marked in spread_mask
                 let dead = moves & flag::RANGE != 0;
-                let mut elements = Vec::new();
+                let mut elements = crate::val::ValVec::from(Vec::new());
                 for i in 0..count {
                     let element_reg = elements_start + i as RegisterId;
                     let element_val = self.consume_register(element_reg, dead)?;
@@ -4852,7 +5182,7 @@ impl VirtualMachine {
                                 if elements.is_empty() {
                                     crate::val::note_write(&inner_elements);
                                 }
-                                let inner = Arc::unwrap_or_clone(inner_elements).into_inner();
+                                let inner = Arc::unwrap_or_clone(inner_elements);
                                 if elements.is_empty() {
                                     // A leading spread (`[...items, x]`)
                                     // keeps its own storage when nothing
@@ -4882,7 +5212,7 @@ impl VirtualMachine {
                     }
                 }
 
-                let vector_val = Val::vec(elements);
+                let vector_val = Val::Vec(Arc::new(elements));
                 self.set_register(dest, vector_val)?;
                 self.instruction_pointer += 1;
             }
@@ -5126,7 +5456,7 @@ impl VirtualMachine {
             }
             Constant::TypeRef(type_name) => {
                 // Type references are represented as strings — cheap Arc clone
-                let str_val = Val::Str(Arc::clone(type_name));
+                let str_val = Val::from(Arc::clone(type_name));
                 tracing::trace!(
                     "VM: LoadConstant ID {} resolved TypeRef({}) to {:?}",
                     constant_id,
@@ -5137,7 +5467,7 @@ impl VirtualMachine {
             }
             Constant::StringRef(s) => {
                 // String references are represented as strings — cheap Arc clone
-                let str_val = Val::Str(Arc::clone(s));
+                let str_val = Val::from(Arc::clone(s));
                 tracing::trace!(
                     "VM: LoadConstant ID {} resolved StringRef({}) to {:?}",
                     constant_id,
@@ -5175,7 +5505,7 @@ impl VirtualMachine {
             Constant::FunctionRef(s) => Ok(Arc::clone(s)),
             Constant::TypeRef(s) => Ok(Arc::clone(s)),
             Constant::VariantTypeRef(type_ref) => Ok(type_ref.name.as_str().into()),
-            Constant::Val(Val::Str(s)) => Ok(Arc::clone(s)),
+            Constant::Val(Val::Str(s)) => Ok(s.to_arc()),
             _ => Err(VmError::runtime(format!(
                 "Expected string constant at index {}, got {:?}",
                 constant_id, constant
@@ -5498,9 +5828,9 @@ impl VirtualMachine {
 
         match constant {
             Constant::Val(v) => Ok(v.clone()),
-            Constant::StringRef(s) => Ok(Val::Str(Arc::clone(s))),
-            Constant::FunctionRef(s) => Ok(Val::Str(Arc::clone(s))),
-            Constant::TypeRef(s) => Ok(Val::Str(Arc::clone(s))),
+            Constant::StringRef(s) => Ok(Val::from(Arc::clone(s))),
+            Constant::FunctionRef(s) => Ok(Val::from(Arc::clone(s))),
+            Constant::TypeRef(s) => Ok(Val::from(Arc::clone(s))),
             Constant::VariantTypeRef(type_ref) => Ok(Val::from(type_ref.name.as_str())),
         }
     }
@@ -5516,7 +5846,7 @@ impl VirtualMachine {
         match constant {
             Constant::Val(Val::Str(s)) => {
                 tracing::trace!("VM: Resolved constant ID {} to string '{}'", constant_id, s);
-                Ok(Arc::clone(s))
+                Ok(s.to_arc())
             }
             Constant::StringRef(s) => {
                 tracing::trace!(
@@ -5567,6 +5897,9 @@ impl VirtualMachine {
                 return Ok(data.clone());
             }
         };
+        // A type info has a handful of keys: finding one by its text costs
+        // less than hashing it.
+        let info = |key: &str| crate::val::str_entry(type_info_map, key);
 
         // Null short-circuit for nullable field coercion: if the
         // compiler tagged this field as `$optional` (i.e. declared as
@@ -5579,21 +5912,16 @@ impl VirtualMachine {
         // Top-level constructor calls (e.g. `MyType()`) are unaffected
         // because they carry `$all_fields` / `$fields` / `$required`,
         // not `$optional`.
-        if matches!(data, Val::Null)
-            && matches!(
-                type_info_map.get(static_key!("$optional")),
-                Some(Val::Bool(true))
-            )
-        {
+        if matches!(data, Val::Null) && matches!(info("$optional"), Some(Val::Bool(true))) {
             return Ok(Val::Null);
         }
 
-        if let Some(Val::Vec(members)) = type_info_map.get(static_key!("$union")) {
+        if let Some(Val::Vec(members)) = info("$union") {
             return self.construct_union_typed(data, members);
         }
 
         let checked;
-        let data = if let Some(spec) = type_info_map.get(static_key!("$check")) {
+        let data = if let Some(spec) = info("$check") {
             checked = self.execute_check_constraint(data.clone(), spec, false)?;
             if checked.is_err() {
                 return Ok(checked);
@@ -5603,9 +5931,9 @@ impl VirtualMachine {
             data
         };
 
-        // Get the type name
-        let type_name = match type_info_map.get(static_key!("$type")) {
-            Some(Val::Str(s)) => (**s).to_string(),
+        // Get the type name. What is built shares the text of its tag.
+        let (type_tag, type_name) = match info("$type") {
+            Some(tag @ Val::Str(name)) => (tag, &**name),
             _ => {
                 // No type info - return data as-is
                 return Ok(data.clone());
@@ -5615,16 +5943,22 @@ impl VirtualMachine {
         // Check if it's a builtin type (no construction needed)
         // BUT: Vec with $item_type and Map with $value_type need special
         // handling for nested custom types
-        let has_item_type = type_info_map.contains_key(static_key!("$item_type"));
-        let value_type = type_info_map.get(static_key!("$value_type"));
-        if Self::is_builtin_type(&type_name) && !has_item_type && value_type.is_none() {
+        let has_item_type = info("$item_type").is_some();
+        let value_type = info("$value_type");
+        if Self::is_builtin_type(type_name) && !has_item_type && value_type.is_none() {
             return Ok(data.clone());
         }
 
-        if (has_item_type || value_type.is_some())
-            && let Some(given) = Self::err_in_contents(data, type_info)
-        {
-            return Ok(given.clone());
+        if has_item_type || value_type.is_some() {
+            if self
+                .built_cache
+                .holds(data, type_info, built::contents_are_built)
+            {
+                return Ok(data.clone());
+            }
+            if let Some(given) = Self::err_in_contents(data, type_info) {
+                return Ok(given.clone());
+            }
         }
 
         if type_name == "Map"
@@ -5636,7 +5970,7 @@ impl VirtualMachine {
         // Handle Vec with custom item type: process each item through its constructor
         if type_name == "Vec" && has_item_type {
             if let Val::Vec(vec) = data {
-                let item_type_info = match type_info_map.get(static_key!("$item_type")) {
+                let item_type_info = match info("$item_type") {
                     Some(v) => v,
                     None => {
                         // contains_key said yes a moment ago; if we land here the
@@ -5645,8 +5979,13 @@ impl VirtualMachine {
                         return Ok(data.clone());
                     }
                 };
-                let mut new_vec = Vec::new();
+                let mut built = built::BuiltTags::of(item_type_info);
+                let mut new_vec = Vec::with_capacity(vec.len());
                 for (idx, item) in vec.iter().enumerate() {
+                    if built.as_mut().is_some_and(|built| built.take(item)) {
+                        new_vec.push(item.clone());
+                        continue;
+                    }
                     let result = self.construct_typed_recursive(item, item_type_info)?;
 
                     // Check if item construction returned an error
@@ -5669,9 +6008,9 @@ impl VirtualMachine {
         // Check if this is a nested type reference (has only $type, no $fields/$required/$all_fields)
         // In this case, we call the nested type's constructor function
         // Note: $all_fields indicates a top-level type_info from the compiler, not a nested reference
-        let has_fields = type_info_map.contains_key(static_key!("$fields"));
-        let has_required = type_info_map.contains_key(static_key!("$required"));
-        let has_all_fields = type_info_map.contains_key(static_key!("$all_fields"));
+        let has_fields = info("$fields").is_some();
+        let has_required = info("$required").is_some();
+        let has_all_fields = info("$all_fields").is_some();
 
         let is_nested_reference =
             !has_fields && !has_required && !has_all_fields && type_name.starts_with("::");
@@ -5695,26 +6034,26 @@ impl VirtualMachine {
                 // construct_typed_recursive sees the Vec wants `Geom`, the
                 // element is a tagged Triangle, and rather than failing variant
                 // inference we look up the arrow and call it.
-                if let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)? {
+                if let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, type_name)? {
                     return Ok(coerced);
                 }
 
                 // A record or variant of another type is no value of this
                 // one: its fields aren't copied across under a new tag.
-                if self.refuses_foreign_tag(&type_name, existing) {
-                    return Ok(self.constructor_mismatch(&type_name, data));
+                if self.refuses_foreign_tag(type_name, existing) {
+                    return Ok(self.constructor_mismatch(type_name, data));
                 }
             }
 
             // Check if this type has a direct constructor (struct types do)
-            let has_direct_constructor = self.function_mapping.contains_key(&type_name)
+            let has_direct_constructor = self.function_mapping.contains_key(type_name)
                 || self
                     .function_mapping
                     .contains_key(&format!("{}/1", type_name));
 
             // An enum reads back what `untype` makes of its variants.
             if !has_direct_constructor
-                && let Some(rebuilt) = self.rebuild_variant(data, &type_name)?
+                && let Some(rebuilt) = self.rebuild_variant(data, type_name)?
             {
                 return Ok(rebuilt);
             }
@@ -5727,32 +6066,29 @@ impl VirtualMachine {
             // not convert (`Uuid(7)` makes a new id).
             if !matches!(data, Val::Map(_)) {
                 let typed_key = format!("{}/1:{}", type_name, self.get_val_type_name(data));
-                let constructed = matches!(
-                    type_info_map.get(static_key!("$constructed")),
-                    Some(Val::Bool(true))
-                );
+                let constructed = matches!(info("$constructed"), Some(Val::Bool(true)));
                 if self.function_mapping.contains_key(&typed_key)
                     || (constructed && has_direct_constructor)
                 {
-                    return self.construct_by_name(&type_name, data);
+                    return self.construct_by_name(type_name, data);
                 }
                 if constructed {
-                    return Ok(self.constructor_mismatch(&type_name, data));
+                    return Ok(self.constructor_mismatch(type_name, data));
                 }
                 let mut result_map = ValIndexMap::default();
-                result_map.insert(static_key!("$type").clone(), Val::from(type_name.clone()));
+                result_map.insert(static_key!("$type").clone(), type_tag.clone());
                 result_map.insert(static_key!("$val").clone(), data.clone());
                 return Ok(Val::map(result_map));
             }
 
             if has_direct_constructor {
                 // Call the struct type's constructor
-                return self.construct_by_name(&type_name, data);
+                return self.construct_by_name(type_name, data);
             }
 
             // No direct constructor - try enum variant inference
             let variant_prefix = format!("{}.", type_name);
-            let variants = self.payload_variants(&type_name);
+            let variants = self.payload_variants(type_name);
 
             if !variants.is_empty() {
                 tracing::trace!(
@@ -5786,15 +6122,12 @@ impl VirtualMachine {
                 // A closed enum has no value but its variants. An open one
                 // may have variants this program doesn't know, so a Map it
                 // can't place stays as it is, for a `_` arm.
-                let closed = matches!(
-                    type_info_map.get(static_key!("$closed")),
-                    Some(Val::Bool(true))
-                );
+                let closed = matches!(info("$closed"), Some(Val::Bool(true)));
                 match successful_constructions.len() {
                     0 => {
                         tracing::trace!("VM: No enum variant matched for {}", type_name);
                         if closed {
-                            return Ok(self.constructor_mismatch(&type_name, data));
+                            return Ok(self.constructor_mismatch(type_name, data));
                         }
                         return Ok(data.clone());
                     }
@@ -5821,7 +6154,7 @@ impl VirtualMachine {
                             successful_constructions.len()
                         );
                         if closed {
-                            return Ok(self.constructor_ambiguity(&type_name, data));
+                            return Ok(self.constructor_ambiguity(type_name, data));
                         }
                         return Ok(data.clone());
                     }
@@ -5833,10 +6166,10 @@ impl VirtualMachine {
                 "VM: construct_typed_recursive calling nested constructor '{}' for nested type",
                 type_name
             );
-            return self.construct_by_name(&type_name, data);
+            return self.construct_by_name(type_name, data);
         }
 
-        if let Some(built) = self.construct_enum_alias(data, &type_name)? {
+        if let Some(built) = self.construct_enum_alias(data, type_name)? {
             return Ok(built);
         }
 
@@ -5847,31 +6180,31 @@ impl VirtualMachine {
             && let Some(existing) = crate::val::hot_tag(m)
             && existing != type_name
             && !existing.starts_with(&format!("{}.", type_name))
-            && let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, &type_name)?
+            && let Some(coerced) = self.coerce_tagged_via_arrow(data, existing, type_name)?
         {
             return Ok(coerced);
         }
         if let Val::Map(m) = data
             && let Some(existing) = crate::val::hot_tag(m)
-            && self.refuses_foreign_tag(&type_name, existing)
+            && self.refuses_foreign_tag(type_name, existing)
         {
-            return Ok(self.constructor_mismatch(&type_name, data));
+            return Ok(self.constructor_mismatch(type_name, data));
         }
 
         // A type over a built-in one holds a value of it: another such
         // type's value gives the value it holds. A record or a variant is
         // checked as it is, and fails a built-in base.
-        if let Some(check) = type_info_map.get(static_key!("$base")) {
+        if let Some(check) = info("$base") {
             let held = self.newtype_inner(data).unwrap_or(data);
-            let value = match self.check_declared_base(held, check, &type_name)? {
+            let value = match self.check_declared_base(held, check, type_name)? {
                 Ok(value) => value,
                 Err(error) => return Ok(error),
             };
-            let value = match type_info_map.get(static_key!("$contents")) {
+            let value = match info("$contents") {
                 Some(contents) => {
                     let built = self.construct_typed_recursive(&value, contents)?;
                     if built.is_err() {
-                        let error = Self::constraint_error_of(&built, &type_name);
+                        let error = Self::constraint_error_of(&built, type_name);
                         return Ok(error.unwrap_or(built));
                     }
                     // A type this one is declared over tags what it builds.
@@ -5885,11 +6218,11 @@ impl VirtualMachine {
                 None => value,
             };
             // A refinement's value stays plain, whatever it holds.
-            if type_info_map.contains_key(static_key!("$plain")) {
+            if info("$plain").is_some() {
                 return Ok(value);
             }
             return Ok(Val::map_from_iter([
-                (static_key!("$type").clone(), Val::from(type_name)),
+                (static_key!("$type").clone(), type_tag.clone()),
                 (static_key!("$val").clone(), value),
             ]));
         }
@@ -5899,81 +6232,47 @@ impl VirtualMachine {
         // tagged with the union's name. A type over `Any` holds the value as
         // it's given, tags included. (A type over a built-in one, with its
         // `$base`, was built above.)
-        match self.program.resolved_type_kind(&type_name) {
+        match self.program.resolved_type_kind(type_name) {
             Some(crate::lang::bytecode::TypeKind::Union { .. }) => {
-                if let Some(constructed) = self.construct_declared_union(data, &type_name)? {
+                if let Some(constructed) = self.construct_declared_union(data, type_name)? {
                     return Ok(constructed);
                 }
             }
             Some(crate::lang::bytecode::TypeKind::Newtype { base }) if base.trim() == "Any" => {
                 if let Val::Map(m) = data
-                    && crate::val::hot_tag(m) == Some(type_name.as_str())
+                    && crate::val::hot_tag(m) == Some(type_name)
                 {
                     return Ok(data.clone());
                 }
                 return Ok(Val::map_from_iter([
-                    (static_key!("$type").clone(), Val::from(type_name)),
+                    (static_key!("$type").clone(), type_tag.clone()),
                     (static_key!("$val").clone(), data.clone()),
                 ]));
             }
             _ => {}
         }
 
-        // Get all_fields list to check for newtypes
-        let all_fields: Vec<String> = type_info_map
-            .get(static_key!("$all_fields"))
-            .and_then(|v| match v {
-                Val::Vec(fields) => Some(
-                    fields
-                        .iter()
-                        .filter_map(|f| match f {
-                            Val::Str(s) => Some((**s).to_string()),
-                            _ => None,
-                        })
-                        .collect(),
-                ),
-                _ => None,
-            })
-            .unwrap_or_default();
-
-        // Get required fields list
-        let required_fields: Vec<String> = type_info_map
-            .get(static_key!("$required"))
-            .and_then(|v| match v {
-                Val::Vec(fields) => Some(
-                    fields
-                        .iter()
-                        .filter_map(|f| match f {
-                            Val::Str(s) => Some((**s).to_string()),
-                            _ => None,
-                        })
-                        .collect(),
-                ),
-                _ => None,
-            })
-            .unwrap_or_default();
+        // No declared fields: a type that may wrap a single value
+        let has_declared_fields =
+            matches!(info("$all_fields"), Some(Val::Vec(fields)) if !fields.is_empty());
 
         // Get field type definitions (if any)
-        let field_types = type_info_map
-            .get(static_key!("$fields"))
-            .and_then(|v| match v {
-                Val::Map(m) => Some(m.as_ref()),
-                _ => None,
-            });
+        let field_types = info("$fields").and_then(|v| match v {
+            Val::Map(m) => Some(m.as_ref()),
+            _ => None,
+        });
 
         // Get the checks of built-in field annotations (if any)
-        let field_checks = type_info_map
-            .get(static_key!("$checks"))
-            .and_then(|v| match v {
-                Val::Map(m) => Some(m.as_ref()),
-                _ => None,
-            });
+        let field_checks = info("$checks").and_then(|v| match v {
+            Val::Map(m) => Some(m.as_ref()),
+            _ => None,
+        });
 
         // Handle newtypes (types with no fields that wrap a single value)
         // If $all_fields is empty and data is not a map, just wrap with $type/$val
-        if all_fields.is_empty() && !matches!(data, Val::Map(_)) {
+        if !has_declared_fields && !matches!(data, Val::Map(_)) {
             let mut result_map = ValIndexMap::default();
-            result_map.insert(static_key!("$type").clone(), Val::from(type_name.clone()));
+            result_map.insert(static_key!("$type").clone(), type_tag.clone());
             result_map.insert(static_key!("$val").clone(), data.clone());
             return Ok(Val::map(result_map));
         }
@@ -5991,27 +6290,37 @@ impl VirtualMachine {
             Val::Map(data_map) => {
                 // Validate required fields are present
                 let mut missing_fields = Vec::new();
-                for required_field in &required_fields {
-                    if !data_map.contains_key(&Val::from(required_field.as_str())) {
-                        missing_fields.push(required_field.clone());
+                if let Some(Val::Vec(required_fields)) = info("$required") {
+                    for required_field in required_fields.iter() {
+                        if let Val::Str(name) = required_field
+                            && crate::val::str_entry(data_map, name).is_none()
+                        {
+                            missing_fields.push((**name).to_string());
+                        }
                     }
                 }
 
                 if !missing_fields.is_empty() {
-                    return Ok(self.constructor_missing(&type_name, &raw_data, missing_fields));
+                    return Ok(self.constructor_missing(type_name, &raw_data, missing_fields));
                 }
 
-                // For map data, recursively construct typed fields
-                let mut new_map = ValIndexMap::default();
+                // For map data, recursively construct typed fields. The map
+                // is copied for the first one that isn't stored as given.
+                let mut fields = Arc::clone(data_map);
 
-                for (key, value) in data_map.iter() {
+                for (index, (key, value)) in data_map.iter().enumerate() {
                     if !matches!(key, Val::Str(_)) {
-                        new_map.insert(key.clone(), value.clone());
                         continue;
                     }
 
-                    let field_check = field_checks.and_then(|checks| checks.get(key));
-                    let field_type = field_types.and_then(|types| types.get(key));
+                    let field_check =
+                        field_checks.and_then(|checks| crate::val::map_entry(checks, key));
+                    let field_type =
+                        field_types.and_then(|types| crate::val::map_entry(types, key));
+
+                    if self.stores_as_given(value, field_check, field_type) {
+                        continue;
+                    }
 
                     // A field that doesn't hold a Result takes an Ok by its
                     // value, as a parameter does. An Err is no such field's
@@ -6040,7 +6349,7 @@ impl VirtualMachine {
                     // A built-in annotation checks the value, exact numeric
                     // conversions included.
                     let checked_value = match field_check {
-                        Some(check) => match self.check_field(value, check, key, &type_name)? {
+                        Some(check) => match self.check_field(value, check, key, type_name)? {
                             Ok(checked) => Some(checked),
                             Err(error) => return Ok(error),
                         },
@@ -6060,10 +6369,10 @@ impl VirtualMachine {
                             return Ok(Self::constraint_error_within(
                                 &result,
                                 key.clone(),
-                                Some(&type_name),
+                                Some(type_name),
                             )
                             .unwrap_or_else(|| {
-                                self.constructor_refusal(&type_name, &result, value, key.clone())
+                                self.constructor_refusal(type_name, &result, value, key.clone())
                             }));
                         }
                         result
@@ -6071,17 +6380,19 @@ impl VirtualMachine {
                         value.clone()
                     };
 
-                    new_map.insert(key.clone(), processed_value);
+                    if let Some((_, field)) = Arc::make_mut(&mut fields).get_index_mut(index) {
+                        *field = processed_value;
+                    }
                 }
 
-                Val::map(new_map)
+                Val::Map(fields)
             }
-            Val::Vec(_) if !all_fields.is_empty() => {
-                return Ok(self.constructor_mismatch(&type_name, &raw_data));
+            Val::Vec(_) if has_declared_fields => {
+                return Ok(self.constructor_mismatch(type_name, &raw_data));
             }
             Val::Vec(vec) => {
                 // For vector data, check if we have item type info
-                let item_type_info = type_info_map.get(static_key!("$item_type"));
+                let item_type_info = info("$item_type");
 
                 if let Some(item_info) = item_type_info {
                     // Recursively construct each item
@@ -6095,10 +6406,10 @@ impl VirtualMachine {
                             return Ok(Self::constraint_error_within(
                                 &result,
                                 step.clone(),
-                                Some(&type_name),
+                                Some(type_name),
                             )
                             .unwrap_or_else(|| {
-                                self.constructor_refusal(&type_name, &result, item, step)
+                                self.constructor_refusal(type_name, &result, item, step)
                             }));
                         }
                         new_vec.push(result);
@@ -6109,12 +6420,12 @@ impl VirtualMachine {
                 }
             }
             // Expected a map for struct type construction
-            _ => return Ok(self.constructor_mismatch(&type_name, &raw_data)),
+            _ => return Ok(self.constructor_mismatch(type_name, &raw_data)),
         };
 
         // Wrap in typed structure: {$type: "...", $val: processed_val}
         let mut result_map = ValIndexMap::default();
-        result_map.insert(static_key!("$type").clone(), Val::from(type_name));
+        result_map.insert(static_key!("$type").clone(), type_tag.clone());
         result_map.insert(static_key!("$val").clone(), processed_val);
 
         Ok(Val::map(result_map))
@@ -6143,18 +6454,13 @@ impl VirtualMachine {
 
     /// Run `trial`, whose halt only says that it didn't work out: `None`.
     /// It halts in a failure state of its own. This VM's keeps what it had,
-    /// so nothing that reads it later takes the trial's halt for the run's,
-    /// and a parallel branch that shares it keeps the failure it recorded.
+    /// so nothing that reads it later takes the trial's halt for the run's.
     /// A cancellation is the run's, and stays one.
     fn attempt<T>(&mut self, trial: impl FnOnce(&mut Self) -> VmResult<T>) -> VmResult<Option<T>> {
-        let own = Arc::new(VmFailureState {
-            failed: AtomicBool::new(false),
-            failure: RwLock::new(None),
-        });
-        let shared = std::mem::replace(&mut self.failure_state, own);
+        let kept = std::mem::take(&mut self.failure_state);
         let result = trial(self);
         let halted = self.has_failed();
-        self.failure_state = shared;
+        self.failure_state = kept;
         match result {
             Err(error) if self.has_cancelled() => Err(error),
             Ok(value) if !halted => Ok(Some(value)),
@@ -6361,6 +6667,25 @@ impl VirtualMachine {
         })
     }
 
+    /// Whether a record's field stores `value` as it is given: its `$checks`
+    /// entry passes it, and its type info has nothing in it to build or to
+    /// refuse. `false` leaves the answer to the check and the construction.
+    fn stores_as_given(
+        &mut self,
+        value: &Val,
+        field_check: Option<&Val>,
+        field_type: Option<&Val>,
+    ) -> bool {
+        field_check.is_none_or(|check| self.passes_field_check(value, check))
+            && field_type.is_none_or(|field_type| {
+                built::is_built(value, field_type)
+                    || !built::has_check(field_type)
+                        && self
+                            .built_cache
+                            .holds(value, field_type, built::contents_are_built)
+            })
+    }
+
     /// The first Err among the items of a `Vec<T>` or values of a `Map<K, V>`
     /// that `type_info` builds, at any depth. An Err is no `T`: it stops the
     /// construction as itself, and isn't read as the data it carries.
@@ -6399,8 +6724,13 @@ impl VirtualMachine {
         }
 
         let holds_results = Self::type_info_preserves_result_values(value_type);
+        let mut known = built::BuiltTags::of(value_type);
         let mut built = ValIndexMap::with_capacity_and_hasher(entries.len(), Default::default());
         for (key, value) in entries.iter() {
+            if known.as_mut().is_some_and(|known| known.take(value)) {
+                built.insert(key.clone(), value.clone());
+                continue;
+            }
             let result = self.construct_typed_recursive(value, value_type)?;
             if result.is_err() && !holds_results {
                 return Ok(Self::constraint_error_within(&result, key.clone(), None)
@@ -6540,7 +6870,9 @@ impl VirtualMachine {
         let Some(type_name) = Self::type_info_type_name(type_info) else {
             return false;
         };
-        existing_type == type_name || existing_type.starts_with(&format!("{}.", type_name))
+        existing_type
+            .strip_prefix(type_name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 
     fn constructed_value_matches_type(value: &Val, type_info: &Val) -> bool {
@@ -7258,7 +7590,13 @@ impl VirtualMachine {
         let live_definer = scope_link.and_then(|link| self.live_link_target(link));
         let own = scope.closure_of.as_deref() == Some(qualified);
         for name in &captures.capture_vars {
-            let held = || scope.variables.get(name).cloned();
+            let held = || match scope.held(name)? {
+                Ok(value) => Some(value.clone()),
+                Err(()) => {
+                    self.note_moved_read(name);
+                    None
+                }
+            };
             let current =
                 || live_definer.and_then(|target| self.lookup_in_definer_call(target, name));
             let value = if own {
@@ -7291,12 +7629,13 @@ impl VirtualMachine {
         while idx > 0 {
             idx -= 1;
             let scope = &self.scope_stack[idx];
-            if let Some(value) = scope.variables.get(name) {
-                if is_moved_binding(value) {
+            match scope.held(name) {
+                Some(Ok(value)) => return Some(value.clone()),
+                Some(Err(())) => {
                     self.note_moved_read(name);
                     return None;
                 }
-                return Some(value.clone());
+                None => {}
             }
             if scope.is_boundary {
                 return None;
@@ -7387,35 +7726,66 @@ impl VirtualMachine {
         }
     }
 
-    /// Read `name` for the last time: the plan (`lang::moves`) marked this
-    /// `LoadVar` as the last read of a binding of the current call's frame,
-    /// or of the value it holds until it is stored again.
-    /// A Vec or Map bound in one of this call's own scopes is moved out, so
-    /// the register it goes to is its only holder; anything else is read as
-    /// `lookup_variable` reads it.
-    fn take_variable(&mut self, name: &str) -> VmResult<Val> {
+    /// Take the part at `key` out of the variable that the `LoadVar` just
+    /// before loaded into register `object`: the plan marked the two as the
+    /// last read of that part (`moves::flag::FIELD`). `None`, with nothing
+    /// taken, as [`take_field_of`] says.
+    fn take_field(&mut self, object: RegisterId, key: &Val) -> Option<Val> {
+        let (scope, position) = self.field_source.take()?;
+        let slot = self
+            .registers
+            .get_mut(self.register_base + object as usize)?;
+        let scope = self.scope_stack.get_mut(scope)?;
+        let (_, binding) = scope.variables.get_index_mut(position)?;
+        // The register holds the object too, and is read by nothing else.
+        *slot = Val::Null;
+        match take_field_of(binding, key) {
+            Some((part, moved)) => {
+                scope.holed |= u64::from(moved) << position;
+                Some(part)
+            }
+            None => {
+                *slot = binding.clone();
+                None
+            }
+        }
+    }
+
+    /// Read `name` as the plan (`lang::moves`) marked this load of it, one of
+    /// a binding of the current call's frame: for the last time, or for the
+    /// last time before it is stored again, or (`moves::flag::FIELD`) to use
+    /// nothing of it that was or will be taken out.
+    /// A Vec or Map bound in one of this call's own scopes that is read for
+    /// the last time is moved out, so the register it goes to is its only
+    /// holder; anything else is read as `lookup_variable` reads it.
+    fn take_variable(&mut self, name: &str, moves: u8) -> VmResult<Val> {
         // Meta holds calls unevaluated, and one runs when its value is
         // passed to a function, looking its names up in the frame of
         // whoever passes it. Once a program has read meta, bindings stay.
-        if !self.meta_calls_read.load(Ordering::Relaxed) {
-            for scope in self.scope_stack.iter_mut().skip(1).rev() {
-                if let Some(value) = scope.variables.get_mut(name) {
-                    if is_takeable(value) {
-                        return Ok(std::mem::replace(value, Val::Box(Box::new(MovedBinding))));
-                    }
-                    // What stays is read here: this is the binding a
-                    // lookup finds first. (A moved one goes to the lookup,
-                    // which reports it.)
-                    if !is_moved_binding(value) {
-                        return Ok(value.clone());
-                    }
+        let stays = self.meta_calls_read.load(Ordering::Relaxed);
+        let last = moves & (flag::VAR | flag::REBOUND) != 0;
+        let field = moves & flag::FIELD != 0;
+        self.field_source = None;
+        for (index, scope) in self.scope_stack.iter_mut().enumerate().skip(1).rev() {
+            if let Some((position, _, value)) = scope.variables.get_full_mut(name) {
+                // What was moved goes to the lookup, which reports it.
+                if is_moved_binding(value) || !field && is_holed(scope.holed, position) {
                     break;
                 }
-                // The frame of the current call: what is below it is
-                // another call's, or the lambda's definer's.
-                if scope.call {
-                    break;
+                if last && !stays && is_takeable(value) {
+                    return Ok(std::mem::replace(value, Val::Box(Box::new(MovedBinding))));
                 }
+                // What stays is read here: this is the binding a lookup
+                // finds first.
+                if field && !stays && position < 64 {
+                    self.field_source = Some((index, position));
+                }
+                return Ok(value.clone());
+            }
+            // The frame of the current call: what is below it is
+            // another call's, or the lambda's definer's.
+            if scope.call {
+                break;
             }
         }
         self.lookup_variable(name)
@@ -7455,16 +7825,12 @@ impl VirtualMachine {
             .iter()
             .position(|scope| scope.call)
             .unwrap_or(opened_since.len())];
-        match opened_since
-            .iter()
-            .rev()
-            .find_map(|scope| scope.variables.get(name))
-        {
-            Some(value) if is_moved_binding(value) => {
+        match opened_since.iter().rev().find_map(|scope| scope.held(name)) {
+            Some(Err(())) => {
                 self.note_moved_read(name);
                 None
             }
-            Some(value) => Some(value.clone()),
+            Some(Ok(value)) => Some(value.clone()),
             None => self.lookup_from(definer + 1, name),
         }
     }
@@ -7861,12 +8227,17 @@ impl VirtualMachine {
                                 )));
                             }
                             // The initializer names things in its own
-                            // namespace, not the reader's.
+                            // namespace, not the reader's, and none of the
+                            // reader's variables.
                             let value_clone = value.clone();
                             let reader_namespace =
                                 std::mem::replace(&mut self.current_namespace, full_namespace);
                             self.ast_initializers_in_progress.push(qualified);
+                            let depth = self.scope_stack.len();
+                            self.scope_stack
+                                .push(LexicalScope::call_frame(&[], &[], true));
                             let result = self.convert_ast_value_to_runtime_val(&value_clone);
+                            self.scope_stack.truncate(depth);
                             self.ast_initializers_in_progress.pop();
                             self.current_namespace = reader_namespace;
                             return result;
@@ -8121,8 +8492,10 @@ impl VirtualMachine {
     /// support non-consuming inspection must handle those exceptions first.
     /// Interpolate a template literal's parts, for the interpreter and the
     /// JIT alike: each part's Result is consumed, so an Err halts, and each
-    /// value converts with `Str` (which honors type implementations).
-    pub(crate) fn interpolate_template(&mut self, parts: &[Val]) -> VmResult<Val> {
+    /// value converts with `Str` (which honors type implementations). The
+    /// caller gives the parts up: a long text the template starts with is
+    /// appended to in place when nothing else holds it.
+    pub(crate) fn interpolate_template(&mut self, parts: Vec<Val>) -> VmResult<Val> {
         // Check for template literal recursion
         if self.template_recursion_depth > 15 {
             // An error, not placeholder text: a truncated rendering looks
@@ -8136,25 +8509,26 @@ impl VirtualMachine {
         self.template_recursion_depth += 1;
         let result = self.interpolate_template_parts(parts);
         self.template_recursion_depth -= 1;
-        result.map(Val::from)
+        result
     }
 
-    fn interpolate_template_parts(&mut self, parts: &[Val]) -> VmResult<String> {
-        let mut result = String::new();
+    fn interpolate_template_parts(&mut self, mut parts: Vec<Val>) -> VmResult<Val> {
+        let mut joined = crate::val::JoinedText::from_parts(&mut parts);
+        let result = &mut joined.text;
         let max_template_bytes = crate::lang::runtime::limits::max_string_bytes();
-        for part_val in parts {
+        for part_val in &parts {
             // A Str is itself and an Int its digits, whatever type
             // implementations exist (those are for typed values): they go
             // into the text directly, with no conversion or copy between.
             match part_val {
                 Val::Str(s) => {
-                    push_template_piece(&mut result, s, max_template_bytes)?;
+                    push_template_piece(result, s, max_template_bytes)?;
                     continue;
                 }
                 Val::Int(i) => {
                     let mut digits = [0u8; 20];
                     let piece = int_digits(*i, &mut digits);
-                    push_template_piece(&mut result, piece, max_template_bytes)?;
+                    push_template_piece(result, piece, max_template_bytes)?;
                     continue;
                 }
                 _ => {}
@@ -8195,11 +8569,11 @@ impl VirtualMachine {
                 }
             };
             match converted {
-                Val::Str(s) => push_template_piece(&mut result, &s, max_template_bytes)?,
-                other => push_template_piece(&mut result, &other.to_string(), max_template_bytes)?,
+                Val::Str(s) => push_template_piece(result, &s, max_template_bytes)?,
+                other => push_template_piece(result, &other.to_string(), max_template_bytes)?,
             }
         }
-        Ok(result)
+        Ok(joined.into_val())
     }
 
     pub(crate) fn unwrap_result_if_ok(&mut self, val: &Val) -> VmResult<Val> {
@@ -8425,6 +8799,21 @@ impl VirtualMachine {
         if !self.has_failed() && !self.has_cancelled() {
             let message = Self::halt_message(err);
             self.set_failure_plain_vm_error(message.clone(), Val::from(message));
+        }
+    }
+
+    /// What a native returns for a call into the VM: a halt stays one.
+    pub(crate) fn halt_result(
+        &self,
+        result: VmResult<Val>,
+    ) -> crate::lang::hot::r#type::HotResult<Val> {
+        use crate::lang::hot::r#type::HotResult;
+        match result {
+            Ok(value) => HotResult::Ok(value),
+            Err(error) => {
+                self.record_halt(&error);
+                HotResult::Err(Val::from(error.to_string()))
+            }
         }
     }
 
@@ -9441,7 +9830,7 @@ impl VirtualMachine {
         // Arc<str> so the common Val::Str case is a refcount bump, not a
         // fresh String allocation on every dispatched call.
         let function_name: Arc<str> = match function_val {
-            Val::Str(name) => Arc::clone(name),
+            Val::Str(name) => name.to_arc(),
             Val::Box(boxed_val)
                 if let Some(function_ref) = boxed_val
                     .as_any()
@@ -9511,10 +9900,19 @@ impl VirtualMachine {
         args: Vec<Val>,
     ) -> Result<VmResult<Val>, Vec<Val>> {
         if function_name == "concat"
+            && matches!(args.as_slice(), [Val::Str(a), Val::Str(b)]
+                if crate::lang::hot::coll::concat_str_fits(a, b))
+        {
+            return Ok(Ok(crate::lang::hot::coll::fast_concat_str_given(args)));
+        }
+        if function_name == "concat"
             && matches!(args.as_slice(), [Val::Vec(a), Val::Vec(b)]
                 if crate::lang::hot::coll::concat_fits(a, b))
         {
             return Ok(Ok(crate::lang::hot::coll::fast_concat_vec_given(args)));
+        }
+        if function_name == "rest" && matches!(args.as_slice(), [Val::Vec(_)]) {
+            return Ok(Ok(crate::lang::hot::coll::fast_rest_vec_given(args)));
         }
         match self.core_fast_path(function_name, &args, true) {
             Some(result) => Ok(result),
@@ -9536,6 +9934,9 @@ impl VirtualMachine {
         args: Vec<Val>,
     ) -> VmResult<Val> {
         if function_name != "call-lib" && !function_name.starts_with("::") {
+            if let Some(result) = self.call_wrapped_native_by_name(function_name, &args) {
+                return result;
+            }
             match self.lookup_variable(function_name) {
                 Ok(bound) => {
                     // As in the full lookup, a lazy parameter of this name
@@ -9954,8 +10355,8 @@ impl VirtualMachine {
     /// Each of their overloads for these argument types checks its
     /// parameters and calls its native; for plain Maps and Vecs this calls
     /// the native directly, which gets the collection as it is and writes it
-    /// in place when nothing else holds it. Other arguments come back, for
-    /// hot-std's function.
+    /// in place when nothing else holds it. So does `rest` of a Vec. Other
+    /// arguments come back, for hot-std's function.
     pub(crate) fn owned_core_call_from_compiled(
         &mut self,
         function_id: FunctionId,
@@ -9963,12 +10364,22 @@ impl VirtualMachine {
     ) -> Result<VmResult<Val>, Vec<Val>> {
         let plain_map = |value: &Val| matches!(value, Val::Map(map) if crate::val::tagged_type_name(map).is_none());
         let is_vec = |value: &Val| matches!(value, Val::Vec(_));
-        let native = match (self.core_fast_name(function_id), args.as_slice()) {
+        let name = self.core_fast_name(function_id);
+        if name == Some("rest") && matches!(args.as_slice(), [Val::Vec(_)]) {
+            return Ok(Ok(crate::lang::hot::coll::fast_rest_vec_given(args)));
+        }
+        let native = match (name, args.as_slice()) {
             (Some("assoc"), [map, _, _]) if plain_map(map) => "::hot::coll/assoc",
             (Some("concat"), [a, b, rest @ ..])
                 if is_vec(a) && is_vec(b) && rest.iter().all(is_vec) =>
             {
                 "::hot::coll/concat"
+            }
+            // As in `core_fast_path_given`.
+            (Some("concat"), [Val::Str(a), Val::Str(b)])
+                if crate::lang::hot::coll::concat_str_fits(a, b) =>
+            {
+                return Ok(Ok(crate::lang::hot::coll::fast_concat_str_given(args)));
             }
             (Some("merge"), [a, b]) if plain_map(a) && plain_map(b) => "::hot::coll/merge",
             (Some("delete"), [coll, Val::Str(_) | Val::Int(_)]) if plain_map(coll) => {
@@ -10557,11 +10968,26 @@ impl VirtualMachine {
     fn lookup_typed_param_signature(
         &mut self,
         function_id: FunctionId,
-    ) -> Option<std::rc::Rc<[String]>> {
+    ) -> Option<TakenTable<[String]>> {
         if let Some(cached) = self.coercion_param_cache.get(&function_id) {
             return cached.clone();
         }
-        let mut found: Option<std::rc::Rc<[String]>> = None;
+        let tables = Arc::clone(&self.dispatch_tables);
+        let known = tables.param_types.read().get(&function_id).cloned();
+        let types = known.unwrap_or_else(|| {
+            let types = self.read_typed_param_signature(function_id);
+            tables
+                .param_types
+                .write()
+                .insert(function_id, types.clone());
+            types
+        });
+        let types = types.map(std::rc::Rc::new);
+        self.coercion_param_cache.insert(function_id, types.clone());
+        types
+    }
+
+    fn read_typed_param_signature(&self, function_id: FunctionId) -> Option<Arc<[String]>> {
         for (key, &fid) in self.function_mapping.iter() {
             if fid != function_id {
                 continue;
@@ -10578,17 +11004,15 @@ impl VirtualMachine {
                     .functions
                     .get(function_id as usize)
                     .map_or("", |info| info.namespace.as_str());
-                found = Some(
+                return Some(
                     types
                         .iter()
                         .map(|written| self.param_type_path(namespace, written))
                         .collect(),
                 );
-                break;
             }
         }
-        self.coercion_param_cache.insert(function_id, found.clone());
-        found
+        None
     }
 
     /// A parameter's written type as the qualified path arrows register under,
@@ -10639,12 +11063,22 @@ impl VirtualMachine {
     /// registered under its `name/N` key prefix. `None` for the common case of
     /// a function without same-arity siblings, and for variadic functions.
     /// Cached per function.
-    fn overload_set(&mut self, function_id: FunctionId) -> Option<std::rc::Rc<OverloadSet>> {
+    fn overload_set(&mut self, function_id: FunctionId) -> Option<TakenTable<OverloadSet>> {
         if let Some(cached) = self.overload_set_cache.get(&function_id) {
             return cached.clone();
         }
-        self.sorted_key_indices();
-        let set = self.build_overload_set(function_id).map(std::rc::Rc::new);
+        let tables = Arc::clone(&self.dispatch_tables);
+        let known = tables.overload_sets.read().get(&function_id).cloned();
+        let set = known.unwrap_or_else(|| {
+            self.sorted_key_indices();
+            let set = self.build_overload_set(function_id).map(Arc::new);
+            tables
+                .overload_sets
+                .write()
+                .insert(function_id, set.clone());
+            set
+        });
+        let set = set.map(std::rc::Rc::new);
         self.overload_set_cache.insert(function_id, set.clone());
         set
     }
@@ -12329,6 +12763,12 @@ impl VirtualMachine {
                 crate::lang::hot::r#type::HotResult::Err(err) => self.dispatch_hotlib_err(err),
             };
         }
+        // It does no I/O of its own: the natives it and its function call are
+        // guarded each.
+        if function_name == "::hot::coll/update" {
+            self.check_constraint_native(function_name)?;
+            return self.update_key(args);
+        }
         let Some(writer) = crate::lang::hot::coll::owning_writer(function_name, &args) else {
             return self.execute_call_lib(function_name, &args);
         };
@@ -12410,6 +12850,61 @@ impl VirtualMachine {
         }
     }
 
+    /// `update(map, key, func)`, which is `assoc(map, key, func(get(map, key)))`
+    /// with the value taken out of the map for the call: `func` then writes it
+    /// in place when nothing else holds it. The calls of `func` and `assoc`
+    /// prepare their arguments as they do in that expression, so an `Err`
+    /// halts, or reaches a `Result` parameter, as it would there.
+    pub(crate) fn update_key(&mut self, args: Vec<Val>) -> VmResult<Val> {
+        use crate::lang::hot::r#type::HotResult;
+        const ASSOC: &str = "::hot::coll/assoc";
+        let [map, key, func] = match <[Val; 3]>::try_from(args) {
+            Ok(args) => args,
+            Err(args) => {
+                return self.dispatch_hotlib_err(Val::from(format!(
+                    "::hot::coll/update expects 3 arguments (map, key, func), got {}",
+                    args.len()
+                )));
+            }
+        };
+        let mut args = self.prepare_std_args("::hot::coll/get", vec![map, key])?;
+        let current = match crate::lang::hot::coll::get(&args) {
+            HotResult::Ok(current) => current,
+            HotResult::Err(error) => return self.dispatch_hotlib_err(error),
+        };
+        // `assoc` writes over this null, or adds a key that isn't there.
+        let (map, key) = args.split_at_mut(1);
+        crate::val::with_fields_mut(&mut map[0], |fields| {
+            if let Some(held) = fields.get_mut(&key[0]) {
+                *held = Val::Null;
+            }
+        });
+
+        let given = self.prepare_call_args(CallTarget::Value(&func), vec![current])?;
+        // A lambda runs its compiled code when it has some.
+        args.push(match self.try_jit_lambda_call_given(&func, given, None)? {
+            Ok(value) => value,
+            Err(given) => self.call_register_value(func, given)?,
+        });
+        let args = self.prepare_std_args(ASSOC, args)?;
+        self.execute_call_lib_owned(ASSOC, args)
+    }
+
+    /// Prepare the arguments of a call of hot-std's function `name`, which
+    /// hands them to the native of that name: for the one, then the other.
+    fn prepare_std_args(&mut self, name: &str, args: Vec<Val>) -> VmResult<Vec<Val>> {
+        // Any other value reaches the native as it is.
+        if !args.iter().any(Self::is_result_shaped) && !self.meta_calls_read.load(Ordering::Relaxed)
+        {
+            return Ok(args);
+        }
+        let target = self
+            .find_best_function_overload(name, &args)
+            .map_or(CallTarget::Native(name), CallTarget::Function);
+        let args = self.prepare_call_args(target, args)?;
+        self.prepare_lib_call_args(name, args)
+    }
+
     /// Prepare arguments crossing a compiled hotlib call boundary: strict
     /// Result values auto-unwrap `Ok` and halt on `Err`, exactly like
     /// ordinary call arguments (`unwrap_result_if_ok`). Lazy thunks pass
@@ -12438,7 +12933,8 @@ impl VirtualMachine {
 
     /// The natives whose hot-std signatures declare `Result` parameters,
     /// and so receive a Result as it is: the Result inspectors, `is-type`,
-    /// `tap`, and the truthiness natives (an Err is falsy).
+    /// `tap`, and the truthiness natives (an Err is falsy). `in` and `update`
+    /// leave a Result to the functions they stand for.
     fn is_result_aware_native(function_name: &str) -> bool {
         let name = ["::hot::type/", "::hot::bool/", "::hot::io/"]
             .iter()
@@ -12459,6 +12955,8 @@ impl VirtualMachine {
                 | "not"
                 | "or"
                 | "and"
+                | "::hot::cmp/in"
+                | "::hot::coll/update"
         )
     }
 
@@ -12643,7 +13141,7 @@ impl VirtualMachine {
                     Err(error) => Err(error),
                 },
                 // No signature takes these arguments: the call by name says so.
-                None => self.call_function_val(&Val::Str(Arc::from(name)), args),
+                None => self.call_function_val(&Val::from(name), args),
             },
         };
         self.scope_stack.truncate(depth);
@@ -13173,8 +13671,8 @@ impl VirtualMachine {
                     }
                     Instruction::LoadVar { dest, var_name } => {
                         let name = self.get_constant_string(*var_name)?;
-                        let value = if moves & (flag::VAR | flag::REBOUND) != 0 {
-                            self.take_variable(&name)?
+                        let value = if moves & (flag::VAR | flag::REBOUND | flag::FIELD) != 0 {
+                            self.take_variable(&name, moves)?
                         } else {
                             self.load_variable(&name)?
                         };
@@ -13316,6 +13814,8 @@ impl VirtualMachine {
     ) -> Result<Option<Val>, String> {
         self.poll_execution_cancelled()
             .map_err(|error| error.to_string())?;
+        // First, as it can change which code suits this VM.
+        let tracing = self.call_tracing();
         if self.jit.has_shared_candidates(function_id) {
             self.adopt_shared_code(function_id);
         }
@@ -13325,12 +13825,8 @@ impl VirtualMachine {
         if !crate::lang::runtime::jit::can_start_compiled_code() {
             return Ok(None);
         }
-        let call_id = if self.traces_calls() {
-            let program = Arc::clone(&self.program);
-            program
-                .functions
-                .get(function_id as usize)
-                .and_then(|function_info| self.begin_traced_call(function_info, args.as_slice()))
+        let call_id = if tracing != CallTracing::Off {
+            self.begin_traced_call(function_id, args.as_slice())
         } else {
             None
         };
@@ -13357,10 +13853,11 @@ impl VirtualMachine {
     fn adopt_shared_code(&mut self, function_id: u32) {
         let shadows = self.native_core_shadows();
         let param_arrows = self.param_arrows(function_id);
+        let tracing = self.call_tracing();
         self.jit.adopt_shared(
             function_id,
             CallNames::new(&self.namespace_variables, &self.core_functions, &shadows)
-                .traced(self.traces_calls())
+                .tracing(tracing)
                 .param_arrows(&param_arrows),
         );
     }
@@ -13736,6 +14233,9 @@ impl VirtualMachine {
         }
         // A `where` predicate has its own, smaller call-depth budget.
         self.check_constraint_depth()?;
+        if let Some(result) = self.call_wrapped_native(function_id, args.as_slice()) {
+            return result;
+        }
 
         let saved_proven = std::mem::replace(&mut self.entry_proven, proven);
         self.user_function_depth += 1;
@@ -13860,11 +14360,18 @@ impl VirtualMachine {
         origin: Option<&str>,
         source: Option<&crate::lang::bytecode::SourceLocation>,
     ) {
-        let flow_id = Uuid::now_v7();
-        let (call_id, start_time) = if self.traces_calls() {
-            self.trace_inline_flow_start(flow_type, flow_id, origin, source)
-        } else {
-            (None, None)
+        let (flow_id, (call_id, start_time)) = match self.call_tracing() {
+            CallTracing::Recording => {
+                let flow_id = Uuid::now_v7();
+                let started = self.trace_inline_flow_start(flow_type, flow_id, origin, source);
+                (flow_id, started)
+            }
+            // The run passed its cap since this code was entered.
+            CallTracing::Counting => {
+                self.count_call();
+                (Uuid::nil(), (None, None))
+            }
+            CallTracing::Off => (Uuid::nil(), (None, None)),
         };
         self.flow_contexts.push(FlowContext {
             flow_id,
@@ -13910,50 +14417,47 @@ impl VirtualMachine {
         self.flow_contexts.truncate(depth);
     }
 
-    /// When calls are traced, start tracing a call of `function_info` with
-    /// `args`: push its call context and emit its `call:start` event. Returns
-    /// the call's id, for [`Self::end_traced_call`].
-    fn begin_traced_call(
-        &mut self,
-        function_info: &crate::lang::bytecode::FunctionInfo,
-        args: &[Val],
-    ) -> Option<uuid::Uuid> {
-        let function_name = &function_info.name;
-        let function_source = &function_info.source;
-        let function_flow_type = function_info.flow_type;
-        // Fast path: Skip CallContext creation when calls aren't traced
-        // This avoids UUID generation, timestamp calls, and call stack management
-        let call_id = if self.traces_calls() {
-            // Create call context for tracking (only when observability is needed)
-            let parent_call_id = self.call_stack.last().map(|ctx| ctx.call_id);
-            let call_depth = self.call_stack.len();
-            let static_scope = function_name.to_owned();
-            let call_context = CallContext::new(
-                function_name.to_owned(),
-                static_scope,
-                parent_call_id,
-                call_depth,
-                self.run_start_time,
-                self.run_start_instant,
-            );
-            let id = call_context.call_id;
-            self.call_stack.push(call_context);
-            Some(id)
-        } else {
-            None
+    /// When calls are traced, start tracing a call of `function_id` with
+    /// `args`: push its call context, and emit its `call:start` event or count
+    /// it. Returns the call's id, for [`Self::end_traced_call`].
+    fn begin_traced_call(&mut self, function_id: FunctionId, args: &[Val]) -> Option<Uuid> {
+        let call_depth = self.call_stack.len() + self.native_calls_open;
+        let start_time = match self.call_tracing() {
+            CallTracing::Off => return None,
+            CallTracing::Counting => {
+                self.count_call();
+                self.call_stack.push(CallContext {
+                    call_id: Uuid::nil(),
+                    function: function_id,
+                    call_depth,
+                    start_time: chrono::DateTime::UNIX_EPOCH,
+                });
+                return Some(Uuid::nil());
+            }
+            CallTracing::Recording => {
+                self.run_start_time
+                    + chrono::Duration::from_std(self.run_start_instant.elapsed())
+                        .unwrap_or(chrono::Duration::zero())
+            }
         };
+        let program = Arc::clone(&self.program);
+        let function_info = program.functions.get(function_id as usize)?;
+        let function_name = &function_info.name;
+        let parent_call_id = self.call_stack.last().map(|ctx| ctx.call_id);
+        let call_id = Uuid::now_v7();
+        self.call_stack.push(CallContext {
+            call_id,
+            function: function_id,
+            call_depth,
+            start_time,
+        });
 
-        // Emit call:start event (only when emitter is attached)
-        if let (Some(emitter), Some(execution_context), Some(cid)) =
-            (&self.emitter, &self.execution_context, call_id)
-        {
+        if let (Some(emitter), Some(execution_context)) = (&self.emitter, &self.execution_context) {
             let runtime_path = self.build_runtime_path();
-            let parent_call_id = self.call_stack.iter().rev().nth(1).map(|ctx| ctx.call_id);
-            let call_depth = self.call_stack.len().saturating_sub(1);
 
             // Build flow value - prioritize function's defined flow type, fall back to flow context
             // Serial is the default, so we only emit flow info for parallel, cond, cond_all, and pipe
-            let flow = if let Some(fn_flow_type) = function_flow_type {
+            let flow = if let Some(fn_flow_type) = function_info.flow_type {
                 // Function is defined as a flow function (e.g., `fn cond`, `fn parallel`)
                 let flow_type_str = match fn_flow_type {
                     FlowType::Serial => None, // Serial is default, no pill needed
@@ -13995,29 +14499,30 @@ impl VirtualMachine {
 
             let start_event = crate::lang::emitter::EngineEvent::call_start(
                 execution_context,
-                cid,
+                call_id,
                 parent_call_id,
                 function_name.to_owned(),
                 function_name.to_owned(), // static_scope
                 runtime_path.unwrap_or_else(|| format!("run_{}", execution_context.run_id)),
                 call_depth,
                 args.to_vec(),
-                function_source.as_ref(),
-                self.call_stack
-                    .last()
-                    .map(|ctx| ctx.start_time)
-                    .unwrap_or_else(chrono::Utc::now),
+                function_info.source.as_ref(),
+                start_time,
                 flow,
             );
             emitter.emit(start_event);
         }
-        call_id
+        Some(call_id)
     }
 
     /// Finish tracing call `call_id` (from [`Self::begin_traced_call`]),
     /// which returned `result`: pop its call context and emit its
     /// `call:stop` event.
-    fn end_traced_call(&mut self, call_id: Option<uuid::Uuid>, result: &Val) {
+    fn end_traced_call(&mut self, call_id: Option<Uuid>, result: &Val) {
+        if call_id.is_some_and(|id| id.is_nil()) {
+            self.call_stack.pop();
+            return;
+        }
         // Only do duration calculation and event emission when emitter is attached
         if let (Some(emitter), Some(execution_context), Some(cid)) =
             (&self.emitter, &self.execution_context, call_id)
@@ -14086,13 +14591,14 @@ impl VirtualMachine {
             {
                 let shadows = self.native_core_shadows();
                 let param_arrows = self.param_arrows(function_id);
+                let tracing = self.call_tracing();
                 let compile_result = self.jit.compile_function(
                     &program,
                     function_id,
                     function_info,
                     args.as_slice(),
                     CallNames::new(&self.namespace_variables, &self.core_functions, &shadows)
-                        .traced(self.traces_calls())
+                        .tracing(tracing)
                         .param_arrows(&param_arrows),
                 );
 
@@ -14140,7 +14646,7 @@ impl VirtualMachine {
         let function_has_instructions = !function_info.instructions.is_empty();
         let function_instructions_len = function_info.instructions.len();
 
-        let call_id = self.begin_traced_call(function_info, args.as_slice());
+        let call_id = self.begin_traced_call(function_id, args.as_slice());
 
         {
             // Check arity (basic validation)
@@ -14404,6 +14910,7 @@ impl VirtualMachine {
                                     {
                                         let shadows = self.native_core_shadows();
                                         let param_arrows = self.param_arrows(function_id);
+                                        let tracing = self.call_tracing();
                                         match self.jit.compile_function(
                                             &program,
                                             function_id,
@@ -14414,7 +14921,7 @@ impl VirtualMachine {
                                                 &self.core_functions,
                                                 &shadows,
                                             )
-                                            .traced(self.traces_calls())
+                                            .tracing(tracing)
                                             .param_arrows(&param_arrows),
                                         ) {
                                             Ok(()) => {}
@@ -14891,8 +15398,6 @@ impl VirtualMachine {
             ));
         }
         use parking_lot::Mutex;
-        use std::sync::Arc as StdArc;
-        use std::thread;
 
         let ParallelFlowContext {
             deferred_thunks,
@@ -14926,22 +15431,14 @@ impl VirtualMachine {
             .map(|t| (t.var_name, t.thunk))
             .collect();
 
-        // Clone VM state needed for parallel execution (same pattern as pmap)
-        let program = self.program.clone();
-        let hot_ast = self.get_hot_ast_arc();
-        let function_mapping = self.get_function_mapping_arc();
-        let core_functions = self.get_core_functions_arc();
-        let type_implementations = self.get_type_implementations_arc();
-        let core_variables = self.get_core_variables_arc();
-        let conf = self.get_conf().clone();
-        let shared_failure_state = self.get_failure_state_arc();
-        let host_context = self.host_context_snapshot();
+        let shared_failure_state = Arc::clone(&self.failure_state);
+        let host_context = Arc::new(self.host_context_snapshot());
         // Resource authority lives on the executing thread, not on the VM.
         // Snapshot the effective registry (including an empty bundle registry)
         // before spawning so branches cannot fall back to host resources.
-        let resource_registry = StdArc::new(crate::lang::hot::resource::get_registry());
-        let tool_registry = StdArc::new(crate::lang::hot::internal_mcp::get_registry());
-        let skill_registry = StdArc::new(crate::lang::hot::internal_skill::get_registry());
+        let resource_registry = crate::lang::hot::resource::get_registry();
+        let tool_registry = crate::lang::hot::internal_mcp::get_registry();
+        let skill_registry = crate::lang::hot::internal_skill::get_registry();
         let test_harness = crate::lang::hot::test::current_harness();
 
         // Correlation ids for worker-thread logs. Parallel branches run user
@@ -15038,7 +15535,7 @@ impl VirtualMachine {
             tracing::trace!(
                 "VM: TRUE parallel execution of {} thunks using up to {} threads",
                 level_thunks.len(),
-                self.thread_count
+                self.get_thread_count()
             );
 
             // Task VMs have none of this call's frames, so each branch takes
@@ -15048,27 +15545,16 @@ impl VirtualMachine {
                 .map(|(name, thunk)| (name, self.with_captures_resolved(&thunk)))
                 .collect();
 
-            // A branch's VM counts as one flow deeper, and goes on counting
-            // calls from this VM's depth, so recursion through a parallel
-            // flow meets a limit instead of opening threads until the
-            // system refuses one.
-            let (branch_parallel_depth, branch_call_depth) = self.parallel_branch_depths()?;
-
-            // Get the current namespace so task VMs use the same one
-            let main_namespace = self.current_namespace.clone();
-
-            // Worker VMs need the whole realized namespace registry, not just
-            // the caller namespace. Branches may call package functions that
-            // switch namespaces and read package-level constants.
-            let namespace_snapshot = self.namespace_variables_snapshot();
-
-            // Clone computed vars from previous levels for task VMs
-            let computed_vars_snapshot = computed_vars.clone();
+            // What each branch's VM starts with, the variables computed at
+            // previous levels included.
+            let mut fork = self.fork(Arc::clone(&host_context))?;
+            fork.define(&computed_vars);
+            let fork = Arc::new(fork);
 
             // Prepare results storage - use AHashMap to preserve var names for ordered retrieval
-            let results_mutex: StdArc<Mutex<AHashMap<String, Val>>> =
-                StdArc::new(Mutex::new(AHashMap::with_capacity(level_thunks.len())));
-            let error_mutex: StdArc<Mutex<Option<String>>> = StdArc::new(Mutex::new(None));
+            let results_mutex: Arc<Mutex<AHashMap<String, Val>>> =
+                Arc::new(Mutex::new(AHashMap::with_capacity(level_thunks.len())));
+            let error_mutex: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
             // Keep track of definition order for this level
             let level_var_order: Vec<String> =
@@ -15078,37 +15564,27 @@ impl VirtualMachine {
             // (e.g. ::hot::box/run uses Handle::current().block_on())
             let tokio_handle = tokio::runtime::Handle::try_current().ok();
 
-            // Bounded worker pool: cap the number of concurrent OS threads to the
-            // VM's `thread_count` rather than spawning one thread per thunk. A
-            // level with hundreds/thousands of variables would otherwise fan out
-            // to that many threads (each building a full VM), starving the host.
+            // Cap the number of concurrent OS threads to the VM's
+            // `thread_count` rather than using one thread per thunk. A level
+            // with hundreds/thousands of variables would otherwise fan out to
+            // that many threads, starving the host.
             // Workers pull thunks from a shared queue and each worker also bails
             // out of pulling new work once another branch has failed, propagating
             // cancellation/halt without finishing the rest of the level.
             let total_thunks = level_thunks.len();
-            let worker_count = self.thread_count.max(1).min(total_thunks);
-            let work_queue: StdArc<Mutex<std::collections::VecDeque<(String, Val)>>> =
-                StdArc::new(Mutex::new(level_thunks.into_iter().collect()));
+            let worker_count = self.get_thread_count().min(total_thunks);
+            let work_queue: Arc<Mutex<std::collections::VecDeque<(String, Val)>>> =
+                Arc::new(Mutex::new(level_thunks.into_iter().collect()));
 
             let mut join_handles = Vec::with_capacity(worker_count);
 
-            for worker_idx in 0..worker_count {
+            for _ in 0..worker_count {
                 let work_queue = work_queue.clone();
-                let program_tmpl = program.clone();
-                let hot_ast_tmpl = hot_ast.clone();
-                let function_mapping_tmpl = function_mapping.clone();
-                let core_functions_tmpl = core_functions.clone();
-                let type_implementations_tmpl = type_implementations.clone();
-                let core_variables_tmpl = core_variables.clone();
-                let conf_tmpl = conf.clone();
-                let host_context_tmpl = host_context.clone();
+                let fork = Arc::clone(&fork);
                 let resource_registry_worker = resource_registry.clone();
                 let tool_registry_worker = tool_registry.clone();
                 let skill_registry_worker = skill_registry.clone();
                 let test_harness_worker = test_harness.clone();
-                let namespace_snapshot_tmpl = namespace_snapshot.clone();
-                let namespace_tmpl = main_namespace.clone();
-                let computed_vars_tmpl = computed_vars_snapshot.clone();
                 let results_clone = results_mutex.clone();
                 let error_clone = error_mutex.clone();
                 let failure_state_worker = shared_failure_state.clone();
@@ -15118,160 +15594,124 @@ impl VirtualMachine {
                 let log_run_id = log_run_id.clone();
                 let log_env_id = log_env_id.clone();
 
-                let spawn_result = thread::Builder::new()
-                    .name(format!("parallel-w{}", worker_idx))
-                    // These workers run the VM, which may execute JIT-compiled
-                    // code. The JIT stack-overflow guard is calibrated for a
-                    // large stack; the default thread stack (~2 MiB) is smaller
-                    // than the guard budget, so recursive JIT code could overrun
-                    // the real stack and segfault. Match the guard's budget.
-                    .stack_size(crate::lang::runtime::jit::VM_THREAD_STACK_SIZE)
-                    .spawn(move || {
-                        // Enter Tokio runtime context so async functions (e.g.
-                        // ::hot::box/run) work on spawned threads.
-                        let _tokio_guard = tokio_handle_clone.as_ref().map(|h| h.enter());
-                        let _run_slot_scope = crate::run_slots::enter_run_slot(run_slot);
-                        let _blocking_pool_scope = blocking_pool.map(crate::lang::hot::native_io::BlockingPoolScope::enter);
-                        let _resource_guard =
-                            crate::lang::hot::resource::ThreadRegistryGuard::install(
-                                resource_registry_worker,
-                            );
-                        let _tool_scope =
-                            crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(tool_registry_worker);
-                        let _skill_scope =
-                            crate::lang::hot::internal_skill::ThreadRegistryGuard::install(skill_registry_worker);
-                        let _test_harness =
-                            crate::lang::hot::test::ThreadHarnessGuard::install_some(test_harness_worker);
+                let spawn_result = super::branch_threads::spawn(move || {
+                    // Enter Tokio runtime context so async functions (e.g.
+                    // ::hot::box/run) work on spawned threads.
+                    let _tokio_guard = tokio_handle_clone.as_ref().map(|h| h.enter());
+                    let _run_slot_scope = crate::run_slots::enter_run_slot(run_slot);
+                    let _blocking_pool_scope =
+                        blocking_pool.map(crate::lang::hot::native_io::BlockingPoolScope::enter);
+                    let _resource_guard = crate::lang::hot::resource::ThreadRegistryGuard::install(
+                        resource_registry_worker,
+                    );
+                    let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(
+                        tool_registry_worker,
+                    );
+                    let _skill_scope =
+                        crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
+                            skill_registry_worker,
+                        );
+                    let _test_harness = crate::lang::hot::test::ThreadHarnessGuard::install_some(
+                        test_harness_worker,
+                    );
 
-                        loop {
-                            // Stop claiming new work once any branch has failed so
-                            // the remaining thunks at this level are not started.
-                            if failure_state_worker
-                                .failed
-                                .load(std::sync::atomic::Ordering::SeqCst)
-                            {
-                                break;
-                            }
-
-                            let (var_name, thunk) = match work_queue.lock().pop_front() {
-                                Some(item) => item,
-                                None => break,
-                            };
-
-                            // Per-thunk clones for the fresh task VM (Arc clones are
-                            // cheap; the maps mirror the original per-thread cost).
-                            let program_clone = program_tmpl.clone();
-                            let hot_ast_clone = hot_ast_tmpl.clone();
-                            let function_mapping_clone = function_mapping_tmpl.clone();
-                            let core_functions_clone = core_functions_tmpl.clone();
-                            let type_implementations_clone = type_implementations_tmpl.clone();
-                            let core_variables_clone = core_variables_tmpl.clone();
-                            let conf_clone = Some(conf_tmpl.clone());
-                            let namespace_snapshot_clone = namespace_snapshot_tmpl.clone();
-                            let namespace_clone = namespace_tmpl.clone();
-                            let computed_vars_clone = computed_vars_tmpl.clone();
-                            let failure_state_clone = failure_state_worker.clone();
-                            let results_clone = results_clone.clone();
-                            let error_clone = error_clone.clone();
-
-                            let var_name_for_label = var_name.clone();
-                            // Wrap user-code execution in run_user_code so a panic
-                            // from user-supplied Hot code becomes a structured
-                            // UserCodePanic recorded in the shared error slot,
-                            // rather than killing the worker process. Shared mutexes
-                            // use parking_lot (no poisoning) so a panic never leaves
-                            // them in an unusable state.
-                            let label = format!("parallel-branch:{}", var_name_for_label);
-                            let panic_result = crate::lang::user_code::run_user_code(&label, || {
-                                tracing::trace!(
-                                    "VM: Worker starting TRUE execution of thunk for '{}' in namespace '{}'",
-                                    var_name,
-                                    namespace_clone
-                                );
-
-                                // Create a new VM for this thunk
-                                let mut task_vm = VirtualMachine::new(
-                                    program_clone,
-                                    hot_ast_clone,
-                                    function_mapping_clone,
-                                    core_functions_clone,
-                                    type_implementations_clone,
-                                    core_variables_clone,
-                                    conf_clone,
-                                );
-                                task_vm.inherit_host_context(&host_context_tmpl);
-                                task_vm.inherit_namespace_variables(&namespace_snapshot_clone);
-                                task_vm.inherit_parallel_depths(
-                                    branch_parallel_depth,
-                                    branch_call_depth,
-                                );
-
-                                // Share the failure state
-                                task_vm.failure_state = failure_state_clone;
-
-                                // Set the same namespace as the main VM so variable lookups work
-                                task_vm.current_namespace = namespace_clone;
-
-                                // Restore computed variables from previous levels
-                                for (name, val) in computed_vars_clone {
-                                    task_vm.store_variable_public(&name, val).ok();
-                                }
-
-                                // Execute the thunk
-                                match task_vm.execute_thunk(&thunk) {
-                                    Ok(result) => {
-                                        tracing::trace!(
-                                            "VM: Worker completed thunk for '{}' = {:?}",
-                                            var_name,
-                                            result
-                                        );
-                                        results_clone.lock().insert(var_name, result);
-                                    }
-                                    Err(err) => {
-                                        // User-code failure (fail(), Result.Err, type errors,
-                                        // ...) — the worker itself is healthy, so log at warn.
-                                        // ERROR is reserved for VM-internal panics below.
-                                        tracing::warn!(
-                                            run_id = %log_run_id,
-                                            env_id = %log_env_id,
-                                            "VM: Worker failed executing thunk for '{}': {}",
-                                            var_name,
-                                            err
-                                        );
-                                        let mut error = error_clone.lock();
-                                        if error.is_none() {
-                                            *error = Some(format!(
-                                                "Parallel execution of '{}' failed: {}",
-                                                var_name, err
-                                            ));
-                                        }
-                                    }
-                                }
-                            });
-
-                            // If user code panicked, surface the structured info as
-                            // the branch's error (without re-panicking the thread).
-                            if let Err(panic) = panic_result {
-                                // Also user code (run_user_code boundary), so warn — a
-                                // panic escaping that boundary is caught at join below
-                                // and logged at error as a genuine VM bug.
-                                tracing::warn!(
-                                    run_id = %log_run_id,
-                                    env_id = %log_env_id,
-                                    "VM: Parallel branch '{}' panicked: {}",
-                                    var_name_for_label,
-                                    panic.summary()
-                                );
-                                let mut error = error_clone.lock();
-                                if error.is_none() {
-                                    *error = Some(format!(
-                                        "Parallel execution of '{}' panicked: {}",
-                                        var_name_for_label, panic
-                                    ));
-                                }
-                            }
+                    loop {
+                        // Stop claiming new work once any branch has failed so
+                        // the remaining thunks at this level are not started.
+                        if failure_state_worker.has_failed() {
+                            break;
                         }
-                    });
+
+                        let (var_name, thunk) = match work_queue.lock().pop_front() {
+                            Some(item) => item,
+                            None => break,
+                        };
+
+                        // A halt is this branch's own until the branch ends
+                        // with it: what one branch contains, no other sees.
+                        let branch_failure_state = VmFailureState::of_branch(&failure_state_worker);
+                        let var_name_for_label = var_name.clone();
+                        // Wrap user-code execution in run_user_code so a panic
+                        // from user-supplied Hot code becomes a structured
+                        // UserCodePanic recorded in the shared error slot,
+                        // rather than killing the worker process. Shared mutexes
+                        // use parking_lot (no poisoning) so a panic never leaves
+                        // them in an unusable state.
+                        let label = format!("parallel-branch:{}", var_name_for_label);
+                        let panic_result = crate::lang::user_code::run_user_code(&label, || {
+                            tracing::trace!(
+                                "VM: Worker starting TRUE execution of thunk for '{}' in namespace '{}'",
+                                var_name,
+                                fork.current_namespace
+                            );
+
+                            // Create a new VM for this thunk
+                            let mut task_vm = fork.vm();
+
+                            task_vm.failure_state = Arc::clone(&branch_failure_state);
+
+                            // Execute the thunk
+                            match task_vm.execute_thunk(&thunk) {
+                                Ok(result) => {
+                                    tracing::trace!(
+                                        "VM: Worker completed thunk for '{}' = {:?}",
+                                        var_name,
+                                        result
+                                    );
+                                    results_clone.lock().insert(var_name, result);
+                                }
+                                Err(err) => {
+                                    // User-code failure (fail(), Result.Err, type errors,
+                                    // ...) — the worker itself is healthy, so log at warn.
+                                    // ERROR is reserved for VM-internal panics below.
+                                    tracing::warn!(
+                                        run_id = %log_run_id,
+                                        env_id = %log_env_id,
+                                        "VM: Worker failed executing thunk for '{}': {}",
+                                        var_name,
+                                        err
+                                    );
+                                    let mut error = error_clone.lock();
+                                    if error.is_none() {
+                                        *error = Some(format!(
+                                            "Parallel execution of '{}' failed: {}",
+                                            var_name, err
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+
+                        branch_failure_state.publish();
+
+                        // If user code panicked, surface the structured info as
+                        // the branch's error (without re-panicking the thread).
+                        if let Err(panic) = panic_result {
+                            // Also user code (run_user_code boundary), so warn — a
+                            // panic escaping that boundary is caught at join below
+                            // and logged at error as a genuine VM bug.
+                            tracing::warn!(
+                                run_id = %log_run_id,
+                                env_id = %log_env_id,
+                                "VM: Parallel branch '{}' panicked: {}",
+                                var_name_for_label,
+                                panic.summary()
+                            );
+                            super::branch_threads::end_with_branch();
+                            let mut error = error_clone.lock();
+                            if error.is_none() {
+                                *error = Some(format!(
+                                    "Parallel execution of '{}' panicked: {}",
+                                    var_name_for_label, panic
+                                ));
+                            }
+                            // The panic may have left this thread's own state
+                            // half-changed. The flow fails now, so branches
+                            // that no other worker takes need not run.
+                            break;
+                        }
+                    }
+                });
 
                 match spawn_result {
                     Ok(handle) => join_handles.push(handle),
@@ -15418,7 +15858,7 @@ impl VirtualMachine {
             if let Some(scope) = target_scope {
                 // A local stays in its scope. It is never written to the
                 // namespace, where other functions would see it.
-                scope.variables.insert(name.to_string(), value);
+                scope.bind(name.to_string(), value);
                 Ok(())
             } else {
                 Err(VmError::runtime(
@@ -15432,7 +15872,7 @@ impl VirtualMachine {
     pub(crate) fn lookup_variable_at_depth(&self, name: &str, _depth: usize) -> Option<Val> {
         // For now, just look up in current scope
         if let Some(scope) = self.scope_stack.last() {
-            scope.variables.get(name).cloned()
+            scope.held(name)?.ok().cloned()
         } else {
             None
         }
@@ -15517,34 +15957,29 @@ impl VirtualMachine {
         plain_vm_error: bool,
         consumed: bool,
     ) -> bool {
-        // Use compare_exchange to atomically check and set failed flag
-        if self
-            .failure_state
-            .failed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            // We're the first failure - store our failure state
-            if let Ok(mut failure) = self.failure_state.failure.write() {
-                *failure = Some(FailureState {
-                    msg,
-                    data,
-                    plain_vm_error,
-                    consumed,
-                });
-            }
-            tracing::trace!("VM: Failure state set (first failure)");
-            true
-        } else {
-            // Already failed - log but don't override
-            tracing::trace!("VM: Additional failure encountered (first failure takes precedence)");
-            false
-        }
+        let first = self.failure_state.set(FailureState {
+            msg,
+            data,
+            plain_vm_error,
+            consumed,
+        });
+        tracing::trace!("VM: Failure recorded (first: {})", first);
+        first
     }
 
-    /// Check if the VM has failed
+    /// Check if the VM has failed, or a `parallel` flow it runs a branch of
     pub fn has_failed(&self) -> bool {
-        self.failure_state.failed.load(Ordering::SeqCst)
+        self.failure_state.has_failed()
+    }
+
+    /// Whether a `parallel` flow this VM runs a branch of has failed, by
+    /// another branch: a failure that ends this branch too, and that nothing
+    /// in it can contain.
+    pub(crate) fn flow_has_failed(&self) -> bool {
+        self.failure_state
+            .flow
+            .as_ref()
+            .is_some_and(|flow| flow.has_failed())
     }
 
     /// How many levels of parallel work this VM is inside: 0 for a run's own
@@ -15625,47 +16060,40 @@ impl VirtualMachine {
 
     /// Get the failure state if failed
     pub fn get_failure(&self) -> Option<FailureState> {
-        if self.has_failed() {
-            self.failure_state.failure.read().ok()?.clone()
-        } else {
-            None
-        }
+        self.failure_state.get()
     }
 
-    /// Clear the failure state (used between test runs to prevent state leakage)
+    /// Clear this VM's own failure (used between test runs to prevent state leakage)
     pub fn reset_failure_state(&self) {
-        self.failure_state.failed.store(false, Ordering::SeqCst);
-        if let Ok(mut failure) = self.failure_state.failure.write() {
-            *failure = None;
-        }
+        self.failure_state.reset();
     }
 
     pub fn current_origin(&self) -> Val {
         let call_ctx = self.call_stack.last();
+        let call_name = call_ctx
+            .and_then(|ctx| self.program.functions.get(ctx.function as usize))
+            .map(|function| Val::from(function.name.as_str()));
         crate::val!({
-            "function": call_ctx
-                .map(|ctx| Val::from(ctx.function_name.clone()))
+            "function": call_name
+                .clone()
                 .unwrap_or_else(|| {
                     self.current_debug_function_name()
                         .map(Val::from)
                         .unwrap_or(Val::Null)
                 }),
-            "static_scope": call_ctx
-                .map(|ctx| Val::from(ctx.static_scope.clone()))
-                .unwrap_or(Val::Null),
+            "static_scope": call_name.unwrap_or(Val::Null),
             "call_id": call_ctx
-                .map(|ctx| Val::from(ctx.call_id.to_string()))
+                .map(|ctx| {
+                    // A call that is only counted has no record either way.
+                    let id = if ctx.call_id.is_nil() { Uuid::now_v7() } else { ctx.call_id };
+                    Val::from(id.to_string())
+                })
                 .unwrap_or(Val::Null),
             "call_depth": call_ctx
                 .map(|ctx| Val::from(ctx.call_depth as i64))
                 .unwrap_or(Val::Null),
             "instruction_pointer": self.instruction_pointer as i64,
         })
-    }
-
-    /// Get a clone of the failure state Arc (for parallel execution)
-    pub fn get_failure_state_arc(&self) -> Arc<VmFailureState> {
-        self.failure_state.clone()
     }
 
     /// Set the VM cancellation state (thread-safe, first cancellation wins)
@@ -15768,10 +16196,7 @@ impl VirtualMachine {
         self.current_namespace = "::hot::main".to_string();
 
         // Reset failure state
-        self.failure_state.failed.store(false, Ordering::SeqCst);
-        if let Ok(mut failure) = self.failure_state.failure.write() {
-            *failure = None;
-        }
+        self.failure_state.reset();
 
         // Reset cancellation state
         self.cancellation_state
@@ -15841,7 +16266,7 @@ impl VirtualMachine {
                 match property.parse::<usize>() {
                     Ok(index) => {
                         let vec = crate::val::make_mut(vec);
-                        Self::set_vector_index(vec, index, new_value)
+                        Self::set_vector_index(vec.to_mut(), index, new_value)
                     }
                     Err(_) => Err(VmError::runtime(format!(
                         "Cannot set property '{}' on vector - property must be a valid index",
@@ -15945,10 +16370,8 @@ impl VirtualMachine {
                     let index = usize::try_from(*index).map_err(|_| {
                         VmError::runtime(format!("Vector index {} is too large to address", index))
                     })?;
-                    {
-                        let vec = crate::val::make_mut(vec);
-                        Self::set_vector_index(vec, index, new_value)
-                    }
+                    let vec = crate::val::make_mut(vec);
+                    Self::set_vector_index(vec.to_mut(), index, new_value)
                 }
                 other => Err(VmError::runtime(format!(
                     "Vector index must be an integer, got {:?}",
@@ -16108,13 +16531,18 @@ impl VirtualMachine {
     /// Access the property a constant names: a Str for `value.name` and
     /// `value["name"]`, or an Int for `value[1]`.
     pub(crate) fn access_constant_property(&mut self, value: &Val, key: &Val) -> VmResult<Val> {
-        match key {
+        let part = match key {
             Val::Str(name) => self.access_property(value, name),
             Val::Int(index) => self.access_index(value, *index),
             other => Err(VmError::runtime(format!(
                 "A property must be a Str or an Int, got {other:?}"
             ))),
+        }?;
+        if is_moved_binding(&part) {
+            self.note_moved_read(&key.to_string());
+            self.check_moved_read()?;
         }
+        Ok(part)
     }
 
     /// `value[1]`: the item at a position, or the value a Map has at the Int
@@ -17463,7 +17891,7 @@ mod tests {
 
     /// `compile_test_vm`, through the checked compile that builds `where`
     /// checks.
-    fn compile_checked_test_vm(source: &str, conf: Val) -> VirtualMachine {
+    pub(super) fn compile_checked_test_vm(source: &str, conf: Val) -> VirtualMachine {
         let mut program = parse_hot(source).expect("test source should parse");
         let mut compiler = Compiler::new();
         compiler
@@ -17480,6 +17908,88 @@ mod tests {
         );
         vm.execute().expect("module init should run");
         vm
+    }
+
+    #[test]
+    fn a_branch_clears_only_its_own_failure() {
+        let vm = compile_checked_test_vm("::test ns\nx 1\n", crate::val!({}));
+        let fork = vm
+            .fork(Arc::new(vm.host_context_snapshot()))
+            .expect("not nested");
+        let branch_of = |flow: &VirtualMachine| {
+            let mut branch = fork.vm();
+            branch.failure_state = VmFailureState::of_branch(&flow.failure_state);
+            branch
+        };
+        let (a, b) = (branch_of(&vm), branch_of(&vm));
+        let inner = branch_of(&a);
+
+        // Until a branch ends with its failure, nothing else sees it.
+        a.set_failure("contained".to_string(), Val::Null);
+        assert!(a.has_failed() && inner.has_failed());
+        assert!(!b.has_failed() && !vm.has_failed());
+        b.set_failure_plain_vm_error("b halts".to_string(), Val::from(1i64));
+        a.reset_failure_state();
+        assert!(!a.has_failed() && !inner.has_failed() && b.has_failed());
+
+        // The flow's failure is every branch's, at any depth, and only the
+        // flow's VM clears it.
+        b.failure_state.publish();
+        for vm in [&vm, &a, &inner] {
+            assert!(vm.has_failed());
+            let failure = vm.get_failure().expect("recorded");
+            assert_eq!(failure.msg, "b halts");
+            assert!(failure.plain_vm_error && !failure.consumed);
+        }
+        assert!(a.flow_has_failed() && inner.flow_has_failed() && !vm.flow_has_failed());
+        a.reset_failure_state();
+        inner.reset_failure_state();
+        let halt = inner
+            .propagate_jit_halt(false)
+            .expect_err("the flow failed");
+        assert!(halt.to_string().contains("b halts"), "{halt}");
+        assert!(inner.has_failed() && a.has_failed() && vm.has_failed());
+
+        // The first failure stays the flow's.
+        a.set_failure("a halts later".to_string(), Val::Null);
+        a.failure_state.publish();
+        assert_eq!(vm.get_failure().expect("recorded").msg, "b halts");
+        vm.reset_failure_state();
+        assert!(!vm.has_failed() && vm.get_failure().is_none());
+    }
+
+    #[test]
+    fn a_branch_vm_takes_the_dispatch_tables_of_its_run() {
+        let source = r#"
+::test ns
+
+Port type Int where ::hot::cmp/lte(%, 65535)
+
+of fn (port: Port): Str { "port" }, (name: Str): Str { "name" }
+"#;
+        let mut vm = compile_checked_test_vm(source, crate::val!({}));
+        let host_context = Arc::new(vm.host_context_snapshot());
+        let fork = vm.fork(host_context).expect("not nested");
+        let of = vm
+            .program
+            .functions
+            .iter()
+            .position(|f| f.name == "::test/of")
+            .expect("function is compiled") as FunctionId;
+
+        // What one branch read, its siblings and the run's own VM take.
+        let mut first = fork.vm();
+        let set = first.overload_set(of).expect("two overloads");
+        let types = first.lookup_typed_param_signature(of).expect("typed");
+        assert!(first.is_tested_type("::test/Port"));
+        let specs = Arc::clone(&first.constraint_spec_cache);
+        for vm in [&mut fork.vm(), &mut vm] {
+            assert!(Arc::ptr_eq(&vm.overload_set(of).unwrap(), &set));
+            let own = vm.lookup_typed_param_signature(of).unwrap();
+            assert!(Arc::ptr_eq(&own, &types));
+            assert!(vm.is_tested_type("::test/Port"));
+            assert!(Arc::ptr_eq(&vm.constraint_spec_cache, &specs));
+        }
     }
 
     // A call site's proof skips the parameter check of that call only: not

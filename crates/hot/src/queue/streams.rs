@@ -132,6 +132,11 @@ const DLQ_MAXLEN: u64 = 10_000;
 /// Most delayed retries moved back into the stream by one promotion pass.
 const DELAYED_PROMOTE_BATCH: usize = 100;
 
+/// How long past its retry's due time, or its wake, a wake key's record is kept:
+/// long enough for the retry to be delivered and deferred again, so that
+/// `is_deferred` does not take a message in a worker's hands for a lost one.
+const WAKE_RECORD_GRACE_MS: u64 = 5_000;
+
 /// Lua helpers shared by every script that appends to a work stream.
 ///
 /// `trim_stream` replaces `XADD MAXLEN ~`: once the stream is longer than
@@ -199,6 +204,54 @@ return id
 "#
 );
 
+/// Lua helper shared by the scripts that end a delayed retry's wait: move the
+/// retry `id` from the delayed set back into the stream.
+macro_rules! promote_delayed_lua {
+    () => {
+        r#"
+local function promote_delayed(stream, delayed, entries, id)
+    local names = {id .. ':payload', id .. ':reason', id .. ':timestamp', id .. ':prior_deliveries'}
+    local f = redis.call('HMGET', entries, unpack(names))
+    if f[1] then
+        local fields = {
+            'payload', f[1],
+            'retry_reason', f[2] or '',
+            'original_id', id,
+            'timestamp', f[3] or ''
+        }
+        if f[4] and f[4] ~= '' then
+            fields[#fields + 1] = 'prior_deliveries'
+            fields[#fields + 1] = f[4]
+        end
+        redis.call('XADD', stream, '*', unpack(fields))
+    end
+    redis.call('HDEL', entries, unpack(names))
+    redis.call('ZREM', delayed, id)
+end
+"#
+    };
+}
+
+/// End the wait of the delayed retry deferred under a wake key. KEYS[1]
+/// stream, KEYS[2] delayed ZSET, KEYS[3] delayed entries hash, KEYS[4] the
+/// wake key's record (the retry's id); ARGV[1] maxlen, ARGV[2] hard maxlen,
+/// ARGV[3] how long to keep the record from now on, ms. Returns 0 if the retry
+/// has already left the delayed set.
+const WAKE_DEFERRED_LUA: &str = concat!(
+    trim_stream_lua!(),
+    promote_delayed_lua!(),
+    r#"
+local id = redis.call('GET', KEYS[4])
+if not id or not redis.call('ZSCORE', KEYS[2], id) then
+    return 0
+end
+promote_delayed(KEYS[1], KEYS[2], KEYS[3], id)
+redis.call('PEXPIRE', KEYS[4], ARGV[3])
+trim_stream(KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]))
+return 1
+"#
+);
+
 /// Move due delayed retries back into the stream. KEYS[1] stream, KEYS[2]
 /// delayed ZSET (member: the deferred entry's id, score: due Unix ms),
 /// KEYS[3] delayed entries hash (`<id>:<field>`), KEYS[4] interrupted ZSET,
@@ -225,26 +278,11 @@ return id
 /// claimer of that group.
 const PROMOTE_DELAYED_LUA: &str = concat!(
     trim_stream_lua!(),
+    promote_delayed_lua!(),
     r#"
 local due = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
 for _, id in ipairs(due) do
-    local names = {id .. ':payload', id .. ':reason', id .. ':timestamp', id .. ':prior_deliveries'}
-    local f = redis.call('HMGET', KEYS[3], unpack(names))
-    if f[1] then
-        local fields = {
-            'payload', f[1],
-            'retry_reason', f[2] or '',
-            'original_id', id,
-            'timestamp', f[3] or ''
-        }
-        if f[4] and f[4] ~= '' then
-            fields[#fields + 1] = 'prior_deliveries'
-            fields[#fields + 1] = f[4]
-        end
-        redis.call('XADD', KEYS[1], '*', unpack(fields))
-    end
-    redis.call('HDEL', KEYS[3], unpack(names))
-    redis.call('ZREM', KEYS[2], id)
+    promote_delayed(KEYS[1], KEYS[2], KEYS[3], id)
 end
 if #due > 0 then
     trim_stream(KEYS[1], tonumber(ARGV[3]), tonumber(ARGV[4]))
@@ -415,6 +453,8 @@ const ZSTD_COMPRESSION_LEVEL: i32 = 1;
 static ENQUEUE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(ENQUEUE_LUA));
 static PROMOTE_DELAYED_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(PROMOTE_DELAYED_LUA));
+static WAKE_DEFERRED_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(WAKE_DEFERRED_LUA));
 static DELETE_STALE_CONSUMER_SCRIPT: LazyLock<redis::Script> =
     LazyLock::new(|| redis::Script::new(DELETE_STALE_CONSUMER_LUA));
 static FAST_FORWARD_SCRIPT: LazyLock<redis::Script> =
@@ -532,6 +572,9 @@ static DEFER_INFRA_RETRY_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
             )
             redis.call('ZADD', KEYS[2], ARGV[3], id)
             redis.call('DEL', KEYS[4])
+            if KEYS[5] then
+                redis.call('SET', KEYS[5], id, 'PX', ARGV[8])
+            end
             return 1
         "#,
     )
@@ -1332,12 +1375,12 @@ pub struct RedisStreamQueue<T> {
     /// Created lazily once a blocking read runs while leases are in flight, so
     /// a parked claimer never stalls in-flight `record_attempt`, `XACK`,
     /// `touch_pending_entry`, or `enqueue` commands on `cached_conn`, while
-    /// producers and sequential consumers (such as `hot_task_worker` slots)
-    /// keep a single Redis connection.
+    /// producers and sequential consumers keep a single Redis connection.
     blocking_read_conn: Arc<Mutex<Option<RedisConnectionOwned>>>,
     /// Latched to `true` the first time this handle performs a blocking fresh
     /// read while leases are in flight, routing subsequent blocking fresh reads
-    /// through `blocking_read_conn`.
+    /// through `blocking_read_conn`. Set from the start by
+    /// `with_dedicated_blocking_reads`.
     use_blocking_read_conn: Arc<AtomicBool>,
     /// Set when this consumer may have unstarted/retried entries in its own
     /// PEL (startup, worker error retry, unsettled lease drop, orphan reclaim,
@@ -1562,6 +1605,12 @@ impl<T> RedisStreamQueue<T> {
 
     pub fn with_orphan_idle_ms(mut self, orphan_idle_ms: u64) -> Self {
         self.orphan_idle_ms = orphan_idle_ms.max(1);
+        self
+    }
+
+    /// See `ProcessingQueue::with_dedicated_blocking_reads`.
+    pub fn with_dedicated_blocking_reads(self) -> Self {
+        self.use_blocking_read_conn.store(true, Ordering::Release);
         self
     }
 
@@ -2632,6 +2681,40 @@ impl<T> RedisStreamQueue<T> {
         format!("{}:delayed:entries", self.stream_name)
     }
 
+    fn wake_record_key(&self, key: &str) -> String {
+        format!("{}:delayed:wake:{}", self.stream_name, key)
+    }
+
+    /// Move the retry deferred under `key` back into the stream before its
+    /// backoff ends (see `ProcessingQueue::wake_deferred`). The entry it
+    /// becomes is the one the backoff's end would have made, so the message
+    /// is never in the queue twice.
+    pub async fn wake_deferred(&self, key: &str) -> Result<bool, StreamsQueueError> {
+        let mut conn = self.get_connection().await?;
+        let mut invocation = WAKE_DEFERRED_SCRIPT.prepare_invoke();
+        invocation
+            .key(&self.stream_name)
+            .key(self.delayed_key())
+            .key(self.delayed_entries_key())
+            .key(self.wake_record_key(key))
+            .arg(STREAM_MAXLEN)
+            .arg(STREAM_HARD_MAXLEN)
+            .arg(WAKE_RECORD_GRACE_MS);
+        let value = conn.invoke_script(&invocation).await?;
+        Ok(redis::from_redis_value_ref::<i64>(&value)? == 1)
+    }
+
+    /// Whether the retry last deferred under `key` is known to be in the queue
+    /// (see `ProcessingQueue::is_deferred`). Its record is written with the
+    /// retry, in one script, so Redis does not lose one and keep the other.
+    pub async fn is_deferred(&self, key: &str) -> Result<bool, StreamsQueueError> {
+        let mut conn = self.get_connection().await?;
+        let mut exists = redis::cmd("EXISTS");
+        exists.arg(self.wake_record_key(key));
+        let value = conn.cmd(&exists).await?;
+        Ok(redis::from_redis_value_ref::<i64>(&value)? == 1)
+    }
+
     /// The deliveries handed back by `hand_back_interrupted_entry`, by
     /// stream entry id; the score is when each may be delivered, Unix ms by
     /// the Redis server's clock.
@@ -3629,6 +3712,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
                         reason,
                         carry_prior_deliveries,
                         backoff,
+                        infra.wake_key(),
                     )
                     .await?;
                     return Err(Box::new(QueueProcessingError::QueueError(e)));
@@ -3736,6 +3820,7 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
         reason: String,
         carry_prior_deliveries: usize,
         backoff: Duration,
+        wake_key: Option<&str>,
     ) -> Result<(), StreamsQueueError> {
         // An empty carry means "do not stamp the field" — requeues of
         // never-counted messages stay byte-identical to the previous format.
@@ -3765,6 +3850,11 @@ impl<T: Send + Sync + Serialize + DeserializeOwned + Clone + 'static> RedisStrea
                 .arg(&reason)
                 .arg(timestamp)
                 .arg(&carry_arg);
+            if let Some(key) = wake_key {
+                invocation
+                    .key(self.wake_record_key(key))
+                    .arg(duration_ms(backoff).saturating_add(WAKE_RECORD_GRACE_MS));
+            }
             conn.invoke_script(&invocation).await?;
             // The claimer sharing this handle caps its next blocking read at
             // the due time, so the retry is not left waiting for other work.
@@ -6848,6 +6938,160 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, Some(-3));
+
+        cleanup(&client, &queue_name).await;
+    }
+
+    /// A wake brings back the one message deferred under its key, once, as the
+    /// redelivery the end of its backoff would have been.
+    #[tokio::test]
+    async fn a_wake_ends_the_backoff_of_the_message_with_its_key() {
+        let Some(client) = try_client().await else {
+            eprintln!("skipping: Redis not available");
+            return;
+        };
+        let queue_name = format!("test_stream_wake_{}", Uuid::new_v4());
+        let stream_key = format!("{{{}}}", queue_name);
+        let queue = RedisStreamQueue::<i64>::new(client.clone(), queue_name.clone());
+        let defer = |item: i64, backoff: Duration| async move {
+            Err::<i64, Box<dyn Error + Send + Sync>>(Box::new(
+                QueueInfrastructureError::new(
+                    format!("waits {PRESERVE_DELIVERY_COUNT_TOKEN}"),
+                    backoff,
+                )
+                .with_wake_key(format!("item-{item}")),
+            ))
+        };
+        for item in [1, 2] {
+            queue.enqueue(item).await.unwrap();
+            let lease = queue.claim_now().await.unwrap().expect("claimed");
+            let _ = lease
+                .process(|item| defer(item, Duration::from_secs(300)))
+                .await;
+        }
+
+        // Any handle can wake it. Acknowledged entries stay in the stream, so
+        // a wake shows as one entry more.
+        let waker = RedisStreamQueue::<i64>::new(client.clone(), queue_name.clone());
+        let before = xlen(&client, &stream_key).await;
+        assert!(!waker.wake_deferred("item-3").await.unwrap());
+        assert!(!waker.is_deferred("item-3").await.unwrap());
+        assert!(waker.is_deferred("item-2").await.unwrap());
+        assert!(waker.wake_deferred("item-2").await.unwrap());
+        assert!(waker.is_deferred("item-2").await.unwrap(), "still queued");
+        // Not for as long as the backoff would have lasted: the message may be
+        // acknowledged with its work still to do, and is then queued anew.
+        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let kept_ms: i64 = redis::cmd("PTTL")
+            .arg(format!("{stream_key}:delayed:wake:item-2"))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            (1..=WAKE_RECORD_GRACE_MS as i64).contains(&kept_ms),
+            "the woken message's record is kept for {kept_ms} ms"
+        );
+        assert!(
+            !waker.wake_deferred("item-2").await.unwrap(),
+            "it is already back"
+        );
+        assert_eq!(xlen(&client, &stream_key).await, before + 1);
+        let lease = queue.claim_now().await.unwrap().expect("woken");
+        assert!(lease.timing().redelivered);
+        assert_eq!(lease.prior_deliveries, 1);
+        // Deferred again, it can be woken again.
+        let _ = lease
+            .process(|item| async move {
+                assert_eq!(item, 2);
+                defer(item, Duration::from_secs(300)).await
+            })
+            .await;
+        assert!(waker.wake_deferred("item-2").await.unwrap());
+        let lease = queue.claim_now().await.unwrap().expect("woken again");
+        assert_eq!(
+            lease
+                .process(|item| async move { Ok::<i64, Box<dyn Error + Send + Sync>>(item) })
+                .await
+                .unwrap(),
+            Some(2)
+        );
+
+        // A message whose backoff ended is not brought back a second time.
+        queue.enqueue(4).await.unwrap();
+        let lease = queue.claim_now().await.unwrap().expect("claimed");
+        let _ = lease
+            .process(|item| defer(item, Duration::from_millis(50)))
+            .await;
+        let lease = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(lease) = queue.claim_blocking().await.unwrap() {
+                    return lease;
+                }
+            }
+        })
+        .await
+        .expect("its backoff ends by itself");
+        assert!(!waker.wake_deferred("item-4").await.unwrap());
+        drop(lease);
+
+        let _: redis::RedisResult<()> = redis::cmd("DEL")
+            .arg(format!("{stream_key}:delayed:wake:item-1"))
+            .arg(format!("{stream_key}:delayed:wake:item-2"))
+            .query_async(&mut conn)
+            .await;
+        cleanup(&client, &queue_name).await;
+    }
+
+    /// Other tasks use the handle a worker claims through. What they send must
+    /// not wait for the worker's parked read to end, least of all the wake that
+    /// would end it.
+    #[tokio::test]
+    async fn a_parked_read_does_not_hold_up_a_wake_on_the_same_handle() {
+        let Some(client) = try_client().await else {
+            eprintln!("skipping: Redis not available");
+            return;
+        };
+        let queue_name = format!("test_stream_wake_parked_{}", Uuid::new_v4());
+        let other = RedisStreamQueue::<i64>::new(client.clone(), queue_name.clone());
+        other.enqueue(7).await.unwrap();
+        let lease = other.claim_now().await.unwrap().expect("claimed");
+        let _ = lease
+            .process(|_| async {
+                Err::<i64, Box<dyn Error + Send + Sync>>(Box::new(
+                    QueueInfrastructureError::new("waits", Duration::from_secs(300))
+                        .with_wake_key("item-7"),
+                ))
+            })
+            .await;
+
+        let queue = Arc::new(
+            RedisStreamQueue::<i64>::new(client.clone(), queue_name.clone())
+                .with_dedicated_blocking_reads(),
+        );
+        let claimer_queue = Arc::clone(&queue);
+        let claimer = tokio::spawn(async move { claimer_queue.claim_blocking().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!claimer.is_finished(), "nothing is due yet");
+
+        let started = Instant::now();
+        assert!(queue.is_deferred("item-7").await.unwrap());
+        let asked = started.elapsed();
+        assert!(queue.wake_deferred("item-7").await.unwrap());
+        let woken = started.elapsed();
+        assert!(
+            woken < Duration::from_millis(500),
+            "is_deferred took {asked:?}, and with wake_deferred {woken:?}"
+        );
+        let lease = tokio::time::timeout(Duration::from_secs(1), claimer)
+            .await
+            .expect("the wake ends the parked read")
+            .unwrap()
+            .expect("the woken message");
+        let done = lease
+            .process(|item| async move { Ok::<i64, Box<dyn Error + Send + Sync>>(item) })
+            .await
+            .unwrap();
+        assert_eq!(done, Some(7));
 
         cleanup(&client, &queue_name).await;
     }

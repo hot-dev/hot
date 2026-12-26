@@ -62,13 +62,17 @@ impl PgStore {
     /// key cannot be an index condition, and a read by the key alone filters
     /// every entry of the store. A string key also has its text in
     /// `key_text`, whose comparison is leakproof and is read from
-    /// `idx_store_map_entry_key_prefix`. A key of any other type has no such
-    /// column, so reading it still filters the store.
+    /// `idx_store_map_entry_key_prefix`. A key of any other type has its hash
+    /// in `key_hash`, read from `idx_store_map_entry_key_hash`. Equal jsonb
+    /// has equal hashes, and the key itself is compared as well because
+    /// different keys can share one. `hot.store_key_hash` comes with the last
+    /// migration of that column, so a server on a schema whose entries aren't
+    /// all hashed yet gets an error rather than no entry.
     fn at_key(key: &serde_json::Value) -> &'static str {
         if key.is_string() {
             "org_id = $1 AND env_id = $2 AND store_name = $3 AND key_text = $5 AND key = $4"
         } else {
-            "org_id = $1 AND env_id = $2 AND store_name = $3 AND key = $4"
+            "org_id = $1 AND env_id = $2 AND store_name = $3 AND key_hash = hot.store_key_hash($4) AND key = $4"
         }
     }
 
@@ -2126,19 +2130,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_reads_by_a_string_key_use_the_key_text_index() -> Result<(), String> {
+    async fn postgres_reads_by_key_are_index_probes() -> Result<(), String> {
         let Some(store) = postgres_store().await? else {
             return Ok(());
         };
         let name = format!("key-plan-{}", Uuid::now_v7());
         store.ensure_store(&plain_config(&name)).await?;
         let writes: Vec<super::super::StoreWrite> = (0..2000)
-            .map(|i| (json!(format!("case:{i:04}")), json!(i), None, None))
+            .flat_map(|i| {
+                [
+                    json!(format!("case:{i:04}")),
+                    json!(i),
+                    json!({"case": i, "day": "mon"}),
+                ]
+            })
+            .map(|key| (key, json!(1), None, None))
             .collect();
         store.put_many(&name, writes).await?;
 
-        let key = json!("case:0042");
-        let found = PgStore::at_key(&key);
         let mut tx = store.pg_pool()?.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("ANALYZE store_map_entry")
             .execute(&mut *tx)
@@ -2167,33 +2176,110 @@ mod tests {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        // The read, the locking read and the delete.
-        for statement in [
-            format!("SELECT value FROM store_map_entry WHERE {found}"),
-            format!("SELECT value FROM store_map_entry WHERE {found} FOR UPDATE"),
-            format!("DELETE FROM store_map_entry WHERE {found}"),
+        let (text, hash) = (
+            ("idx_store_map_entry_key_prefix", "key_text"),
+            ("idx_store_map_entry_key_hash", "key_hash"),
+        );
+        for (key, (index, column)) in [
+            (json!("case:0042"), text),
+            (json!(42), hash),
+            (json!({"day": "mon", "case": 42}), hash),
+            (serde_json::Value::Null, hash),
         ] {
-            let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {statement}")));
-            let plan: Vec<String> = bind_at_key!(query, store, &name, &key)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
-            assert!(
-                plan.iter()
-                    .any(|step| step.contains("idx_store_map_entry_key_prefix")),
-                "a read by a string key should use the key text index: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .any(|step| step.contains("Index Cond") && step.contains("key_text =")),
-                "under row-level security the key's text should be an index condition: {plan:?}"
-            );
-            assert!(
-                !plan
-                    .iter()
-                    .any(|step| step.contains("Filter") && step.contains("key_text")),
-                "the key's text should not be a filter: {plan:?}"
-            );
+            let found = PgStore::at_key(&key);
+            // The read, the locking read and the delete.
+            for statement in [
+                format!("SELECT value FROM store_map_entry WHERE {found}"),
+                format!("SELECT value FROM store_map_entry WHERE {found} FOR UPDATE"),
+                format!("DELETE FROM store_map_entry WHERE {found}"),
+            ] {
+                let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {statement}")));
+                let plan: Vec<String> = bind_at_key!(query, store, &name, &key)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert!(
+                    plan.iter().any(|step| step.contains(index)),
+                    "a read at {key} should use {index}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("Index Cond")
+                            && step.contains(&format!("{column} ="))),
+                    "under row-level security {column} should be an index condition: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|step| step.contains("Filter") && step.contains(column)),
+                    "{column} should not be a filter: {plan:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// PostgreSQL decides which keys are the same, so a key is found however
+    /// it is spelled, and a key that shares its hash is still another key.
+    #[tokio::test]
+    async fn postgres_reads_by_key_find_every_spelling_of_the_key() -> Result<(), String> {
+        let Some(store) = postgres_store().await? else {
+            return Ok(());
+        };
+        let name = format!("key-spelling-{}", Uuid::now_v7());
+        store.ensure_store(&plain_config(&name)).await?;
+        let parse = |text: &str| {
+            serde_json::from_str::<serde_json::Value>(text).map_err(|e| format!("{text}: {e}"))
+        };
+        // Each row spells one key. `1` and `[1]`, and `[]` and `{}`, have the
+        // same hash.
+        let spellings: [&[&str]; 13] = [
+            &["1", "1.0", "1e0", "10e-1"],
+            &["[1]", "[1.00]"],
+            &["0", "-0", "-0.0", "0e5"],
+            &["-1.50", "-1.5", "-15e-1"],
+            &["100000000000000000001", "100000000000000000001.0"],
+            &["100000000000000000002"],
+            &[
+                r#"{"a":1,"b":[1,2.50],"é":null}"#,
+                r#"{ "b": [1.0, 2.5], "\u00e9": null, "a": 1.00 }"#,
+            ],
+            &[r#"{"a":1,"b":[2.50,1],"é":null}"#],
+            &["[]", "[ ]"],
+            &["{}", "{ }"],
+            &["null"],
+            &["[null]"],
+            &["true"],
+        ];
+        for (i, row) in spellings.iter().enumerate() {
+            let first = parse(row[0])?;
+            assert!(store.get(&name, &first).await?.is_none(), "{first}");
+            store
+                .put(&name, first.clone(), json!(i), None, None)
+                .await?;
+            for text in *row {
+                let key = parse(text)?;
+                let entry = store.get(&name, &key).await?.ok_or("missing")?;
+                assert_eq!((&entry.key, entry.value), (&first, json!(i)), "{text}");
+                assert!(store.get_info(&name, &key).await?.is_some(), "{text}");
+                assert!(
+                    !store
+                        .put_if_missing(&name, key.clone(), json!("other"), None, None)
+                        .await?,
+                    "{text}"
+                );
+                assert!(
+                    store
+                        .put_if(&name, key, json!(i), json!(i), None, None)
+                        .await?,
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(store.length(&name).await?, spellings.len());
+        for (i, row) in spellings.iter().enumerate() {
+            assert!(store.delete(&name, &parse(row[row.len() - 1])?).await?);
+            assert_eq!(store.length(&name).await?, spellings.len() - 1 - i);
         }
         Ok(())
     }

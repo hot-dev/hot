@@ -12,14 +12,19 @@
 //! on the `Val` BEFORE spilling so secret bytes never reach blob storage.
 
 use crate::val::ValIndexMap;
+use ahash::AHashMap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use futures::{StreamExt, future::join_all, stream};
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::db::DatabasePool;
-use crate::db::blob::{self as blob_db, BlobDbError, BlobObjectRecord, object_status};
+use crate::db::blob::{
+    self as blob_db, BlobDbError, BlobObjectRecord, BlobRefRecord, object_status,
+};
 use crate::file_storage::{FileStorage, FileStorageContext};
 use crate::val::Val;
 
@@ -515,6 +520,101 @@ impl RehydrateBudget {
     }
 }
 
+/// How many blobs one rehydration reads from storage at once.
+const MAX_CONCURRENT_READS: usize = 16;
+
+/// How many bytes those reads may hold between them, before they are decoded
+/// into their values. A larger blob is read on its own.
+const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+
+/// What reading `object` takes of [`MAX_READ_BYTES`]. Small ones take enough
+/// that no more than [`MAX_CONCURRENT_READS`] fit.
+fn read_cost(object: &BlobObjectRecord) -> usize {
+    usize::try_from(object.size)
+        .unwrap_or(MAX_READ_BYTES)
+        .clamp(MAX_READ_BYTES / MAX_CONCURRENT_READS, MAX_READ_BYTES)
+}
+
+/// References and the objects they point at, looked up together.
+struct FoundRefs {
+    refs: AHashMap<Uuid, BlobRefRecord>,
+    objects: AHashMap<Uuid, BlobObjectRecord>,
+}
+
+/// Every BlobRef in `val`, in the order [`replace_refs`] replaces them.
+fn collect_refs(val: &Val, max_refs: usize, refs: &mut Vec<BlobRefVal>) -> Result<(), BlobError> {
+    if let Some(blob_ref) = BlobRefVal::from_val(val)? {
+        if refs.len() == max_refs {
+            return Err(BlobError::BudgetExceeded(format!(
+                "more than {max_refs} blob refs"
+            )));
+        }
+        refs.push(blob_ref);
+        return Ok(());
+    }
+    match val {
+        Val::Vec(items) => {
+            for item in items.iter() {
+                collect_refs(item, max_refs, refs)?;
+            }
+        }
+        Val::Map(m) => {
+            for value in m.values() {
+                collect_refs(value, max_refs, refs)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Replace every BlobRef in `val` with the next of `leaves`.
+fn replace_refs(val: &mut Val, leaves: &mut impl Iterator<Item = Val>) {
+    if is_blob_ref_val(val) {
+        if let Some(leaf) = leaves.next() {
+            *val = leaf;
+        }
+        return;
+    }
+    match val {
+        Val::Vec(items) => {
+            for item in Arc::make_mut(items).iter_mut() {
+                replace_refs(item, leaves);
+            }
+        }
+        Val::Map(m) => {
+            for (_k, v) in Arc::make_mut(m).iter_mut() {
+                replace_refs(v, leaves);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The value a blob holds, given the encoding its reference records.
+fn decode_leaf(encoding: &str, bytes: Vec<u8>) -> Result<Val, BlobError> {
+    match encoding {
+        ENCODING_STRING => {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| BlobError::InvalidRef("string blob is not valid UTF-8".to_string()))?;
+            Ok(Val::from(text))
+        }
+        ENCODING_JSON => serde_json::from_slice::<Val>(&bytes)
+            .map_err(|_| BlobError::InvalidRef("json blob is not a valid value".to_string())),
+        _ => Ok(Val::bytes(bytes)),
+    }
+}
+
+fn val_from_payload(payload: JsonValue) -> Result<Val, BlobError> {
+    serde_json::from_value(payload)
+        .map_err(|e| BlobError::InvalidRef(format!("payload is not a valid Val: {e}")))
+}
+
+fn payload_from_val(val: &Val) -> Result<JsonValue, BlobError> {
+    serde_json::to_value(val)
+        .map_err(|e| BlobError::InvalidRef(format!("rehydrated Val is not serializable: {e}")))
+}
+
 /// Shared blob store: content-addressed writes/reads over `FileStorage` plus
 /// `blob_object`/`blob_ref` tracking.
 pub struct BlobStore {
@@ -744,7 +844,7 @@ impl BlobStore {
                     *val = blob_ref;
                 }
                 Val::Str(s) if s.len() >= threshold => {
-                    let text: Arc<str> = std::mem::replace(s, Arc::from(""));
+                    let text = std::mem::replace(s, "".into());
                     let blob_ref = self
                         .spill_leaf(
                             text.as_bytes(),
@@ -889,21 +989,7 @@ impl BlobStore {
         let hash = blake3::hash(bytes).to_hex().to_string();
 
         let backend = self.storage.storage_type();
-
-        // Dedupe hit: touch last_referenced_at BEFORE the caller inserts a ref
-        // so GC's grace window cannot race a concurrent delete.
-        if let Some(existing) =
-            blob_db::get_object_by_hash(&db, scope.org_id, scope.env_id, HASH_ALG_BLAKE3, &hash)
-                .await?
-            && existing.status == object_status::AVAILABLE
-            && existing.storage_backend == backend
-        {
-            blob_db::touch_object(&db, existing.blob_object_id).await?;
-            return Ok(existing);
-        }
-
         let storage_key = self.storage_key(&hash);
-        let ctx = self.storage_ctx(scope);
 
         // A stale pending row from a crashed writer may exist; reuse it and
         // retry the storage write rather than failing on the unique index.
@@ -930,13 +1016,21 @@ impl BlobStore {
                     &hash,
                     bytes.len() as i64,
                     content_type,
-                    self.storage.storage_type(),
+                    backend,
                     &storage_key,
                 )
                 .await?
             }
         };
 
+        // Dedupe hit: touch last_referenced_at BEFORE the caller inserts a ref
+        // so GC's grace window cannot race a concurrent delete.
+        if pending.status == object_status::AVAILABLE && pending.storage_backend == backend {
+            blob_db::touch_object(&db, pending.blob_object_id).await?;
+            return Ok(pending);
+        }
+
+        let ctx = self.storage_ctx(scope);
         self.storage
             .write_blob_bytes(&storage_key, bytes, content_type, &ctx)
             .await
@@ -962,13 +1056,41 @@ impl BlobStore {
         blob_ref_id: Uuid,
         scope: &BlobScope,
     ) -> Result<(Vec<u8>, BlobObjectRecord), BlobError> {
+        let found = self.find_refs(&[blob_ref_id], scope).await?;
+        let object = self.readable_object(&found, blob_ref_id, scope)?;
+        let bytes = self.read_object(object).await?;
+        Ok((bytes, object.clone()))
+    }
+
+    async fn find_refs(&self, ids: &[Uuid], scope: &BlobScope) -> Result<FoundRefs, BlobError> {
         let db = self.scoped_db(scope);
-        let blob_ref = blob_db::get_ref_by_id(&db, blob_ref_id)
+        let refs: AHashMap<_, _> = blob_db::get_refs_by_ids(&db, ids)
             .await?
+            .into_iter()
+            .map(|blob_ref| (blob_ref.blob_ref_id, blob_ref))
+            .collect();
+        let object_ids: Vec<Uuid> = refs.values().map(|r| r.blob_object_id).collect();
+        let objects = blob_db::get_objects_by_ids(&db, &object_ids)
+            .await?
+            .into_iter()
+            .map(|object| (object.blob_object_id, object))
+            .collect();
+        Ok(FoundRefs { refs, objects })
+    }
+
+    /// The object behind a reference, if `scope` may read it and this backend
+    /// holds it.
+    fn readable_object<'a>(
+        &self,
+        found: &'a FoundRefs,
+        blob_ref_id: Uuid,
+        scope: &BlobScope,
+    ) -> Result<&'a BlobObjectRecord, BlobError> {
+        let blob_ref = found
+            .refs
+            .get(&blob_ref_id)
+            .filter(|blob_ref| blob_ref.active)
             .ok_or(BlobError::RefNotFound(blob_ref_id))?;
-        if !blob_ref.active {
-            return Err(BlobError::RefNotFound(blob_ref_id));
-        }
         if blob_ref.org_id != scope.org_id {
             return Err(BlobError::Unauthorized);
         }
@@ -980,13 +1102,16 @@ impl BlobStore {
             return Err(BlobError::Unauthorized);
         }
 
-        let object = blob_db::get_object_by_id(&db, blob_ref.blob_object_id)
-            .await?
+        let object = found
+            .objects
+            .get(&blob_ref.blob_object_id)
+            .filter(|object| object.status == object_status::AVAILABLE)
             .ok_or(BlobError::ObjectNotAvailable(blob_ref.blob_object_id))?;
-        if object.status != object_status::AVAILABLE {
-            return Err(BlobError::ObjectNotAvailable(object.blob_object_id));
-        }
+        self.ensure_backend(object)?;
+        Ok(object)
+    }
 
+    async fn read_object(&self, object: &BlobObjectRecord) -> Result<Vec<u8>, BlobError> {
         // Read using the object's own scope: the object may be org-wide while
         // the caller is env-scoped.
         let object_scope = BlobScope {
@@ -994,16 +1119,12 @@ impl BlobStore {
             env_id: object.env_id,
             run_id: None,
         };
-        self.ensure_backend(&object)?;
         let ctx = self.storage_ctx(&object_scope);
         let key = self.storage_key(&object.hash);
-        let bytes = self
-            .storage
+        self.storage
             .read_blob_bytes(&key, &ctx)
             .await
-            .map_err(BlobError::Storage)?;
-
-        Ok((bytes, object))
+            .map_err(BlobError::Storage)
     }
 
     /// Replace every BlobRef map in `val` with its original leaf value.
@@ -1011,75 +1132,76 @@ impl BlobStore {
     /// and budget overruns are errors.
     pub async fn rehydrate_blob_refs(
         &self,
-        mut val: Val,
+        val: Val,
         scope: BlobScope,
         budget: RehydrateBudget,
     ) -> Result<Val, BlobError> {
-        let mut used = RehydrateUsage::default();
-        self.rehydrate_in_place(&mut val, &scope, &budget, &mut used)
-            .await?;
-        Ok(val)
+        let mut refs = Vec::new();
+        collect_refs(&val, budget.max_refs, &mut refs)?;
+        if refs.is_empty() {
+            return Ok(val);
+        }
+        let ids: Vec<Uuid> = refs.iter().map(|blob_ref| blob_ref.id).collect();
+        let found = self.find_refs(&ids, &scope).await?;
+        let room = Semaphore::new(MAX_READ_BYTES);
+        self.restore(val, &refs, &found, &scope, &budget, &room)
+            .await
     }
 
-    fn rehydrate_in_place<'a>(
-        &'a self,
-        val: &'a mut Val,
-        scope: &'a BlobScope,
-        budget: &'a RehydrateBudget,
-        used: &'a mut RehydrateUsage,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BlobError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            if is_blob_ref_val(val) {
-                let parsed = BlobRefVal::from_val(val)?
-                    .ok_or_else(|| BlobError::InvalidRef("not a blob ref".to_string()))?;
-
-                used.refs += 1;
-                if used.refs > budget.max_refs {
-                    return Err(BlobError::BudgetExceeded(format!(
-                        "more than {} blob refs",
-                        budget.max_refs
-                    )));
-                }
-
-                let (bytes, _object) = self.read_ref_bytes(parsed.id, scope).await?;
-                used.bytes += bytes.len();
-                if used.bytes > budget.max_total_bytes {
-                    return Err(BlobError::BudgetExceeded(format!(
-                        "more than {} rehydrated bytes",
-                        budget.max_total_bytes
-                    )));
-                }
-
-                *val = match parsed.encoding.as_str() {
-                    ENCODING_STRING => {
-                        let text = String::from_utf8(bytes).map_err(|_| {
-                            BlobError::InvalidRef("string blob is not valid UTF-8".to_string())
-                        })?;
-                        Val::from(text)
-                    }
-                    ENCODING_JSON => serde_json::from_slice::<Val>(&bytes).map_err(|_| {
-                        BlobError::InvalidRef("json blob is not a valid value".to_string())
-                    })?,
-                    _ => Val::bytes(bytes),
-                };
-                return Ok(());
+    /// `val` with its `refs`, from [`collect_refs`], replaced by what they
+    /// hold. Whatever the lookup shows can't be read, or is over budget, fails
+    /// before anything is read. `room` spans the reads of every value being
+    /// restored alongside this one.
+    async fn restore(
+        &self,
+        mut val: Val,
+        refs: &[BlobRefVal],
+        found: &FoundRefs,
+        scope: &BlobScope,
+        budget: &RehydrateBudget,
+        room: &Semaphore,
+    ) -> Result<Val, BlobError> {
+        let mut blobs = Vec::with_capacity(refs.len());
+        let mut total = 0usize;
+        for blob_ref in refs {
+            let object = self.readable_object(found, blob_ref.id, scope)?;
+            total = total.saturating_add(usize::try_from(object.size).unwrap_or(usize::MAX));
+            if total > budget.max_total_bytes {
+                return Err(BlobError::BudgetExceeded(format!(
+                    "more than {} rehydrated bytes",
+                    budget.max_total_bytes
+                )));
             }
-            match val {
-                Val::Vec(items) => {
-                    for item in Arc::make_mut(items).iter_mut() {
-                        self.rehydrate_in_place(item, scope, budget, used).await?;
-                    }
+            blobs.push((blob_ref.encoding.as_str(), object));
+        }
+
+        let mut leaves = Vec::with_capacity(blobs.len());
+        let mut remaining = blobs.as_slice();
+        while !remaining.is_empty() {
+            // Take as many as fit at once. One permit request covers them all:
+            // waiting for more while holding some could deadlock.
+            let (mut count, mut cost) = (0, 0);
+            for (_, object) in remaining {
+                if cost + read_cost(object) > MAX_READ_BYTES {
+                    break;
                 }
-                Val::Map(m) => {
-                    for (_k, v) in Arc::make_mut(m).iter_mut() {
-                        self.rehydrate_in_place(v, scope, budget, used).await?;
-                    }
-                }
-                _ => {}
+                count += 1;
+                cost += read_cost(object);
             }
-            Ok(())
-        })
+            let (batch, rest) = remaining.split_at(count);
+            remaining = rest;
+
+            let _held = room
+                .acquire_many(cost as u32)
+                .await
+                .expect("nothing closes the semaphore");
+            let reads = batch.iter().map(|(_, object)| self.read_object(object));
+            for ((encoding, _), bytes) in batch.iter().zip(join_all(reads).await) {
+                leaves.push(decode_leaf(encoding, bytes?)?);
+            }
+        }
+        replace_refs(&mut val, &mut leaves.into_iter());
+        Ok(val)
     }
 
     /// Read a reference to a value stored whole as JSON, as that JSON: unlike a
@@ -1091,8 +1213,7 @@ impl BlobStore {
         scope: BlobScope,
         usage: &mut RehydrateUsage,
     ) -> Result<JsonValue, BlobError> {
-        let val: Val = serde_json::from_value(blob_ref.clone())
-            .map_err(|e| BlobError::InvalidRef(format!("payload is not a valid Val: {e}")))?;
+        let val = val_from_payload(blob_ref.clone())?;
         let parsed = BlobRefVal::from_val(&val)?
             .ok_or_else(|| BlobError::InvalidRef("not a blob ref".to_string()))?;
         if parsed.encoding != ENCODING_JSON {
@@ -1160,11 +1281,66 @@ impl BlobStore {
         scope: BlobScope,
         budget: RehydrateBudget,
     ) -> Result<serde_json::Value, BlobError> {
-        let val: Val = serde_json::from_value(value)
-            .map_err(|e| BlobError::InvalidRef(format!("payload is not a valid Val: {e}")))?;
-        let rehydrated = self.rehydrate_blob_refs(val, scope, budget).await?;
-        serde_json::to_value(&rehydrated)
-            .map_err(|e| BlobError::InvalidRef(format!("rehydrated Val is not serializable: {e}")))
+        let val = val_from_payload(value)?;
+        payload_from_val(&self.rehydrate_blob_refs(val, scope, budget).await?)
+    }
+
+    /// As [`Self::rehydrate_json`] for the payloads of a page, in place: one
+    /// lookup covers them all, and their blobs are read side by side. Each has
+    /// `budget` to itself. One that fails keeps its references and returns its
+    /// error, and doesn't affect the others.
+    pub async fn rehydrate_json_page(
+        &self,
+        payloads: Vec<&mut JsonValue>,
+        scope: BlobScope,
+        budget: RehydrateBudget,
+    ) -> Vec<BlobError> {
+        let mut errors = Vec::new();
+        let mut spilled = Vec::new();
+        let mut ids = Vec::new();
+        for payload in payloads {
+            if !json_contains_blob_ref(payload) {
+                continue;
+            }
+            let mut refs = Vec::new();
+            let parsed = val_from_payload(payload.clone()).and_then(|val| {
+                collect_refs(&val, budget.max_refs, &mut refs)?;
+                Ok(val)
+            });
+            match parsed {
+                Ok(val) => {
+                    ids.extend(refs.iter().map(|blob_ref| blob_ref.id));
+                    spilled.push((payload, val, refs));
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if spilled.is_empty() {
+            return errors;
+        }
+        let found = match self.find_refs(&ids, &scope).await {
+            Ok(found) => found,
+            Err(e) => {
+                errors.push(e);
+                return errors;
+            }
+        };
+
+        let room = Semaphore::new(MAX_READ_BYTES);
+        let (found, scope, budget, room) = (&found, &scope, &budget, &room);
+        let restores: Vec<_> = spilled
+            .into_iter()
+            .map(|(payload, val, refs)| async move {
+                let val = self.restore(val, &refs, found, scope, budget, room).await?;
+                *payload = payload_from_val(&val)?;
+                Ok::<_, BlobError>(())
+            })
+            .collect();
+        let mut restores = stream::iter(restores).buffer_unordered(MAX_CONCURRENT_READS);
+        while let Some(restored) = restores.next().await {
+            errors.extend(restored.err());
+        }
+        errors
     }
 
     /// Physically delete GC candidate objects: no active refs, past the grace
@@ -1894,6 +2070,385 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BlobError::BudgetExceeded(_)));
+    }
+
+    /// Everything in a list's page is restored as it would be alone, whatever
+    /// else the page holds.
+    #[tokio::test]
+    async fn a_page_restores_what_it_can_and_leaves_the_rest() {
+        let (mut store, scope, dir) = test_store().await;
+        store.config.rehydrate_max_refs = 3;
+        store.config.rehydrate_max_total_bytes = 10_000;
+        let budget = RehydrateBudget::from_config(store.config());
+        let other_env = BlobScope {
+            env_id: Some(Uuid::now_v7()),
+            ..scope
+        };
+        let other_org = BlobScope {
+            org_id: Uuid::now_v7(),
+            ..scope
+        };
+        let spill = async |val: Val, scope: BlobScope, source_id: &str| {
+            let spilled = store
+                .spill_large_val(val, scope, SpillSource::RunResult, Some(source_id))
+                .await
+                .unwrap();
+            serde_json::to_value(&spilled).unwrap()
+        };
+        let text = |seed: &str| Val::from(seed.repeat(2000));
+
+        // (what the row holds, what the page shows; None if that stays as it is)
+        let mut rows: Vec<(JsonValue, Option<Val>)> = Vec::new();
+        for (id, val) in [
+            ("inline", val!({"ok": true})),
+            (
+                "nested",
+                val!({"a": [1, {"b": (text("é"))}], "c": (Val::bytes(large_bytes(1, 3000))), "d": null}),
+            ),
+            ("same twice", val!([(text("x")), "small", (text("x"))])),
+            // Each payload has the byte budget to itself.
+            ("within budget", val!({"a": (Val::from("b".repeat(9000)))})),
+        ] {
+            rows.push((spill(val.clone(), scope, id).await, Some(val)));
+        }
+        let whole = val!({"rows": [1, 2, {"x": 3}]});
+        let whole_ref = store
+            .spill_whole_json(
+                &serde_json::to_string(&whole).unwrap(),
+                scope,
+                SpillSource::RunResult,
+                Some("whole"),
+            )
+            .await
+            .unwrap();
+        rows.push((serde_json::to_value(&whole_ref).unwrap(), Some(whole)));
+
+        rows.push((spill(text("e"), other_env, "env").await, None));
+        rows.push((spill(text("o"), other_org, "org").await, None));
+        rows.push((
+            spill(
+                val!([(text("p")), (Val::from("q".repeat(8500)))]),
+                scope,
+                "bytes",
+            )
+            .await,
+            None,
+        ));
+        let four = val!([(text("1")), (text("2")), (text("3")), (text("4"))]);
+        rows.push((spill(four, scope, "refs").await, None));
+        rows.push((spill(text("r"), scope, "released").await, None));
+        store
+            .release_source(scope, SpillSource::RunResult, "released")
+            .await
+            .unwrap();
+        let gone = spill(text("g"), scope, "gone").await;
+        let hash = gone["$val"]["hash"].as_str().unwrap();
+        let path = LocalFileStorage::new(dir.path().to_path_buf())
+            .write_blob_bytes(
+                &store.storage_key(hash),
+                b"",
+                None,
+                &store.storage_ctx(&scope),
+            )
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        rows.push((gone, None));
+        rows.push((
+            serde_json::json!({"$type": BLOB_REF_TYPE, "$val": {"id": "not-a-uuid"}}),
+            None,
+        ));
+
+        let mut page: Vec<JsonValue> = rows.iter().map(|(stored, _)| stored.clone()).collect();
+        let errors = store
+            .rehydrate_json_page(page.iter_mut().collect(), scope, budget)
+            .await;
+        assert_eq!(
+            errors.len(),
+            rows.iter().filter(|(_, v)| v.is_none()).count()
+        );
+        for (shown, (stored, restored)) in page.iter().zip(rows) {
+            let expected = match &restored {
+                Some(val) => serde_json::to_value(val).unwrap(),
+                None => stored.clone(),
+            };
+            assert_eq!(*shown, expected);
+            let alone = store.rehydrate_json(stored, scope, budget).await;
+            assert_eq!(alone.ok(), restored.map(|_| expected));
+        }
+
+        assert!(
+            store
+                .rehydrate_json_page(Vec::new(), scope, budget)
+                .await
+                .is_empty()
+        );
+    }
+
+    /// Local storage whose reads wait until `together` of them are waiting.
+    struct GatedStorage {
+        inner: LocalFileStorage,
+        together: tokio::sync::Barrier,
+        reading: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl FileStorage for GatedStorage {
+        async fn write_file(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: Option<&str>,
+            _: &FileStorageContext,
+        ) -> Result<crate::file_storage::FileMetadata, String> {
+            unimplemented!()
+        }
+        async fn write_file_if(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &FileStorageContext,
+        ) -> Result<Option<crate::file_storage::FileMetadata>, String> {
+            unimplemented!()
+        }
+        async fn read_file(&self, _: &str, _: &FileStorageContext) -> Result<Vec<u8>, String> {
+            unimplemented!()
+        }
+        async fn delete_file(&self, _: &str, _: &FileStorageContext) -> Result<bool, String> {
+            unimplemented!()
+        }
+        async fn file_exists(&self, _: &str, _: &FileStorageContext) -> Result<bool, String> {
+            unimplemented!()
+        }
+        async fn get_file_metadata(
+            &self,
+            _: &str,
+            _: &FileStorageContext,
+        ) -> Result<crate::file_storage::FileMetadata, String> {
+            unimplemented!()
+        }
+        async fn list_files(
+            &self,
+            _: &str,
+            _: &FileStorageContext,
+        ) -> Result<Vec<crate::file_storage::FileMetadata>, String> {
+            unimplemented!()
+        }
+        fn storage_type(&self) -> &str {
+            self.inner.storage_type()
+        }
+        async fn write_blob_bytes(
+            &self,
+            key: &str,
+            content: &[u8],
+            content_type: Option<&str>,
+            ctx: &FileStorageContext,
+        ) -> Result<String, String> {
+            self.inner
+                .write_blob_bytes(key, content, content_type, ctx)
+                .await
+        }
+        async fn read_blob_bytes(
+            &self,
+            key: &str,
+            ctx: &FileStorageContext,
+        ) -> Result<Vec<u8>, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.most
+                .fetch_max(self.reading.fetch_add(1, SeqCst) + 1, SeqCst);
+            self.together.wait().await;
+            let bytes = self.inner.read_blob_bytes(key, ctx).await;
+            self.reading.fetch_sub(1, SeqCst);
+            bytes
+        }
+    }
+
+    async fn gated_store(together: usize) -> (BlobStore, Arc<GatedStorage>, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(GatedStorage {
+            inner: LocalFileStorage::new(dir.path().to_path_buf()),
+            together: tokio::sync::Barrier::new(together),
+            reading: Default::default(),
+            most: Default::default(),
+        });
+        let db = Arc::new(crate::db::test_db().await);
+        let store = BlobStore::new(db, storage.clone(), test_config());
+        (store, storage, dir)
+    }
+
+    /// 48 blobs, in one value or one in each of a page's payloads, are read 16
+    /// at a time: fewer never get past the gate, and more are counted.
+    #[tokio::test]
+    async fn blobs_are_read_side_by_side_up_to_the_limit() {
+        let (store, storage, _dir) = gated_store(MAX_CONCURRENT_READS).await;
+        let scope = BlobScope {
+            org_id: Uuid::now_v7(),
+            env_id: Some(Uuid::now_v7()),
+            run_id: None,
+        };
+        let budget = RehydrateBudget::from_config(store.config());
+        let original = Val::vec(
+            (0..3 * MAX_CONCURRENT_READS)
+                .map(|i| Val::from(format!("{i:04}").repeat(500)))
+                .collect(),
+        );
+        let spilled = store
+            .spill_large_val(original.clone(), scope, SpillSource::RunResult, Some("run"))
+            .await
+            .unwrap();
+        let limit = std::time::Duration::from_secs(60);
+
+        let restored = tokio::time::timeout(
+            limit,
+            store.rehydrate_blob_refs(spilled.clone(), scope, budget),
+        )
+        .await
+        .expect("one value's blobs should be read side by side")
+        .unwrap();
+        assert_eq!(restored, original);
+
+        let JsonValue::Array(mut page) = serde_json::to_value(&spilled).unwrap() else {
+            panic!("a Vec is an array");
+        };
+        let errors = tokio::time::timeout(
+            limit,
+            store.rehydrate_json_page(page.iter_mut().collect(), scope, budget),
+        )
+        .await
+        .expect("a page's blobs should be read side by side");
+        assert!(errors.is_empty());
+        assert_eq!(
+            JsonValue::Array(page),
+            serde_json::to_value(&original).unwrap()
+        );
+
+        assert_eq!(
+            storage.most.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_CONCURRENT_READS
+        );
+    }
+
+    /// Reads are held back by size as well as number, one that takes all the
+    /// room included.
+    #[tokio::test]
+    async fn large_blobs_are_not_held_in_memory_together() {
+        let (store, storage, _dir) = gated_store(1).await;
+        let scope = BlobScope {
+            org_id: Uuid::now_v7(),
+            env_id: Some(Uuid::now_v7()),
+            run_id: None,
+        };
+        let original = Val::vec(
+            (0..6)
+                .map(|i| Val::from(format!("{i:04}").repeat(500)))
+                .collect(),
+        );
+        let spilled = store
+            .spill_large_val(original.clone(), scope, SpillSource::RunResult, Some("run"))
+            .await
+            .unwrap();
+        let crate::db::DatabasePool::Sqlite(pool) = store.db.as_ref() else {
+            panic!("test db is sqlite");
+        };
+        let stored = serde_json::to_value(&spilled).unwrap();
+        for size in [MAX_READ_BYTES / 2 + 1, MAX_READ_BYTES, 2 * MAX_READ_BYTES] {
+            sqlx::query("UPDATE blob_object SET size = ?")
+                .bind(size as i64)
+                .execute(pool)
+                .await
+                .unwrap();
+            let budget = RehydrateBudget {
+                max_refs: 1000,
+                max_total_bytes: usize::MAX,
+            };
+            let mut page = [stored.clone(), stored.clone()];
+            let errors = store
+                .rehydrate_json_page(page.iter_mut().collect(), scope, budget)
+                .await;
+            assert!(errors.is_empty());
+            let expected = serde_json::to_value(&original).unwrap();
+            assert_eq!(page, [expected.clone(), expected]);
+            assert_eq!(storage.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Runs that end together with the same result all look for its object
+    /// before any of them has inserted it.
+    #[tokio::test]
+    async fn concurrent_writers_of_the_same_content_share_one_object() {
+        let (store, scope, _dir) = test_store().await;
+        let bytes = large_bytes(1, 4096);
+        let writes = (0..8).map(|_| store.put_object(&bytes, Some("text/plain"), &scope));
+        let objects = join_all(writes).await;
+        let first = objects[0].as_ref().unwrap().blob_object_id;
+        for object in &objects {
+            let object = object.as_ref().unwrap();
+            assert_eq!(object.blob_object_id, first);
+            assert_eq!(object.status, object_status::AVAILABLE);
+        }
+        let blob_ref = blob_db::insert_ref(
+            store.db(),
+            first,
+            scope.org_id,
+            scope.env_id,
+            "manual",
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (read, _) = store
+            .read_ref_bytes(blob_ref.blob_ref_id, &scope)
+            .await
+            .unwrap();
+        assert_eq!(read, bytes);
+    }
+
+    /// More ids than SQLite takes parameters in one statement.
+    #[tokio::test]
+    async fn a_lookup_finds_every_ref_however_many_there_are() {
+        let (store, scope, _dir) = test_store().await;
+        let mut ids: Vec<Uuid> = (0..40_000).map(|_| Uuid::now_v7()).collect();
+        let mut expected = Vec::new();
+        for at in [0, 1_500, 39_999] {
+            let object = store
+                .put_object(&large_bytes(at as u8, 2000 + at), None, &scope)
+                .await
+                .unwrap();
+            let blob_ref = blob_db::insert_ref(
+                store.db(),
+                object.blob_object_id,
+                scope.org_id,
+                scope.env_id,
+                "manual",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            ids[at] = blob_ref.blob_ref_id;
+            expected.push(blob_ref.blob_ref_id);
+        }
+        let mut found: Vec<Uuid> = blob_db::get_refs_by_ids(store.db(), &ids)
+            .await
+            .unwrap()
+            .iter()
+            .map(|blob_ref| blob_ref.blob_ref_id)
+            .collect();
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert!(
+            blob_db::get_objects_by_ids(store.db(), &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

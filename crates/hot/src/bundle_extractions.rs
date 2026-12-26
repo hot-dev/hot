@@ -250,7 +250,7 @@ impl BundleExtractions {
     }
 }
 
-fn open_lock_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -261,7 +261,7 @@ fn open_lock_file(path: &Path) -> std::io::Result<File> {
 
 /// Whether `file` is still the file at `path`.
 #[cfg(unix)]
-fn is_file_at_path(file: &File, path: &Path) -> bool {
+pub(crate) fn is_file_at_path(file: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (file.metadata(), std::fs::metadata(path)) {
         (Ok(open), Ok(current)) => open.dev() == current.dev() && open.ino() == current.ino(),
@@ -273,7 +273,7 @@ fn is_file_at_path(file: &File, path: &Path) -> bool {
 /// Windows too. `same_file` takes ownership, so it gets a clone, which shares
 /// the open file: dropping the clone leaves the lock held.
 #[cfg(windows)]
-fn is_file_at_path(file: &File, path: &Path) -> bool {
+pub(crate) fn is_file_at_path(file: &File, path: &Path) -> bool {
     let open = file.try_clone().and_then(same_file::Handle::from_file);
     match (open, same_file::Handle::from_path(path)) {
         (Ok(open), Ok(current)) => open == current,

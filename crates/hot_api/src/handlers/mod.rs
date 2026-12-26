@@ -296,29 +296,41 @@ pub(crate) fn blob_store_from_ext(
     ext.and_then(|axum::Extension(store)| store)
 }
 
-/// Rehydrate spilled BlobRefs in a persisted JSON payload (run result, event
-/// data, call args) before returning it to API callers. Display reads fail
-/// open: on rehydration errors the original JSON (still holding the BlobRef
-/// map) is returned and a warning is logged, so one oversized or missing blob
-/// does not break list endpoints.
+/// [`rehydrate_payloads`] for one payload.
 pub(crate) async fn rehydrate_payload_json(
     db: &DatabasePool,
     blob_store: Option<&std::sync::Arc<hot::blob::BlobStore>>,
     env_id: Uuid,
-    payload: Option<serde_json::Value>,
+    mut payload: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let payload = payload?;
+    rehydrate_payloads(db, blob_store, env_id, payload.iter_mut().collect()).await;
+    payload
+}
+
+/// Rehydrate spilled BlobRefs in persisted JSON payloads of one environment
+/// (run results, event data, call args) before returning them to API callers.
+/// A list passes its whole page at once, so that it is looked up and read
+/// together. Display reads fail open: on rehydration errors the original JSON
+/// (still holding the BlobRef map) is left in place and a warning is logged,
+/// so one oversized or missing blob does not break list endpoints.
+pub(crate) async fn rehydrate_payloads(
+    db: &DatabasePool,
+    blob_store: Option<&std::sync::Arc<hot::blob::BlobStore>>,
+    env_id: Uuid,
+    mut payloads: Vec<&mut serde_json::Value>,
+) {
     let Some(store) = blob_store else {
-        return Some(payload);
+        return;
     };
-    if !hot::blob::json_contains_blob_ref(&payload) {
-        return Some(payload);
+    payloads.retain(|payload| hot::blob::json_contains_blob_ref(payload));
+    if payloads.is_empty() {
+        return;
     }
     let org_id = match hot::db::Env::get_env(db, &env_id).await {
         Ok(env) => env.org_id,
         Err(e) => {
             tracing::warn!(%env_id, error = %e, "cannot resolve org for blob rehydration; returning payload as-is");
-            return Some(payload);
+            return;
         }
     };
     let scope = hot::blob::BlobScope {
@@ -327,12 +339,8 @@ pub(crate) async fn rehydrate_payload_json(
         run_id: None,
     };
     let budget = hot::blob::RehydrateBudget::from_config(store.config());
-    match store.rehydrate_json(payload.clone(), scope, budget).await {
-        Ok(rehydrated) => Some(rehydrated),
-        Err(e) => {
-            tracing::warn!(%env_id, error = %e, "blob rehydration failed; returning payload as-is");
-            Some(payload)
-        }
+    for e in store.rehydrate_json_page(payloads, scope, budget).await {
+        tracing::warn!(%env_id, error = %e, "blob rehydration failed; returning payload as-is");
     }
 }
 

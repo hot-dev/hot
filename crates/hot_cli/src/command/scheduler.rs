@@ -1,16 +1,33 @@
 //! `hot scheduler` — periodic-job scheduler daemon.
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use hot::data::serialization::Serialization;
 use hot::queue::QueueType;
 use hot::val::Val;
+use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
 use crate::Env;
 use crate::build_info;
 
-pub(crate) async fn run_scheduler(env: Env, conf: Val) {
+/// How long a service that starts after the scheduler waits for its first sync.
+const INITIAL_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wait for the message [`run_scheduler`] sends after its first schedule sync.
+/// Returns at once when the scheduler stops without one, and after
+/// `INITIAL_SYNC_TIMEOUT` when it is held up, as by a slow database.
+pub(crate) async fn wait_for_initial_sync(mut initial_sync: mpsc::Receiver<()>) {
+    if tokio::time::timeout(INITIAL_SYNC_TIMEOUT, initial_sync.recv())
+        .await
+        .is_err()
+    {
+        debug!("hot.dev: SCHEDULER has not finished its first sync; not waiting for it");
+    }
+}
+
+pub(crate) async fn run_scheduler(env: Env, conf: Val, initial_sync: Option<mpsc::Sender<()>>) {
     info!(
         "hot.dev: SCHEDULER starting, version: {} ({})",
         build_info::VERSION,
@@ -138,6 +155,7 @@ pub(crate) async fn run_scheduler(env: Env, conf: Val) {
                 singleton,
                 selected_env,
                 heartbeat_file.clone(),
+                initial_sync.clone(),
             )
         };
         let result = if restart {
@@ -159,5 +177,32 @@ pub(crate) async fn run_scheduler(env: Env, conf: Val) {
     if let Err(error) = server.await {
         error!("hot.dev: SCHEDULER stopped unexpectedly: {error}");
         failed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn the_wait_ends_with_the_sync_or_with_the_scheduler() {
+        let started = Instant::now();
+        let (synced, initial_sync) = mpsc::channel(1);
+        synced.send(()).await.unwrap();
+        wait_for_initial_sync(initial_sync).await;
+
+        let (stopped, initial_sync) = mpsc::channel(1);
+        drop(stopped);
+        wait_for_initial_sync(initial_sync).await;
+        assert!(started.elapsed() < INITIAL_SYNC_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_stuck_scheduler_is_bounded() {
+        let started = Instant::now();
+        let (_stuck, initial_sync) = mpsc::channel(1);
+        wait_for_initial_sync(initial_sync).await;
+        assert!(started.elapsed() >= INITIAL_SYNC_TIMEOUT);
     }
 }

@@ -645,7 +645,10 @@ impl AgentStats {
                 Ok(row)
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
-                let row = sqlx::query_as::<_, AgentRunStats>(
+                let [day, instant] = crate::db::sqlite::since_binds(
+                    chrono::Utc::now() - chrono::Duration::hours(hours),
+                );
+                let sql = format!(
                     r#"SELECT
                          COUNT(*) as total_runs,
                          COALESCE(SUM(CASE WHEN rs.status = 'succeeded' THEN 1 ELSE 0 END), 0) as ok_runs,
@@ -655,14 +658,17 @@ impl AgentStats {
                        JOIN run_status rs ON r.status_id = rs.status_id
                        WHERE r.env_id = ?
                          AND r.agent_type = ?
-                         AND julianday(r.start_time) >= julianday('now', '-' || ? || ' hours')
+                         AND {}
                     "#,
-                )
-                .bind(env_id)
-                .bind(agent_type)
-                .bind(hours)
-                .fetch_one(sqlite_pool)
-                .await?;
+                    crate::db::sqlite::since_clause("r.start_time")
+                );
+                let row = sqlx::query_as::<_, AgentRunStats>(sqlx::AssertSqlSafe(sql))
+                    .bind(env_id)
+                    .bind(agent_type)
+                    .bind(day)
+                    .bind(instant)
+                    .fetch_one(sqlite_pool)
+                    .await?;
                 Ok(row)
             }
         }
@@ -733,7 +739,13 @@ impl AgentStats {
 
         let rows: Vec<Row> = match db {
             crate::db::DatabasePool::Postgres(pg_pool) => {
-                sqlx::query_as::<_, Row>(
+                // `$2 IS NULL OR ...` would keep a reused (generic) plan from
+                // bounding the run index by the cutoff.
+                let since = match cutoff {
+                    Some(_) => "AND r.start_time >= $3",
+                    None => "",
+                };
+                let sql = format!(
                     r#"SELECT a.agent_id, a.namespace, a.type_name, a.name,
                          COALESCE(stats.total_runs, 0)::bigint as total_runs,
                          COALESCE(stats.ok_runs, 0)::bigint as ok_runs,
@@ -741,26 +753,29 @@ impl AgentStats {
                        FROM agent a
                        JOIN build b ON a.build_id = b.build_id
                        JOIN project p ON b.project_id = p.project_id
-                       LEFT JOIN LATERAL (
-                         SELECT
+                       LEFT JOIN (
+                         SELECT r.agent_type,
                            COUNT(*) as total_runs,
                            COUNT(*) FILTER (WHERE rs.status = 'succeeded') as ok_runs,
                            COUNT(*) FILTER (WHERE rs.status = 'failed') as err_runs
                          FROM run r
                          JOIN run_status rs ON r.status_id = rs.status_id
                          WHERE r.env_id = $1
-                           AND r.agent_type = a.namespace || '/' || a.type_name
-                           AND ($2::timestamptz IS NULL OR r.start_time >= $2)
-                       ) stats ON true
+                           AND r.agent_type IS NOT NULL
+                           {since}
+                         GROUP BY r.agent_type
+                       ) stats ON stats.agent_type = a.namespace || '/' || a.type_name
                        WHERE b.deployed = true AND b.runtime_status = 'ready' AND b.active = true AND p.active = true AND p.env_id = $1
-                         AND ($3::uuid IS NULL OR p.project_id = $3)
-                       ORDER BY COALESCE(stats.total_runs, 0) DESC"#,
-                )
-                .bind(env_id)
-                .bind(cutoff)
-                .bind(project_id.copied())
-                .fetch_all(pg_pool)
-                .await?
+                         AND ($2::uuid IS NULL OR p.project_id = $2)
+                       ORDER BY COALESCE(stats.total_runs, 0) DESC"#
+                );
+                let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql))
+                    .bind(env_id)
+                    .bind(project_id.copied());
+                if let Some(cutoff) = cutoff {
+                    query = query.bind(cutoff);
+                }
+                query.fetch_all(pg_pool).await?
             }
             crate::db::DatabasePool::Sqlite(sqlite_pool) => {
                 // The two bounds of `sqlite::since_clause`, as numbered binds.
