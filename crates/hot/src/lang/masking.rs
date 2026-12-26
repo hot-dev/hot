@@ -385,6 +385,11 @@ fn is_base64_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_' | b'=')
 }
 
+/// How many times over JSON text in a JSON string may escape a value: a record
+/// holds text that holds JSON whose strings hold JSON again, as a message
+/// queued inside another's body does.
+const JSON_ESCAPE_LEVELS: usize = 4;
+
 /// `value` as URL or form encoding, a JSON string or a quoted CSV cell would
 /// carry it, where that differs from `value`.
 fn text_encodings(value: &[u8]) -> Vec<String> {
@@ -393,8 +398,18 @@ fn text_encodings(value: &[u8]) -> Vec<String> {
         form_urlencoded::byte_serialize(value).collect(),
     ];
     if let Ok(text) = std::str::from_utf8(value) {
-        if let Ok(quoted) = serde_json::to_string(text) {
-            variants.push(quoted[1..quoted.len() - 1].to_string());
+        let mut escaped = text.to_string();
+        for _ in 0..JSON_ESCAPE_LEVELS {
+            let Ok(quoted) = serde_json::to_string(&escaped) else {
+                break;
+            };
+            let again = &quoted[1..quoted.len() - 1];
+            // Most values hold nothing that JSON escapes.
+            if again == escaped {
+                break;
+            }
+            escaped = again.to_string();
+            variants.push(escaped.clone());
         }
         variants.push(text.replace('"', "\"\""));
         variants.push(text.replace('\'', "''"));
@@ -984,6 +999,10 @@ impl<'a> RecordMask<'a> {
     /// differs from what it does.
     pub fn remask_json(&self, json: &str) -> Option<String> {
         let masked = self.mask_json(json)?;
+        // Only JSON that a database has written its own way needs reading.
+        if masked == json {
+            return None;
+        }
         let same = matches!(
             (
                 serde_json::from_str::<serde_json::Value>(json),
@@ -1124,6 +1143,35 @@ mod tests {
         let body = serde_json::json!({"note": quoted}).to_string();
         let masked = masked_text(&[quoted], &body);
         assert!(!masked.contains("quotes"), "{masked}");
+    }
+
+    #[test]
+    fn masks_values_json_text_escapes_more_than_once() {
+        for secret in [
+            r#"has "quotes" inside"#,
+            r"back\slashes\inside",
+            "-----BEGIN KEY-----\nabcdefgh\n-----END KEY-----",
+        ] {
+            let mut text = secret.to_string();
+            for level in 1..=JSON_ESCAPE_LEVELS {
+                text = serde_json::json!({"note": text}).to_string();
+                let masked = masked_text(&[secret], &text);
+                assert_ne!(masked, text, "level {level}");
+                assert!(masked.contains(MASK), "level {level}: {masked}");
+                for part in ["quotes", "slashes", "abcdefgh"] {
+                    assert!(!masked.contains(part), "level {level}: {masked}");
+                }
+                // The rest still reads as the JSON it was.
+                assert!(serde_json::from_str::<serde_json::Value>(&masked).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_json_does_not_escape_adds_no_patterns() {
+        let plain = text_encodings(PLAIN.as_bytes());
+        let quoted = text_encodings(br#"has "quotes" inside"#);
+        assert_eq!(plain.len() + JSON_ESCAPE_LEVELS, quoted.len());
     }
 
     #[test]
