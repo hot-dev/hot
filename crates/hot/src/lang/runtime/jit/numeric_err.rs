@@ -1,7 +1,7 @@
 //! Where the Err of a compiled numeric op goes.
 //!
-//! An Int `add`, `sub` or `mul` that overflows, and a `mod` or `div` by
-//! zero, gives an Err value. Compiled code keeps the result of such an op in
+//! An `add`, `sub` or `mul` that overflows, and a `mod` or `div` by zero,
+//! gives an Err value. Compiled code keeps the result of such an op in
 //! a raw register, which can't hold an Err, so it routes the Err by what the
 //! instructions after the op do with the result, as the interpreter would:
 //!
@@ -58,6 +58,10 @@ pub(super) enum Consumer {
 /// wherever it is consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NumericErr {
+    /// Of Ints or of Decs. Their messages differ, so a run where one of each
+    /// overflows in the same step may halt with the other's message. Keeping
+    /// them apart would cost a loop with an Int count and a Dec sum a quarter
+    /// of its speed.
     Overflow,
     ModuloByZero,
     DivisionByZero,

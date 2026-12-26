@@ -3,8 +3,7 @@
 //! These functions provide access to metadata attached to variables and functions
 
 use crate::lang::hot::r#type::HotResult;
-use crate::val::Val;
-use crate::val::ValIndexMap;
+use crate::val::{Val, ValIndexMap, tagged_type_name};
 use crate::validate_args;
 
 /// Meta written with names (`clock-from: found-at`, `cites: [::text/s4]`)
@@ -17,6 +16,42 @@ fn resolved_meta(vm: &mut crate::lang::runtime::vm::VirtualMachine, meta: &Val) 
         }
         Err(e) => HotResult::Err(Val::from(format!("::hot::meta/get: {}", e))),
     }
+}
+
+/// The name a value refers to a function or variable by: a string's text, a
+/// function's name, or that of a reference that hasn't been resolved or of a
+/// `::hot::type/Fn`.
+fn referenced_name(value: &Val) -> Option<String> {
+    use crate::lang::ast::{AstNode, NsPathPart, Ref, Value};
+    let boxed = match value {
+        Val::Str(name) => return Some((**name).to_owned()),
+        Val::Map(map) if tagged_type_name(map) == Some("::hot::type/Fn") => {
+            return match map.get(&Val::from("$val")) {
+                Some(Val::Str(name)) => Some((**name).to_owned()),
+                _ => None,
+            };
+        }
+        Val::Box(boxed) => boxed.as_any(),
+        _ => return None,
+    };
+    if let Some(function) = boxed.downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>()
+    {
+        return Some(function.name.clone());
+    }
+    let Value::Ref(Ref::Ns(reference)) = &boxed.downcast_ref::<AstNode>()?.0 else {
+        return None;
+    };
+    let path: Vec<&str> = reference
+        .ns
+        .0
+        .iter()
+        .map(|NsPathPart::Sym(sym)| sym.name())
+        .collect();
+    let namespace = path.join("::");
+    Some(match &reference.function_name {
+        Some(name) => format!("::{namespace}/{name}"),
+        None => format!("::{namespace}"),
+    })
 }
 
 /// Get metadata for a function by name
@@ -116,51 +151,7 @@ pub fn get(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
     };
 
     // Accept function name string, function ref, deferred ref, or local variable name
-    let function_name_opt: Option<String> = match actual_input {
-        Val::Str(name) => Some((**name).to_owned()),
-        Val::Box(b) => {
-            // Check if it's a FunctionRef
-            if let Some(fnref) = b
-                .as_any()
-                .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>()
-            {
-                Some(fnref.name.clone())
-            }
-            // Check if it's a deferred reference (AST node)
-            else if let Some(ast_node) = b.as_any().downcast_ref::<crate::lang::ast::AstNode>() {
-                // Extract the namespace reference from the deferred AST
-                match &ast_node.0 {
-                    crate::lang::ast::Value::Ref(crate::lang::ast::Ref::Ns(ns_ref)) => {
-                        let ns_parts: Vec<String> = ns_ref
-                            .ns
-                            .0
-                            .iter()
-                            .map(|part| match part {
-                                crate::lang::ast::NsPathPart::Sym(sym) => sym.name().to_string(),
-                            })
-                            .collect();
-
-                        if let Some(var_name) = &ns_ref.function_name {
-                            Some(format!("::{}/{}", ns_parts.join("::"), var_name))
-                        } else {
-                            Some(format!("::{}", ns_parts.join("::")))
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                tracing::debug!("::hot::meta/get: Box input is not FunctionRef or AstNode");
-                None
-            }
-        }
-        _ => {
-            tracing::debug!(
-                "::hot::meta/get: Input is not Str or Box, type: {:?}",
-                std::mem::discriminant(input)
-            );
-            None
-        }
-    };
+    let function_name_opt = referenced_name(actual_input);
 
     // If a function or variable name/reference was provided, look up metadata from the Hot AST.
     if let Some(function_name) = function_name_opt {
@@ -287,16 +278,6 @@ pub fn get(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
         }
     }
 
-    // Support typed Fn input: {"$type": "::hot::type/Fn", "$val": "::ns::path/func"}
-    if let Val::Map(m) = input
-        && let Some(Val::Str(tn)) = m.get(&Val::from("$type"))
-        && &**tn == "::hot::type/Fn"
-        && let Some(Val::Str(func_name)) = m.get(&Val::from("$val"))
-    {
-        // Recurse as if we were given a string function name
-        return get(vm, &[Val::from(func_name.clone())]);
-    }
-
     HotResult::Ok(Val::Null)
 }
 
@@ -353,162 +334,79 @@ pub fn is_test(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) 
     HotResult::Ok(Val::Bool(is_test_result))
 }
 
-/// Get source information for a function
+/// The function `name` refers to: the one of that full name, or for a short
+/// name the one of `namespace`, or else the only one there is.
+fn function_named<'a>(
+    program: &'a crate::lang::bytecode::BytecodeProgram,
+    namespace: &str,
+    name: &str,
+) -> Option<&'a crate::lang::bytecode::FunctionInfo> {
+    let named = |full: &str| program.functions.iter().find(|f| f.name == full);
+    if name.starts_with("::") {
+        return named(name);
+    }
+    named(&format!("{namespace}/{name}")).or_else(|| {
+        let mut found = program.functions.iter().filter(|f| {
+            f.name
+                .rsplit_once('/')
+                .is_some_and(|(_, short)| short == name)
+        });
+        let first = found.next()?;
+        found.all(|f| f.name == first.name).then_some(first)
+    })
+}
+
+/// Get source information for a function: where it is defined. Every field is
+/// null when `args` names no function, and `file` when it isn't from one.
 pub fn source(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> HotResult<Val> {
     validate_args!("::hot::meta/source", args, 1);
 
-    let function_name_val = &args[0];
-
-    tracing::debug!("VM: source called with function: {:?}", function_name_val);
-
-    // Handle lazy lambdas (from lazy parameters)
-    let evaluated_lambda: Val;
-    let actual_input = match function_name_val {
-        Val::Box(boxed) => {
-            // Check if this is a lambda (zero-argument lambda for lazy evaluation)
-            if let Some(lambda_info) = boxed
-                .as_any()
-                .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
-            {
-                if lambda_info.parameters.is_empty() {
-                    // This is a lazy thunk - evaluate it to get the reference
-                    tracing::debug!("source: Found lazy lambda, evaluating it");
-
-                    match vm.execute_lambda(function_name_val, &[]) {
-                        Ok(result) => {
-                            tracing::debug!("source: Lazy lambda evaluated to: {:?}", result);
-                            evaluated_lambda = result;
-                            &evaluated_lambda
-                        }
-                        Err(e) => {
-                            tracing::warn!("source: Could not evaluate lazy lambda: {}", e);
-                            return HotResult::Ok(Val::Null);
-                        }
-                    }
-                } else {
-                    function_name_val
-                }
-            } else {
-                function_name_val
+    // A lazy argument gives the reference, and the namespace it is written
+    // in, when it runs.
+    let lazy_arg = match &args[0] {
+        Val::Box(boxed) => boxed
+            .as_any()
+            .downcast_ref::<crate::lang::bytecode::LambdaInfo>()
+            .filter(|lambda| lambda.parameters.is_empty()),
+        _ => None,
+    };
+    let (reference, namespace) = match lazy_arg {
+        Some(lambda) => match vm.execute_lambda(&args[0], &[]) {
+            Ok(value) => (value, lambda.defining_namespace.clone()),
+            Err(e) => {
+                tracing::warn!("source: Could not evaluate lazy lambda: {}", e);
+                return HotResult::Ok(Val::Null);
             }
-        }
-        _ => function_name_val,
+        },
+        None => (args[0].clone(), String::new()),
+    };
+    let Some(name) = referenced_name(&reference) else {
+        return HotResult::Ok(Val::Null);
     };
 
-    // Extract the function name from the argument
-    let function_name = match actual_input {
-        Val::Str(name) => name.clone(),
-        _ => {
-            tracing::debug!(
-                "VM: source expects a string function name, got: {:?}",
-                actual_input
-            );
-            return HotResult::Ok(Val::Null);
-        }
+    let function = function_named(&vm.program, &namespace, &name);
+    let location = function.and_then(|function| function.source.as_ref());
+    let file = location.and_then(|l| l.file.clone()).or_else(|| {
+        let namespace = crate::lang::ast::NsPath::from_string(&function?.namespace);
+        let ast = vm.get_hot_ast_arc()?;
+        let file = ast
+            .program
+            .namespaces
+            .get(&namespace)?
+            .source_file
+            .as_ref()?;
+        Some(file.to_string_lossy().into_owned())
+    });
+    let number = |of: fn(&crate::lang::bytecode::SourceLocation) -> usize| {
+        location.map_or(Val::Null, |l| Val::Int(of(l) as i64))
     };
 
-    tracing::debug!(
-        "VM: source looking for source info of function: '{}'",
-        function_name
-    );
-
-    // Search through all namespaces in the namespace registry to find the function
-    let namespace_registry = &vm.program.namespaces;
-
-    for namespace_path in namespace_registry.get_namespace_paths() {
-        let functions = namespace_registry.get_functions_in_namespace(&namespace_path);
-        for var_info in functions {
-            // Extract the local function name (without namespace prefix)
-            let local_name = if let Some(last_part) = var_info.name.split('/').next_back() {
-                last_part
-            } else {
-                &var_info.name
-            };
-
-            if local_name == &*function_name || var_info.name == *function_name {
-                tracing::debug!(
-                    "VM: source found function '{}' in namespace '{:?}'",
-                    var_info.name,
-                    namespace_path
-                );
-
-                // Look up source information from the program's functions
-                let function_info = vm.program.functions.iter().find(|f| {
-                    f.name == var_info.name || f.name.ends_with(&format!("/{}", local_name))
-                });
-
-                if let Some(function_info) = function_info {
-                    let mut source_map = ValIndexMap::default();
-
-                    // Add the type metadata to indicate this is a Source type
-                    source_map.insert(Val::from("$type"), Val::from("::hot::meta/Source"));
-
-                    // Try to get file information from the source map, then AST
-                    // namespace metadata (present even on UnitCache hits).
-                    let file_path = if let Some(file_content) =
-                        vm.program.source_map.file_contents.keys().next()
-                    {
-                        file_content.clone()
-                    } else if let Some(source_file) = vm.get_hot_ast_arc().and_then(|ast| {
-                        ast.program
-                            .namespaces
-                            .get(&crate::lang::ast::NsPath::from_string(
-                                &function_info.namespace,
-                            ))
-                            .and_then(|ns| {
-                                ns.source_file
-                                    .as_ref()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                            })
-                    }) {
-                        source_file
-                    } else {
-                        // Derive filename from namespace if possible
-                        let namespace_parts: Vec<&str> =
-                            function_info.namespace.split("::").collect();
-                        if namespace_parts.len() > 1 {
-                            format!("{}.hot", namespace_parts[1..].join("/"))
-                        } else {
-                            "unknown.hot".to_string()
-                        }
-                    };
-
-                    source_map.insert(Val::from("file"), Val::from(file_path.clone()));
-
-                    // For now, use line 1 as default - in a full implementation,
-                    // we would track actual line numbers during parsing
-                    source_map.insert(Val::from("line"), Val::Int(1));
-                    source_map.insert(Val::from("column"), Val::Int(1));
-                    source_map.insert(Val::from("position"), Val::Int(0));
-
-                    tracing::debug!(
-                        "VM: source returning source info for '{}': file={}, line=1",
-                        var_info.name,
-                        file_path
-                    );
-
-                    return HotResult::Ok(Val::map(source_map));
-                }
-            }
-        }
-    }
-
-    tracing::debug!(
-        "VM: source could not find function '{}', returning null source info",
-        function_name
-    );
-
-    // Return null source info if function not found
     let mut source_map = ValIndexMap::default();
-
-    // Add the type metadata to indicate this is a Source type
     source_map.insert(Val::from("$type"), Val::from("::hot::meta/Source"));
-
-    source_map.insert(Val::from("file"), Val::Null);
-    source_map.insert(Val::from("line"), Val::Null);
-    source_map.insert(Val::from("column"), Val::Null);
-    source_map.insert(Val::from("position"), Val::Null);
-
+    source_map.insert(Val::from("file"), file.map_or(Val::Null, Val::from));
+    source_map.insert(Val::from("line"), number(|l| l.line));
+    source_map.insert(Val::from("column"), number(|l| l.column));
+    source_map.insert(Val::from("position"), number(|l| l.position));
     HotResult::Ok(Val::map(source_map))
 }
 
