@@ -48,6 +48,7 @@ libc = { workspace = true }
 [dev-dependencies]
 hot = { workspace = true, features = ["test-utils"] }
 sqlx = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 bytes = { workspace = true }

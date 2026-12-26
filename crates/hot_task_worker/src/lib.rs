@@ -5154,7 +5154,7 @@ async fn drive_deferred_adoptions<Attempt, Attempting, Abandon, Abandoning>(
     Abandon: FnMut(Uuid, String) -> Abandoning,
     Abandoning: std::future::Future<Output = ()>,
 {
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     while !deferred.is_empty() {
         tokio::time::sleep(interval).await;
         if coordinator.is_shutting_down() {
@@ -15684,7 +15684,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn deferred_adoptions_are_retried_and_stopped_when_out_of_time() {
         use std::sync::Mutex as StdMutex;
 
