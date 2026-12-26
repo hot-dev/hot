@@ -3174,34 +3174,9 @@ finally:
                                 },
                             );
                             let stopped = cleaned.await;
-                            // Kata's Go runtime, on older host images, keeps a
-                            // sandbox in /run/vc, which the worker has bound.
-                            for dir in &[
-                                format!("/run/vc/sbs/{cid}"),
-                                format!("/run/vc/vm/{cid}"),
-                                format!("/run/kata-containers/shared/sandboxes/{cid}"),
-                            ] {
-                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            if stopped {
+                                Self::remove_kata_state(&cid).await;
                             }
-                            // Its Rust runtime keeps one in /run/kata on the host,
-                            // reached through PID 1's mounts, as hotbox is.
-                            // Bounded, as a cleanup step is, and never into a
-                            // mount left below it, such as a box's /data.
-                            let _ = tokio::time::timeout(
-                                KATA_CLEANUP_STEP_TIMEOUT,
-                                tokio::process::Command::new(IN_HOST_MOUNTS[0])
-                                    .args(&IN_HOST_MOUNTS[1..])
-                                    .args([
-                                        "rm",
-                                        "-rf",
-                                        "--one-file-system",
-                                        "--",
-                                        &format!("/run/kata/{cid}"),
-                                    ])
-                                    .kill_on_drop(true)
-                                    .output(),
-                            )
-                            .await;
                             if needs_network {
                                 netns_path = None;
                             }
@@ -4218,22 +4193,36 @@ finally:
             Ok(response.into_inner().exit_status as i64)
         }
 
-        async fn kill_task(
-            &self,
-            client: &mut TasksClient<Channel>,
-            container_id: &str,
-        ) -> ExecutorResult<()> {
-            let req = with_namespace!(
-                KillRequest {
-                    container_id: container_id.to_string(),
-                    signal: 9,
-                    ..Default::default()
-                },
-                NAMESPACE
-            );
-
-            client.kill(req).await.ok();
-            Ok(())
+        /// Remove what Kata itself may leave of a box that could not be set up
+        /// and has stopped.
+        async fn remove_kata_state(container_id: &str) {
+            // Kata's Go runtime, on older host images, keeps a sandbox in
+            // /run/vc, which the worker has bound.
+            for dir in &[
+                format!("/run/vc/sbs/{container_id}"),
+                format!("/run/vc/vm/{container_id}"),
+                format!("/run/kata-containers/shared/sandboxes/{container_id}"),
+            ] {
+                let _ = tokio::fs::remove_dir_all(dir).await;
+            }
+            // Its Rust runtime keeps one in /run/kata on the host, reached
+            // through PID 1's mounts, as hotbox is. Bounded, as a cleanup step
+            // is, and never into a mount left below it, such as a box's /data.
+            let _ = tokio::time::timeout(
+                KATA_CLEANUP_STEP_TIMEOUT,
+                tokio::process::Command::new(IN_HOST_MOUNTS[0])
+                    .args(&IN_HOST_MOUNTS[1..])
+                    .args([
+                        "rm",
+                        "-rf",
+                        "--one-file-system",
+                        "--",
+                        &format!("/run/kata/{container_id}"),
+                    ])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
         }
 
         /// One sweep over what a box holds, in `KATA_CLEANUP_STEP_ORDER`.
@@ -4258,7 +4247,15 @@ finally:
             ] = KATA_CLEANUP_STEP_ORDER;
 
             bounded_cleanup_step(container_id, kill, async {
-                let _ = self.kill_task(tasks, container_id).await;
+                let kill_req = with_namespace!(
+                    KillRequest {
+                        container_id: container_id.to_string(),
+                        signal: 9,
+                        ..Default::default()
+                    },
+                    NAMESPACE
+                );
+                log_cleanup_outcome(container_id, kill, tasks.kill(kill_req).await);
             })
             .await;
 
