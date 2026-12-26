@@ -55,7 +55,8 @@ fn supports_inspect_status(executor: &executor::BoxExecutor) -> bool {
 
 /// Resolve post-cleanup state for a reaped container. When the backend does not
 /// support `inspect_status` (Kata), confirming that no local container remains
-/// labelled for the task proves termination.
+/// labelled for the task proves termination: a box that may still run keeps
+/// its container record.
 fn resolve_reaped_state(
     inspect_supported: bool,
     inspect_state: RuntimeState,
@@ -328,7 +329,7 @@ pub(super) async fn reap(
                 } else {
                     let _ = tokio::time::timeout(
                         CONTAINER_KILL_TIMEOUT,
-                        executor.cleanup_orphan(&container_id),
+                        executor.cleanup_orphan(&container_id, Some(&task.task_id.to_string())),
                     )
                     .await;
                     Some(state_after_removal(executor, &task.task_id, &container_id).await)
@@ -480,9 +481,20 @@ mod tests {
         /// behaves.
         #[derive(Default)]
         struct Runtime {
+            /// The box's task, while the runtime lists the box.
             task: Option<Uuid>,
-            /// It can't stop or remove the box.
+            /// The box's ID, if it isn't to stand for every box asked about.
+            #[cfg(all(target_os = "linux", feature = "kata"))]
+            id: Option<String>,
+            /// The box no longer runs.
+            stopped: bool,
+            /// It can't stop the box.
             stuck: bool,
+            /// It says nothing when asked to remove the box's task.
+            #[cfg(all(target_os = "linux", feature = "kata"))]
+            hangs: bool,
+            /// The box's snapshot is removed (Kata).
+            snapshot_removed: bool,
             /// It removes the box, and then says nothing about its containers.
             silent_once_removed: bool,
         }
@@ -492,12 +504,11 @@ mod tests {
                 self.silent_once_removed && self.task.is_none()
             }
 
-            /// Whether it removed the box.
-            fn remove(&mut self) -> bool {
-                if !self.stuck {
-                    self.task = None;
-                }
-                !self.stuck
+            /// Whether the box, which it can find only while it lists it,
+            /// stopped.
+            fn stop(&mut self) -> bool {
+                self.stopped |= !self.stuck && self.task.is_some();
+                self.stopped
             }
         }
 
@@ -536,7 +547,12 @@ mod tests {
                         None => (404, serde_json::json!({"message": "No such container"})),
                     }
                 } else if request.starts_with("DELETE") {
-                    if runtime.remove() { done } else { refused }
+                    if runtime.stop() {
+                        runtime.task = None;
+                        done
+                    } else {
+                        refused
+                    }
                 } else if runtime.stuck {
                     refused
                 } else {
@@ -619,7 +635,7 @@ mod tests {
                 ..Default::default()
             };
             recover().await;
-            assert!(runtime.lock().task.is_none());
+            assert!(runtime.lock().stopped);
             assert!(!held(&task).await, "the box is gone");
 
             let task = cancelled_box(&db, env).await;
@@ -632,9 +648,13 @@ mod tests {
             assert!(held(&task).await, "the box still runs");
             again().await;
             assert!(held(&task).await, "the box still runs");
+            assert!(!runtime.lock().snapshot_removed, "the box still runs");
             runtime.lock().stuck = false;
             again().await;
+            assert!(runtime.lock().stopped);
             assert!(!held(&task).await, "the box is gone");
+            let kata = !matches!(executor, executor::BoxExecutor::Docker(_));
+            assert_eq!(runtime.lock().snapshot_removed, kata);
 
             let task = cancelled_box(&db, env).await;
             *runtime.lock() = Runtime {
@@ -657,7 +677,7 @@ mod tests {
                 ..Default::default()
             };
             recover_blindly(task).await;
-            assert!(runtime.lock().task.is_none());
+            assert!(runtime.lock().stopped);
             assert!(held(&task).await, "the database didn't answer");
             again().await;
             assert!(!held(&task).await, "the box is gone");
@@ -746,23 +766,91 @@ mod tests {
         }
 
         #[cfg(all(target_os = "linux", feature = "kata"))]
+        async fn containerd_at(runtime: SharedRuntime, listener: tokio::net::UnixListener) {
+            use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
+            tonic::transport::Server::builder()
+                .add_service(containerd::Containers(runtime.clone()))
+                .add_service(containerd::Tasks(runtime.clone()))
+                .add_service(containerd::Snapshots(runtime))
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        }
+
+        #[cfg(all(target_os = "linux", feature = "kata"))]
         #[tokio::test]
         async fn kata_quota_waits_for_the_box() {
-            use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
             let directory = SocketDirectory::new();
             let (socket, listener) = directory.listen();
             let runtime = SharedRuntime::default();
-            let daemon = tokio::spawn(
-                tonic::transport::Server::builder()
-                    .add_service(containerd::Containers(runtime.clone()))
-                    .serve_with_incoming(UnixListenerStream::new(listener)),
-            );
+            let daemon = tokio::spawn(containerd_at(runtime.clone(), listener));
             quota_waits_for_the_box(executor::BoxExecutor::kata_at(&socket).await, runtime).await;
             daemon.abort();
         }
 
-        /// The container records of a containerd. It has no other service, so every
-        /// other step of removing a box fails.
+        /// A box whose task isn't removed in time may still run, so it keeps
+        /// its record and what it uses until a later cleanup.
+        #[cfg(all(target_os = "linux", feature = "kata"))]
+        #[tokio::test]
+        async fn a_box_keeps_its_record_while_its_removal_hangs() {
+            let directory = SocketDirectory::new();
+            let (socket, listener) = directory.listen();
+            let runtime = SharedRuntime::default();
+            let daemon = tokio::spawn(containerd_at(runtime.clone(), listener));
+            let executor = executor::BoxExecutor::kata_at(&socket).await;
+            let task = Some(Uuid::now_v7());
+            *runtime.lock() = Runtime {
+                task,
+                hangs: true,
+                ..Default::default()
+            };
+            executor.cleanup_orphan("left", None).await;
+            assert_eq!(runtime.lock().task, task);
+            assert!(!runtime.lock().snapshot_removed);
+            runtime.lock().hangs = false;
+            executor.cleanup_orphan("left", None).await;
+            assert_eq!(runtime.lock().task, None);
+            assert!(runtime.lock().snapshot_removed);
+            daemon.abort();
+        }
+
+        /// The attempts to set up a box share the network of the first, so it
+        /// isn't given up while a later one may still run, though the first is
+        /// long gone. A later cleanup finds it by the box's task.
+        #[cfg(all(target_os = "linux", feature = "kata"))]
+        #[tokio::test]
+        async fn the_network_of_a_box_waits_for_every_attempt() {
+            let directory = SocketDirectory::new();
+            let (socket, listener) = directory.listen();
+            let runtime = SharedRuntime::default();
+            let daemon = tokio::spawn(containerd_at(runtime.clone(), listener));
+            let executor = executor::BoxExecutor::kata_at(&socket).await;
+            let task = Uuid::now_v7();
+            let first = executor::container_id_for_trace(Some(&task.to_string()));
+            let second = executor::retry_container_id(&first, 2);
+            *runtime.lock() = Runtime {
+                task: Some(task),
+                id: Some(second.clone()),
+                stuck: true,
+                ..Default::default()
+            };
+            let teardowns = |id: &str| -> Vec<bool> {
+                let teardowns = crate::cni::TEARDOWNS.lock();
+                let of_id = teardowns.iter().filter(|(of, _)| of == id);
+                of_id.map(|(_, stopped)| *stopped).collect()
+            };
+            let task = task.to_string();
+            executor.cleanup_after_timeout(&task, true).await;
+            assert_eq!(teardowns(&first), [false], "the second may still run");
+            runtime.lock().stuck = false;
+            executor.cleanup_orphan(&second, Some(&task)).await;
+            assert_eq!(teardowns(&first), [false, true]);
+            assert_eq!(runtime.lock().task, None);
+            assert!(teardowns(&second).is_empty(), "it has no network");
+            daemon.abort();
+        }
+
+        /// The container records, tasks and snapshots of a containerd.
         #[cfg(all(target_os = "linux", feature = "kata"))]
         mod containerd {
             use super::SharedRuntime;
@@ -816,35 +904,46 @@ mod tests {
                 [&[number << 3 | 2, length], value].concat()
             }
 
-            #[derive(Clone)]
-            pub(super) struct Containers(pub(super) SharedRuntime);
+            macro_rules! service {
+                ($service:ident, $name:literal) => {
+                    #[derive(Clone)]
+                    pub(super) struct $service(pub(super) SharedRuntime);
 
-            impl tonic::server::NamedService for Containers {
-                const NAME: &'static str = "containerd.services.containers.v1.Containers";
+                    impl tonic::server::NamedService for $service {
+                        const NAME: &'static str = $name;
+                    }
+
+                    impl Service<http::Request<Body>> for $service {
+                        type Response = http::Response<Body>;
+                        type Error = std::convert::Infallible;
+                        type Future = BoxFuture<Self::Response, Self::Error>;
+
+                        fn poll_ready(
+                            &mut self,
+                            _: &mut Context<'_>,
+                        ) -> Poll<Result<(), Self::Error>> {
+                            Poll::Ready(Ok(()))
+                        }
+
+                        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+                            let method = request.uri().path().rsplit_once("v1.");
+                            let call = Call {
+                                method: method.unwrap().1.to_owned(),
+                                runtime: self.0.clone(),
+                            };
+                            Box::pin(async move {
+                                Ok(tonic::server::Grpc::new(Encoded).unary(call, request).await)
+                            })
+                        }
+                    }
+                };
             }
-
-            impl Service<http::Request<Body>> for Containers {
-                type Response = http::Response<Body>;
-                type Error = std::convert::Infallible;
-                type Future = BoxFuture<Self::Response, Self::Error>;
-
-                fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-                    Poll::Ready(Ok(()))
-                }
-
-                fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-                    let call = Call {
-                        lists: request.uri().path().ends_with("/List"),
-                        runtime: self.0.clone(),
-                    };
-                    Box::pin(async move {
-                        Ok(tonic::server::Grpc::new(Encoded).unary(call, request).await)
-                    })
-                }
-            }
+            service!(Containers, "containerd.services.containers.v1.Containers");
+            service!(Tasks, "containerd.services.tasks.v1.Tasks");
+            service!(Snapshots, "containerd.services.snapshots.v1.Snapshots");
 
             struct Call {
-                lists: bool,
+                method: String,
                 runtime: SharedRuntime,
             }
 
@@ -852,18 +951,39 @@ mod tests {
                 type Response = Vec<u8>;
                 type Future = BoxFuture<Response<Vec<u8>>, Status>;
 
-                fn call(&mut self, _: Request<Vec<u8>>) -> Self::Future {
+                fn call(&mut self, request: Request<Vec<u8>>) -> Self::Future {
                     let mut runtime = self.runtime.lock();
-                    let answer = if !self.lists {
-                        runtime.remove().then(Vec::new)
-                    } else if runtime.silent() {
-                        None
-                    } else {
-                        Some(runtime.task.map_or_else(Vec::new, |task| {
+                    // Requests about tasks and records begin with the box's ID.
+                    let asked = |id: &String| {
+                        let id = field(1, id.as_bytes());
+                        request.get_ref().starts_with(&id)
+                    };
+                    let listed = runtime.task.is_some() && runtime.id.iter().all(asked);
+                    let answer = match self.method.as_str() {
+                        "Containers/List" if runtime.silent() => None,
+                        "Containers/List" => Some(runtime.task.map_or_else(Vec::new, |task| {
                             let value = field(2, task.to_string().as_bytes());
                             let label = [field(1, b"hot.dev/task-id"), value].concat();
                             field(1, &[field(1, b"left"), field(2, &label)].concat())
-                        }))
+                        })),
+                        "Snapshots/Remove" => {
+                            runtime.snapshot_removed = true;
+                            Some(Vec::new())
+                        }
+                        "Tasks/Delete" if runtime.hangs => {
+                            return Box::pin(std::future::pending());
+                        }
+                        _ if !listed => {
+                            let missing = Status::not_found("no such container");
+                            return Box::pin(std::future::ready(Err(missing)));
+                        }
+                        // It doesn't look whether the box still runs.
+                        "Containers/Delete" => {
+                            runtime.task = None;
+                            Some(Vec::new())
+                        }
+                        "Tasks/Kill" | "Tasks/Delete" => runtime.stop().then(Vec::new),
+                        method => unreachable!("{method}"),
                     };
                     let answer = answer
                         .map(Response::new)
