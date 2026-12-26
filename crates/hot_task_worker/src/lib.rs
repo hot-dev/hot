@@ -531,7 +531,7 @@ const DATA_VOLUME_CREATE_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// mid-way — e.g. after DeleteContainer but before RemoveSnapshot/CNI
 /// teardown — and a snapshot or netns that outlives its container record then
 /// holds its resources until the next worker startup, where only the
-/// snapshot and CNI sweeps (`remove_orphan_snapshots`, `cni::cleanup_stale`)
+/// snapshot and CNI sweeps (`KataExecutor::remove_unrecorded`)
 /// can find it, since container recovery enumerates Container records
 /// (`list_orphan_containers`). Size the envelope for the sum of the per-id sweeps
 /// (`MAX_SETUP_ATTEMPTS` container ids plus the final CNI teardown) rather
@@ -10402,12 +10402,12 @@ async fn adopt_orphaned_containers(
             cleanup_kata_orphans(executor, db, stream_publisher, task_queue).await;
         // Box snapshots whose container record is already gone (a teardown
         // that failed to remove the snapshot still deletes the record), now
-        // that the orphan VMs no longer hold their devices.
-        executor.remove_orphan_snapshots().await;
-        // Clean up any leftover CNI netns / iptables chains / nftables tables
-        // only AFTER orphan Kata VMs have been killed so surviving VMs never
-        // lose firewall protection while still alive.
-        cni::cleanup_stale().await;
+        // that the orphan VMs no longer hold their devices, and leftover CNI
+        // netns / iptables chains / nftables tables: only AFTER orphan Kata
+        // VMs have been killed, and not those of a box that still has its
+        // record, so surviving VMs never lose firewall protection while still
+        // alive.
+        executor.remove_unrecorded().await;
         return adoption;
     }
 

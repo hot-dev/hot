@@ -487,6 +487,11 @@ mod tests {
             stopped: bool,
             /// It can't stop the box.
             stuck: bool,
+            /// It says nothing when asked to remove the box's task.
+            #[cfg(all(target_os = "linux", feature = "kata"))]
+            hangs: bool,
+            /// The box's snapshot is removed (Kata).
+            snapshot_removed: bool,
             /// It removes the box, and then says nothing about its containers.
             silent_once_removed: bool,
         }
@@ -640,10 +645,13 @@ mod tests {
             assert!(held(&task).await, "the box still runs");
             again().await;
             assert!(held(&task).await, "the box still runs");
+            assert!(!runtime.lock().snapshot_removed, "the box still runs");
             runtime.lock().stuck = false;
             again().await;
             assert!(runtime.lock().stopped);
             assert!(!held(&task).await, "the box is gone");
+            let kata = !matches!(executor, executor::BoxExecutor::Docker(_));
+            assert_eq!(runtime.lock().snapshot_removed, kata);
 
             let task = cancelled_box(&db, env).await;
             *runtime.lock() = Runtime {
@@ -755,24 +763,55 @@ mod tests {
         }
 
         #[cfg(all(target_os = "linux", feature = "kata"))]
+        async fn containerd_at(runtime: SharedRuntime, listener: tokio::net::UnixListener) {
+            use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
+            tonic::transport::Server::builder()
+                .add_service(containerd::Containers(runtime.clone()))
+                .add_service(containerd::Tasks(runtime.clone()))
+                .add_service(containerd::Snapshots(runtime))
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        }
+
+        #[cfg(all(target_os = "linux", feature = "kata"))]
         #[tokio::test]
         async fn kata_quota_waits_for_the_box() {
-            use tonic::codegen::tokio_stream::wrappers::UnixListenerStream;
             let directory = SocketDirectory::new();
             let (socket, listener) = directory.listen();
             let runtime = SharedRuntime::default();
-            let daemon = tokio::spawn(
-                tonic::transport::Server::builder()
-                    .add_service(containerd::Containers(runtime.clone()))
-                    .add_service(containerd::Tasks(runtime.clone()))
-                    .serve_with_incoming(UnixListenerStream::new(listener)),
-            );
+            let daemon = tokio::spawn(containerd_at(runtime.clone(), listener));
             quota_waits_for_the_box(executor::BoxExecutor::kata_at(&socket).await, runtime).await;
             daemon.abort();
         }
 
-        /// The container records and tasks of a containerd. It has no other
-        /// service, so every other step of removing a box fails.
+        /// A box whose task isn't removed in time may still run, so it keeps
+        /// its record and what it uses until a later cleanup.
+        #[cfg(all(target_os = "linux", feature = "kata"))]
+        #[tokio::test]
+        async fn a_box_keeps_its_record_while_its_removal_hangs() {
+            let directory = SocketDirectory::new();
+            let (socket, listener) = directory.listen();
+            let runtime = SharedRuntime::default();
+            let daemon = tokio::spawn(containerd_at(runtime.clone(), listener));
+            let executor = executor::BoxExecutor::kata_at(&socket).await;
+            let task = Some(Uuid::now_v7());
+            *runtime.lock() = Runtime {
+                task,
+                hangs: true,
+                ..Default::default()
+            };
+            executor.cleanup_orphan("left").await;
+            assert_eq!(runtime.lock().task, task);
+            assert!(!runtime.lock().snapshot_removed);
+            runtime.lock().hangs = false;
+            executor.cleanup_orphan("left").await;
+            assert_eq!(runtime.lock().task, None);
+            assert!(runtime.lock().snapshot_removed);
+            daemon.abort();
+        }
+
+        /// The container records, tasks and snapshots of a containerd.
         #[cfg(all(target_os = "linux", feature = "kata"))]
         mod containerd {
             use super::SharedRuntime;
@@ -862,6 +901,7 @@ mod tests {
             }
             service!(Containers, "containerd.services.containers.v1.Containers");
             service!(Tasks, "containerd.services.tasks.v1.Tasks");
+            service!(Snapshots, "containerd.services.snapshots.v1.Snapshots");
 
             struct Call {
                 method: String,
@@ -882,6 +922,13 @@ mod tests {
                             let label = [field(1, b"hot.dev/task-id"), value].concat();
                             field(1, &[field(1, b"left"), field(2, &label)].concat())
                         })),
+                        "Snapshots/Remove" => {
+                            runtime.snapshot_removed = true;
+                            Some(Vec::new())
+                        }
+                        "Tasks/Delete" if runtime.hangs => {
+                            return Box::pin(std::future::pending());
+                        }
                         _ if !listed => {
                             let missing = Status::not_found("no such container");
                             return Box::pin(std::future::ready(Err(missing)));

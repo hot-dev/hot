@@ -963,16 +963,16 @@ impl BoxExecutor {
         }
     }
 
-    /// Remove box snapshots left without a container record by a previous
-    /// worker (see `KataExecutor::remove_orphan_snapshots`). Call at startup
-    /// after the orphan containers are cleaned and before admitting tasks.
-    /// No-op for Docker.
+    /// Remove the box snapshots and network state left without a container
+    /// record by a previous worker (see `KataExecutor::remove_unrecorded`).
+    /// Call at startup after the orphan containers are cleaned and before
+    /// admitting tasks. No-op for Docker.
     #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
-    pub async fn remove_orphan_snapshots(&self) {
+    pub async fn remove_unrecorded(&self) {
         match self {
             Self::Docker(_) => {}
             #[cfg(all(target_os = "linux", feature = "kata"))]
-            Self::Kata(e) => e.remove_orphan_snapshots().await,
+            Self::Kata(e) => e.remove_unrecorded().await,
         }
     }
 
@@ -2059,6 +2059,15 @@ pub(crate) fn retry_container_id(base: &str, attempt: u32) -> String {
     format!("{}r{:x}", &base[..base.len() - 2], attempt)
 }
 
+/// Whether two container IDs are of attempts to set up the same box (see
+/// [`retry_container_id`]).
+#[cfg(feature = "kata")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn same_box(a: &str, b: &str) -> bool {
+    let shared = |id: &str| id.len().checked_sub(2);
+    a.len() == b.len() && shared(a).is_some_and(|end| a.as_bytes()[..end] == b.as_bytes()[..end])
+}
+
 /// Whether `key` has the shape of a box container id: a
 /// [`container_id_for_trace`] base (24 lowercase hex chars) or one of its
 /// [`retry_container_id`] variants (22 hex chars, `r`, one hex digit).
@@ -2134,10 +2143,12 @@ const KATA_CLEANUP_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// leaves the record for startup recovery (`list_orphan_containers`) to
 /// retry the whole teardown. The record also stays unless the task's record
 /// is gone: containerd deletes a container's record even while its VM runs,
-/// and then can't find the VM to stop it, so a box without a record has
-/// stopped. No other step that fails or times out keeps the record; startup
-/// sweeps find those leftovers on their own: `remove_orphan_snapshots` for box
-/// snapshots, `cni::cleanup_stale` for network state. The task kill/delete
+/// and then can't find the VM to stop it. The task's record goes once Kata has
+/// taken the request to stop the VM, which it completes on its own, so a box
+/// without a container record counts as stopped. Until then the box also keeps
+/// its snapshot, and its firewall rules if it can't be taken off the network.
+/// No other step that fails or times out keeps the record; the startup sweep
+/// `remove_unrecorded` finds those leftovers on its own. The task kill/delete
 /// steps come first because the snapshot device stays busy while the task
 /// holds it.
 #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
@@ -2265,6 +2276,9 @@ mod kata {
     const KATA_IO_DIR: &str = "/tmp/hot-box-io";
     const KATA_VC_DIR: &str = "/run/vc/firecracker";
     const DEVMAPPER_MIN_FREE_RESERVE_MB: u64 = 2_048;
+
+    /// Ceiling on listing what an earlier worker left in containerd.
+    const ORPHAN_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// Run one best-effort cleanup step under `KATA_CLEANUP_STEP_TIMEOUT`.
     ///
@@ -2723,30 +2737,39 @@ finally:
             Ok(out)
         }
 
-        /// Remove box snapshots that no Container record references
-        /// (`is_orphan_box_snapshot`). Runs at worker startup after
-        /// `cleanup_orphan` has reaped every container left by a previous
-        /// worker and before any task is admitted, so no box can be between
-        /// preparing its snapshot and creating its record. Best-effort: a
-        /// listing failure skips the sweep, and each removal is bounded by
+        /// Remove the box snapshots and the network state that no Container
+        /// record references. Runs at worker startup after `cleanup_orphan`
+        /// has reaped every container left by a previous worker and before any
+        /// task is admitted, so no box can be between preparing its snapshot
+        /// and creating its record. Best-effort: a listing failure skips the
+        /// sweep, and each removal of a snapshot is bounded by
         /// `KATA_CLEANUP_STEP_TIMEOUT`.
-        pub async fn remove_orphan_snapshots(&self) {
-            const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-            let records: std::collections::HashSet<String> =
-                match tokio::time::timeout(LIST_TIMEOUT, self.list_orphan_containers()).await {
-                    Ok(Ok(containers)) => containers.into_iter().map(|(id, _)| id).collect(),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "kata.orphans.snapshots.list_containers_failed");
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::warn!("kata.orphans.snapshots.list_containers_timeout");
-                        return;
-                    }
-                };
+        pub async fn remove_unrecorded(&self) {
+            let records: std::collections::HashSet<String> = match tokio::time::timeout(
+                ORPHAN_LIST_TIMEOUT,
+                self.list_orphan_containers(),
+            )
+            .await
+            {
+                Ok(Ok(containers)) => containers.into_iter().map(|(id, _)| id).collect(),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "kata.orphans.unrecorded.list_containers_failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("kata.orphans.unrecorded.list_containers_timeout");
+                    return;
+                }
+            };
+            self.remove_orphan_snapshots(&records).await;
+            crate::cni::cleanup_stale(&records).await;
+        }
 
+        /// The part of `remove_unrecorded` for snapshots
+        /// (`is_orphan_box_snapshot`).
+        async fn remove_orphan_snapshots(&self, records: &std::collections::HashSet<String>) {
             let mut snapshots = SnapshotsClient::new(self.channel.clone());
-            let listed = tokio::time::timeout(LIST_TIMEOUT, async {
+            let listed = tokio::time::timeout(ORPHAN_LIST_TIMEOUT, async {
                 let req = with_namespace!(
                     snapshots::ListSnapshotsRequest {
                         snapshotter: SNAPSHOTTER.to_string(),
@@ -2827,9 +2850,14 @@ finally:
         /// remaining steps. Steps run in `KATA_CLEANUP_STEP_ORDER`: the
         /// snapshot and CNI network are reclaimed before the container
         /// record, so a sweep cut short is retried from the record at the
-        /// next worker startup, and the startup snapshot and CNI sweeps
-        /// catch what a failed step left behind.
+        /// next worker startup, and `remove_unrecorded` then catches what a
+        /// failed step left behind.
         pub async fn cleanup_orphan(&self, container_id: &str) {
+            self.cleanup_by_id(container_id, Some(container_id)).await;
+        }
+
+        /// [`Self::cleanup`] of a box that only its ID is known of.
+        async fn cleanup_by_id(&self, container_id: &str, cni_id: Option<&str>) -> bool {
             let stdout_fifo = format!("{}/{}-stdout.fifo", KATA_IO_DIR, container_id);
             let stderr_fifo = format!("{}/{}-stderr.fifo", KATA_IO_DIR, container_id);
             self.cleanup(
@@ -2838,9 +2866,9 @@ finally:
                 &mut SnapshotsClient::new(self.channel.clone()),
                 container_id,
                 Some((&stdout_fifo, &stderr_fifo)),
-                Some(container_id),
+                cni_id,
             )
-            .await;
+            .await
         }
 
         /// Best-effort cleanup after the caller's wall-clock timeout
@@ -2864,20 +2892,20 @@ finally:
         /// removal, CNI teardown) have been attempted for every id.
         pub async fn cleanup_after_timeout(&self, trace_id: &str, needs_network: bool) {
             let base = container_id_for_trace(Some(trace_id));
+            let mut stopped = true;
             for attempt in 1..=MAX_SETUP_ATTEMPTS {
                 let cid = if attempt == 1 {
                     base.clone()
                 } else {
                     retry_container_id(&base, attempt)
                 };
-                self.cleanup_orphan(&cid).await;
+                stopped &= self.cleanup_by_id(&cid, None).await;
             }
             if needs_network {
-                // The network sandbox is keyed by the base id; sweep it once
-                // more in case the in-flight attempt had set up CNI but not
-                // yet created the container.
+                // Every attempt uses the network of the base id, which may
+                // also be there without a container.
                 let [_, _, _, cni, _, _] = KATA_CLEANUP_STEP_ORDER;
-                bounded_cleanup_step(&base, cni, crate::cni::teardown(&base)).await;
+                bounded_cleanup_step(&base, cni, crate::cni::teardown(&base, stopped)).await;
             }
         }
 
@@ -3133,7 +3161,7 @@ finally:
                             let is_transient = msg.contains("no such file or directory")
                                 || msg.contains("not found");
 
-                            self.cleanup(
+                            let cleaned = self.cleanup(
                                 &mut tasks,
                                 &mut containers,
                                 &mut snapshots,
@@ -3144,8 +3172,8 @@ finally:
                                 } else {
                                     None
                                 },
-                            )
-                            .await;
+                            );
+                            let stopped = cleaned.await;
                             // Kata's Go runtime, on older host images, keeps a
                             // sandbox in /run/vc, which the worker has bound.
                             for dir in &[
@@ -3178,7 +3206,9 @@ finally:
                                 netns_path = None;
                             }
 
-                            if is_transient && attempt < MAX_SETUP_ATTEMPTS {
+                            // Another attempt would take over the network of
+                            // one that may still run.
+                            if is_transient && stopped && attempt < MAX_SETUP_ATTEMPTS {
                                 // Recreate the CNI netns only when another attempt
                                 // will actually run — never on a terminal error or
                                 // final attempt.
@@ -4207,6 +4237,8 @@ finally:
         }
 
         /// One sweep over what a box holds, in `KATA_CLEANUP_STEP_ORDER`.
+        /// Returns whether the box counts as stopped. If it doesn't, all that
+        /// it may still use stays, but for its network.
         async fn cleanup(
             &self,
             tasks: &mut TasksClient<Channel>,
@@ -4215,7 +4247,7 @@ finally:
             container_id: &str,
             io_fifos: Option<(&str, &str)>,
             cni_id: Option<&str>,
-        ) {
+        ) -> bool {
             let [
                 kill,
                 task_record,
@@ -4243,38 +4275,43 @@ finally:
             })
             .await;
 
-            bounded_cleanup_step(container_id, snapshot, async {
-                let snap_req = with_namespace!(
-                    RemoveSnapshotRequest {
-                        snapshotter: SNAPSHOTTER.to_string(),
-                        key: container_id.to_string(),
-                    },
-                    NAMESPACE
-                );
-                log_cleanup_outcome(container_id, snapshot, snapshots.remove(snap_req).await);
-            })
-            .await;
-
-            if let Some(cni_id) = cni_id {
-                bounded_cleanup_step(container_id, cni, crate::cni::teardown(cni_id)).await;
-            }
-
             if stopped {
-                bounded_cleanup_step(container_id, container_record, async {
-                    let container_req = with_namespace!(
-                        DeleteContainerRequest {
-                            id: container_id.to_string(),
+                bounded_cleanup_step(container_id, snapshot, async {
+                    let snap_req = with_namespace!(
+                        RemoveSnapshotRequest {
+                            snapshotter: SNAPSHOTTER.to_string(),
+                            key: container_id.to_string(),
                         },
                         NAMESPACE
                     );
-                    log_cleanup_outcome(
-                        container_id,
-                        container_record,
-                        containers.delete(container_req).await,
-                    );
+                    log_cleanup_outcome(container_id, snapshot, snapshots.remove(snap_req).await);
                 })
                 .await;
             }
+
+            if let Some(cni_id) = cni_id {
+                let teardown = crate::cni::teardown(cni_id, stopped);
+                bounded_cleanup_step(container_id, cni, teardown).await;
+            }
+
+            if !stopped {
+                return false;
+            }
+
+            bounded_cleanup_step(container_id, container_record, async {
+                let container_req = with_namespace!(
+                    DeleteContainerRequest {
+                        id: container_id.to_string(),
+                    },
+                    NAMESPACE
+                );
+                log_cleanup_outcome(
+                    container_id,
+                    container_record,
+                    containers.delete(container_req).await,
+                );
+            })
+            .await;
 
             if let Some((stdout_fifo, stderr_fifo)) = io_fifos {
                 bounded_cleanup_step(container_id, io_fifos_step, async {
@@ -4283,6 +4320,7 @@ finally:
                 })
                 .await;
             }
+            true
         }
 
         async fn create_io_fifos(&self, container_id: &str) -> ExecutorResult<(String, String)> {
