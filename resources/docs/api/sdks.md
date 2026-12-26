@@ -645,7 +645,8 @@ All five SDKs follow the same conventions:
   snapshots for tasks associated with that stream.
 - **Retried handlers.** A `run:fail` with status `pending_retry` is not final.
   The run-result helpers follow the retry run, which gets a new `event_id` and
-  links back through `origin_run_id`.
+  links back through `origin_run_id`. A `run:cancel` that follows it is final:
+  the run was cancelled while it waited for its retry.
 - **Chunks.** `onChunk` / `on_chunk` receives `stream:data` in order,
   including chunks that arrive before `run:start`.
 - **Durable run waiting.** `runs.wait` (or the language-equivalent method)
