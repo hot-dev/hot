@@ -79,6 +79,30 @@ impl CancelRequest {
             .collect())
     }
 
+    /// Why somebody asked for a run, or for the runs of its event, to stop, if
+    /// anybody did.
+    pub async fn reason_for(
+        db: &DatabasePool,
+        run_id: &Uuid,
+        event_id: Option<&Uuid>,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let query = "SELECT reason FROM cancel_request WHERE target_id IN ($1, $2)
+                     ORDER BY created_at LIMIT 1";
+        macro_rules! reason {
+            ($pool:expr) => {
+                sqlx::query_scalar(query)
+                    .bind(run_id)
+                    .bind(event_id)
+                    .fetch_optional($pool)
+                    .await
+            };
+        }
+        match db {
+            DatabasePool::Postgres(pool) => reason!(pool),
+            DatabasePool::Sqlite(pool) => reason!(pool),
+        }
+    }
+
     /// Delete requests no worker needs any more.
     pub async fn cleanup(db: &DatabasePool) -> Result<u64, sqlx::Error> {
         let before = Utc::now() - KEPT;

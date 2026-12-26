@@ -2560,9 +2560,9 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 retry_config.backoff
             );
 
-            match pool {
+            let updated = match pool {
                 DatabasePool::Postgres(pg_pool) => {
-                    let result = sqlx::query(
+                    sqlx::query(
                         "UPDATE hot.run SET stop_time = $1, status_id = $2, result = $3::jsonb, retry_attempt = $4, next_retry_at = $5 WHERE run_id = $6 AND status_id = $7"
                     )
                     .bind(event_time)
@@ -2573,18 +2573,11 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .bind(run_id)
                     .bind(1i16) // running
                     .execute(pg_pool)
-                    .await?;
-                    if result.rows_affected() == 0 {
-                        tracing::debug!(
-                            run_id = %run_id,
-                            "Skipped retry scheduling for run that is no longer running"
-                        );
-                    } else {
-                        Self::record_run_finished(pool, run_id).await?;
-                    }
+                    .await?
+                    .rows_affected()
                 }
                 DatabasePool::Sqlite(sqlite_pool) => {
-                    let result = sqlx::query(
+                    sqlx::query(
                         "UPDATE run SET stop_time = ?, status_id = ?, result = ?, retry_attempt = ?, next_retry_at = ? WHERE run_id = ? AND status_id = ?",
                     )
                     .bind(event_time)
@@ -2595,16 +2588,24 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .bind(run_id)
                     .bind(1i16) // running
                     .execute(sqlite_pool)
-                    .await?;
-                    if result.rows_affected() == 0 {
-                        tracing::debug!(
-                            run_id = %run_id,
-                            "Skipped retry scheduling for run that is no longer running"
-                        );
-                    } else {
-                        Self::record_run_finished(pool, run_id).await?;
-                    }
+                    .await?
+                    .rows_affected()
                 }
+            };
+            if updated == 0 {
+                tracing::debug!(
+                    run_id = %run_id,
+                    "Skipped retry scheduling for run that is no longer running"
+                );
+                return Ok(());
+            }
+            Self::record_run_finished(pool, run_id).await?;
+            // The failure is recorded either way; the scheduler looks again
+            // before it queues the retry.
+            if let Err(error) =
+                crate::db::Run::cancel_requested_retry(pool, &run_id, event_id.as_ref()).await
+            {
+                tracing::warn!(%run_id, %error, "Could not check whether a failed run was to be cancelled");
             }
         } else {
             // No retries or exhausted - mark as failed and publish alert
@@ -3427,6 +3428,155 @@ mod tests {
         assert_eq!(fail_at_attempt(0).await, (pending_retry, 1));
         assert_eq!(fail_at_attempt(1).await, (pending_retry, 2));
         assert_eq!(fail_at_attempt(2).await, (failed, 2));
+    }
+
+    /// A run that fails before its worker sees the request to cancel it, or to
+    /// cancel the runs of its event, isn't tried again. One that has no retry
+    /// left has just failed.
+    async fn a_cancel_requested_before_a_failure_stops_the_retry(
+        db: DatabasePool,
+        data: crate::db::TestData,
+    ) {
+        use crate::db::run::{Run, RunStatus, RunType};
+        use crate::db::{CancelRequest, Event};
+        crate::db::Schedule::insert_dynamic_schedule(
+            &db,
+            &Uuid::now_v7(),
+            &data.build_id,
+            &crate::db::ScheduleType::Cron("0 * * * * *".to_string()),
+            crate::db::SchedulePolicy::self_hosted_default(),
+            "::app::jobs",
+            "nightly",
+            Some(&serde_json::json!({"retry": {"attempts": 2, "delay": 5000}})),
+            None,
+        )
+        .await
+        .unwrap();
+        let writer = DatabaseWriter::new(Arc::new(RwLock::new(Some(db.clone()))));
+        // A run's start tells the writer whose run it is.
+        let scope = DatabaseScope::Environment {
+            org_id: data.org_id,
+            env_id: data.env_id,
+        };
+        let fail = async |attempt: i16, cancel: &[&str]| {
+            let (run_id, event_id) = (Uuid::now_v7(), Uuid::now_v7());
+            Event::insert_event(
+                &db,
+                &event_id,
+                &data.env_id,
+                &data.stream_id,
+                "hot:schedule",
+                &serde_json::json!({"fn": "::app::jobs/nightly", "args": []}),
+                chrono::Utc::now(),
+                &data.user_id,
+                None,
+            )
+            .await
+            .unwrap();
+            Run::insert_run(
+                &db,
+                &run_id,
+                &data.env_id,
+                &data.stream_id,
+                Some(&data.build_id),
+                RunType::Schedule.as_id(),
+                None,
+                &data.user_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let sql = "UPDATE run SET event_id = $1, retry_attempt = $2 WHERE run_id = $3";
+            macro_rules! update {
+                ($pool:expr) => {
+                    sqlx::query(sql)
+                        .bind(event_id)
+                        .bind(attempt)
+                        .bind(run_id)
+                        .execute($pool)
+                        .await
+                        .map(|_| ())
+                };
+            }
+            match &db {
+                DatabasePool::Postgres(pool) => update!(pool),
+                DatabasePool::Sqlite(pool) => update!(pool),
+            }
+            .unwrap();
+            for target in cancel {
+                let target_id = if *target == "run" { run_id } else { event_id };
+                CancelRequest::create(&db, &data.env_id, &target_id, target)
+                    .await
+                    .unwrap();
+            }
+            let failure = DatabaseWrite::RunFail {
+                run_id,
+                event_time: chrono::Utc::now(),
+                failure: Val::from("failed"),
+            };
+            crate::db::with_database_scope(scope.clone(), async { writer.write(failure) }).await;
+            writer.flush_run(run_id).await.unwrap();
+            let run = Run::get_run(&db, &run_id).await.unwrap();
+            let reason = run.result.unwrap()["$val"]["msg"]
+                .as_str()
+                .map(String::from);
+            (run.status, run.next_retry_at.is_some(), reason)
+        };
+        let ends_as = |status: RunStatus, retries: bool, reason: Option<&str>| {
+            (
+                status.as_str().to_string(),
+                retries,
+                reason.map(String::from),
+            )
+        };
+
+        let waiting = ends_as(RunStatus::PendingRetry, true, None);
+        assert_eq!(fail(0, &[]).await, waiting);
+        for target in ["run", "event"] {
+            let cancelled = ends_as(RunStatus::Cancelled, false, Some(target));
+            assert_eq!(fail(0, &[target]).await, cancelled);
+            assert_eq!(fail(1, &[target]).await, cancelled, "a retry fails");
+        }
+        let failed = ends_as(RunStatus::Failed, false, None);
+        assert_eq!(fail(2, &["run"]).await, failed, "no retry is left");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_requested_before_a_failure_stops_the_retry_on_sqlite() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        a_cancel_requested_before_a_failure_stops_the_retry(db, data).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_requested_before_a_failure_stops_the_retry_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&uri).await.unwrap();
+        let name = format!("review_cancel_{}", Uuid::new_v4().simple());
+        let run_as_admin = async |sql: String| {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&admin)
+                .await
+                .unwrap()
+        };
+        run_as_admin(format!("CREATE DATABASE {name}")).await;
+        let mut url = url::Url::parse(&uri).unwrap();
+        url.set_path(&name);
+        let conf =
+            crate::val!({"uri": url.to_string(), "schema": "hot", "rls": {"enforce": false}});
+        crate::db::run_migrations(&conf).await.unwrap();
+        let db = crate::db::create_db_pool(&conf).await.unwrap();
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let env_db = db.with_scope(DatabaseScope::Environment {
+            org_id: data.org_id,
+            env_id: data.env_id,
+        });
+        a_cancel_requested_before_a_failure_stops_the_retry(env_db, data).await;
+        run_as_admin(format!("DROP DATABASE {name} WITH (FORCE)")).await;
     }
 
     #[tokio::test]

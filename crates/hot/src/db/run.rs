@@ -4463,6 +4463,22 @@ impl Run {
         Ok(true)
     }
 
+    /// [`Run::cancel_pending_retry`] if somebody asked for the run, or for the
+    /// runs of its event, to be cancelled. Its worker looks for such requests
+    /// about once a second, so a run can fail before the worker sees one.
+    /// Returns whether somebody did.
+    pub async fn cancel_requested_retry(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        event_id: Option<&Uuid>,
+    ) -> Result<bool, RunError> {
+        let Some(reason) = crate::db::CancelRequest::reason_for(db, run_id, event_id).await? else {
+            return Ok(false);
+        };
+        Self::cancel_pending_retry(db, run_id, &reason).await?;
+        Ok(true)
+    }
+
     /// Mark a pending retry whose retry is queued as failed, settle the enqueue
     /// of the retry's event, and record the retry's run, if it is one, in
     /// `info.retry_run_id`. All at once, so the attempt names its retry from the
