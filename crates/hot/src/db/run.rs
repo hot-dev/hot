@@ -181,7 +181,7 @@ impl EarlierDelivery {
 }
 
 /// The result of a run cancelled for `reason`.
-fn cancellation(reason: &str) -> serde_json::Value {
+pub(crate) fn cancellation(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "$type": "::hot::run/Cancellation",
         "$val": {"msg": reason, "data": null}
@@ -4460,6 +4460,22 @@ impl Run {
             crate::db::DatabasePool::Postgres(pool) => cancel!(pool, "now()"),
             crate::db::DatabasePool::Sqlite(pool) => cancel!(pool, "$4", Utc::now()),
         }
+        Ok(true)
+    }
+
+    /// [`Run::cancel_pending_retry`] if somebody asked for the run, or for the
+    /// runs of its event, to be cancelled. Its worker looks for such requests
+    /// about once a second, so a run can fail before the worker sees one.
+    /// Returns whether somebody did.
+    pub async fn cancel_requested_retry(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+        event_id: Option<&Uuid>,
+    ) -> Result<bool, RunError> {
+        let Some(reason) = crate::db::CancelRequest::reason_for(db, run_id, event_id).await? else {
+            return Ok(false);
+        };
+        Self::cancel_pending_retry(db, run_id, &reason).await?;
         Ok(true)
     }
 
