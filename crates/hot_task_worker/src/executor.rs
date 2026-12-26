@@ -977,16 +977,21 @@ impl BoxExecutor {
     }
 
     /// Force-cleanup an orphan container previously returned by
-    /// `list_orphan_containers`. Best-effort; never returns an error.
+    /// `list_orphan_containers`, of the task `task_id` if that is known.
+    /// Best-effort; never returns an error.
     #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
-    pub async fn cleanup_orphan(&self, container_id: &str) {
+    pub async fn cleanup_orphan(
+        &self,
+        container_id: &str,
+        #[allow(unused_variables)] task_id: Option<&str>,
+    ) {
         match self {
             Self::Docker(e) => {
                 e.kill_and_remove(container_id).await;
             }
             #[cfg(all(target_os = "linux", feature = "kata"))]
             Self::Kata(e) => {
-                e.cleanup_orphan(container_id).await;
+                e.cleanup_orphan(container_id, task_id).await;
             }
         }
     }
@@ -2068,6 +2073,19 @@ pub(crate) fn same_box(a: &str, b: &str) -> bool {
     a.len() == b.len() && shared(a).is_some_and(|end| a.as_bytes()[..end] == b.as_bytes()[..end])
 }
 
+/// The ID a box's network goes by. That is the ID of the first attempt to set
+/// up the box, which a later attempt's own ID doesn't tell, but its task does.
+#[cfg(feature = "kata")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn network_id(container_id: &str, task_id: Option<&str>) -> String {
+    let first = container_id_for_trace(task_id);
+    if same_box(&first, container_id) {
+        first
+    } else {
+        container_id.to_string()
+    }
+}
+
 /// Whether `key` has the shape of a box container id: a
 /// [`container_id_for_trace`] base (24 lowercase hex chars) or one of its
 /// [`retry_container_id`] variants (22 hex chars, `r`, one hex digit).
@@ -2151,6 +2169,10 @@ const KATA_CLEANUP_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// `remove_unrecorded` finds those leftovers on its own. The task kill/delete
 /// steps come first because the snapshot device stays busy while the task
 /// holds it.
+///
+/// Nothing waits for the box to exit between the two: containerd and Kata
+/// delete the task of a box that still runs. Only containerd's Go client
+/// library, which isn't used here, refuses to.
 #[cfg_attr(not(all(target_os = "linux", feature = "kata")), allow(dead_code))]
 const KATA_CLEANUP_STEP_ORDER: [&str; 6] = [
     "task-kill",
@@ -2852,8 +2874,9 @@ finally:
         /// record, so a sweep cut short is retried from the record at the
         /// next worker startup, and `remove_unrecorded` then catches what a
         /// failed step left behind.
-        pub async fn cleanup_orphan(&self, container_id: &str) {
-            self.cleanup_by_id(container_id, Some(container_id)).await;
+        pub async fn cleanup_orphan(&self, container_id: &str, task_id: Option<&str>) {
+            let network = network_id(container_id, task_id);
+            self.cleanup_by_id(container_id, Some(&network)).await;
         }
 
         /// [`Self::cleanup`] of a box that only its ID is known of.
@@ -2892,20 +2915,25 @@ finally:
         /// removal, CNI teardown) have been attempted for every id.
         pub async fn cleanup_after_timeout(&self, trace_id: &str, needs_network: bool) {
             let base = container_id_for_trace(Some(trace_id));
+            self.cleanup_attempts(&base, needs_network).await;
+        }
+
+        /// Clean up after every attempt to set up the box `base`. They share
+        /// one network, which goes last: any of them may still run.
+        async fn cleanup_attempts(&self, base: &str, needs_network: bool) {
             let mut stopped = true;
             for attempt in 1..=MAX_SETUP_ATTEMPTS {
                 let cid = if attempt == 1 {
-                    base.clone()
+                    base.to_string()
                 } else {
-                    retry_container_id(&base, attempt)
+                    retry_container_id(base, attempt)
                 };
                 stopped &= self.cleanup_by_id(&cid, None).await;
             }
             if needs_network {
-                // Every attempt uses the network of the base id, which may
-                // also be there without a container.
+                // It may also be there without a container.
                 let [_, _, _, cni, _, _] = KATA_CLEANUP_STEP_ORDER;
-                bounded_cleanup_step(&base, cni, crate::cni::teardown(&base, stopped)).await;
+                bounded_cleanup_step(base, cni, crate::cni::teardown(base, stopped)).await;
             }
         }
 
@@ -3233,22 +3261,7 @@ finally:
             let (container_id, stdout_fifo, stderr_fifo) = match setup_result {
                 Ok(result) => result,
                 Err(e) => {
-                    for attempt in 1..=MAX_SETUP_ATTEMPTS {
-                        let cid = if attempt == 1 {
-                            container_id.clone()
-                        } else {
-                            retry_container_id(&container_id, attempt)
-                        };
-                        self.cleanup(
-                            &mut tasks,
-                            &mut containers,
-                            &mut snapshots,
-                            &cid,
-                            None,
-                            if attempt == 1 { cni_id } else { None },
-                        )
-                        .await;
-                    }
+                    self.cleanup_attempts(&container_id, needs_network).await;
                     return Err(e);
                 }
             };
@@ -5367,6 +5380,22 @@ mod kata_tests {
     #[test]
     fn test_box_snapshot_is_a_gc_root() {
         assert!(super::box_snapshot_labels().contains_key("containerd.io/gc.root"));
+    }
+
+    #[cfg(feature = "kata")]
+    #[test]
+    fn a_box_set_up_again_keeps_the_network_of_the_first_attempt() {
+        let task = uuid::Uuid::now_v7().to_string();
+        let first = super::container_id_for_trace(Some(&task));
+        let second = super::retry_container_id(&first, 2);
+        for id in [&first, &second] {
+            assert_eq!(super::network_id(id, Some(&task)), first);
+        }
+        // Without its task, or with another's, a box has only its own ID.
+        let other = uuid::Uuid::now_v7().to_string();
+        for task in [None, Some("not a task"), Some(other.as_str())] {
+            assert_eq!(super::network_id(&second, task), second);
+        }
     }
 
     #[test]

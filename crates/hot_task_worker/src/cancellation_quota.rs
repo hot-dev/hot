@@ -329,7 +329,7 @@ pub(super) async fn reap(
                 } else {
                     let _ = tokio::time::timeout(
                         CONTAINER_KILL_TIMEOUT,
-                        executor.cleanup_orphan(&container_id),
+                        executor.cleanup_orphan(&container_id, Some(&task.task_id.to_string())),
                     )
                     .await;
                     Some(state_after_removal(executor, &task.task_id, &container_id).await)
@@ -483,6 +483,9 @@ mod tests {
         struct Runtime {
             /// The box's task, while the runtime lists the box.
             task: Option<Uuid>,
+            /// The box's ID, if it isn't to stand for every box asked about.
+            #[cfg(all(target_os = "linux", feature = "kata"))]
+            id: Option<String>,
             /// The box no longer runs.
             stopped: bool,
             /// It can't stop the box.
@@ -801,13 +804,49 @@ mod tests {
                 hangs: true,
                 ..Default::default()
             };
-            executor.cleanup_orphan("left").await;
+            executor.cleanup_orphan("left", None).await;
             assert_eq!(runtime.lock().task, task);
             assert!(!runtime.lock().snapshot_removed);
             runtime.lock().hangs = false;
-            executor.cleanup_orphan("left").await;
+            executor.cleanup_orphan("left", None).await;
             assert_eq!(runtime.lock().task, None);
             assert!(runtime.lock().snapshot_removed);
+            daemon.abort();
+        }
+
+        /// The attempts to set up a box share the network of the first, so it
+        /// isn't given up while a later one may still run, though the first is
+        /// long gone. A later cleanup finds it by the box's task.
+        #[cfg(all(target_os = "linux", feature = "kata"))]
+        #[tokio::test]
+        async fn the_network_of_a_box_waits_for_every_attempt() {
+            let directory = SocketDirectory::new();
+            let (socket, listener) = directory.listen();
+            let runtime = SharedRuntime::default();
+            let daemon = tokio::spawn(containerd_at(runtime.clone(), listener));
+            let executor = executor::BoxExecutor::kata_at(&socket).await;
+            let task = Uuid::now_v7();
+            let first = executor::container_id_for_trace(Some(&task.to_string()));
+            let second = executor::retry_container_id(&first, 2);
+            *runtime.lock() = Runtime {
+                task: Some(task),
+                id: Some(second.clone()),
+                stuck: true,
+                ..Default::default()
+            };
+            let teardowns = |id: &str| -> Vec<bool> {
+                let teardowns = crate::cni::TEARDOWNS.lock();
+                let of_id = teardowns.iter().filter(|(of, _)| of == id);
+                of_id.map(|(_, stopped)| *stopped).collect()
+            };
+            let task = task.to_string();
+            executor.cleanup_after_timeout(&task, true).await;
+            assert_eq!(teardowns(&first), [false], "the second may still run");
+            runtime.lock().stuck = false;
+            executor.cleanup_orphan(&second, Some(&task)).await;
+            assert_eq!(teardowns(&first), [false, true]);
+            assert_eq!(runtime.lock().task, None);
+            assert!(teardowns(&second).is_empty(), "it has no network");
             daemon.abort();
         }
 
@@ -912,9 +951,14 @@ mod tests {
                 type Response = Vec<u8>;
                 type Future = BoxFuture<Response<Vec<u8>>, Status>;
 
-                fn call(&mut self, _: Request<Vec<u8>>) -> Self::Future {
+                fn call(&mut self, request: Request<Vec<u8>>) -> Self::Future {
                     let mut runtime = self.runtime.lock();
-                    let listed = runtime.task.is_some();
+                    // Requests about tasks and records begin with the box's ID.
+                    let asked = |id: &String| {
+                        let id = field(1, id.as_bytes());
+                        request.get_ref().starts_with(&id)
+                    };
+                    let listed = runtime.task.is_some() && runtime.id.iter().all(asked);
                     let answer = match self.method.as_str() {
                         "Containers/List" if runtime.silent() => None,
                         "Containers/List" => Some(runtime.task.map_or_else(Vec::new, |task| {

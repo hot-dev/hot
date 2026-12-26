@@ -10772,7 +10772,9 @@ async fn cleanup_kata_orphans(
         // Force-cleanup the runtime state regardless of the DB outcome — even
         // if the corresponding task can't be found in the DB, the containerd
         // record and snapshot must be reaped.
-        executor.cleanup_orphan(&container_id).await;
+        executor
+            .cleanup_orphan(&container_id, task_id_label.as_deref())
+            .await;
 
         let task_id = match task_id_label
             .as_deref()

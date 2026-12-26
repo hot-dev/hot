@@ -611,6 +611,11 @@ pub async fn setup(container_id: &str) -> Result<String, String> {
     Ok(ns_path)
 }
 
+/// The calls of [`teardown`], which a test can't see otherwise.
+#[cfg(test)]
+pub(crate) static TEARDOWNS: parking_lot::Mutex<Vec<(String, bool)>> =
+    parking_lot::Mutex::new(Vec::new());
+
 /// Run CNI DEL, remove the network namespace, and then remove firewall/L2
 /// rules. Destroying the netns/veth before dropping firewall rules ensures a
 /// still-exiting VM never has an unprotected window. Best-effort; errors are
@@ -622,13 +627,17 @@ pub async fn setup(container_id: &str) -> Result<String, String> {
 pub async fn teardown(container_id: &str, stopped: bool) {
     let ns_path = netns_path(container_id);
 
-    // Check if the netns file exists (via host namespace).
-    let netns_exists = matches!(
-        host_command("test", &["-e", &ns_path]).status().await,
+    #[cfg(test)]
+    TEARDOWNS.lock().push((container_id.to_string(), stopped));
+
+    // Whether the netns file is missing, in the host's namespace. A check that
+    // can't run doesn't say so, and `nsenter` fails with 1, as `test` does.
+    let missing = matches!(
+        host_command("test", &["!", "-e", &ns_path]).status().await,
         Ok(s) if s.success()
     );
 
-    if netns_exists {
+    if !missing {
         // CNI DEL — idempotent by spec.
         let bridge_bin = format!("{CNI_BIN_DIR}/bridge");
         let del_result = tokio::process::Command::new(NSENTER[0])
