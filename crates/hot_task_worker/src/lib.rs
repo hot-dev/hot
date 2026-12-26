@@ -10561,22 +10561,8 @@ async fn adopt_orphaned_container(
             "Task already terminal, removing orphaned container"
         );
         kill_and_remove_with_timeout(executor, container_id, Some(&task_id)).await;
-        if task.task_status_id == TaskStatus::Cancelled.as_id()
-            && let Ok(Ok(env)) =
-                tokio::time::timeout(DB_CALL_TIMEOUT, Env::get_env_uncached(db, &task.env_id)).await
-        {
-            let scoped = db.with_scope(DatabaseScope::Environment {
-                org_id: env.org_id,
-                env_id: task.env_id,
-            });
-            cancellation_quota::settle_owned_by(
-                &scoped,
-                &task_id,
-                task.worker_id.as_deref(),
-                cancellation_quota::Termination::Confirmed,
-                None,
-            )
-            .await;
+        if task.task_status_id == TaskStatus::Cancelled.as_id() {
+            cancellation_quota::settle_left_here(db, executor, &task, container_id).await;
             finish_adopted_task_run(db, &task).await;
         }
         return ContainerAdoption::Settled;
@@ -10802,23 +10788,8 @@ async fn cleanup_kata_orphans(
         };
 
         if task.task_status_id == TaskStatus::Cancelled.as_id() {
-            if let Ok(Ok(env)) =
-                tokio::time::timeout(DB_CALL_TIMEOUT, Env::get_env_uncached(db, &task.env_id)).await
-            {
-                let scoped = db.with_scope(DatabaseScope::Environment {
-                    org_id: env.org_id,
-                    env_id: task.env_id,
-                });
-                cancellation_quota::settle_owned_by(
-                    &scoped,
-                    &task_id,
-                    task.worker_id.as_deref(),
-                    cancellation_quota::Termination::Confirmed,
-                    None,
-                )
-                .await;
-                finish_adopted_task_run(db, &task).await;
-            }
+            cancellation_quota::settle_left_here(db, executor, &task, &container_id).await;
+            finish_adopted_task_run(db, &task).await;
             continue;
         }
 
@@ -15426,7 +15397,7 @@ mod tests {
         assert_eq!(billed(&task, Some(5), Some(35)), None);
     }
 
-    fn retry_test_queue(label: &str) -> ProcessingQueue<TaskRequest> {
+    pub(crate) fn retry_test_queue(label: &str) -> ProcessingQueue<TaskRequest> {
         ProcessingQueue::<TaskRequest>::new(
             QueueType::Memory,
             format!("{{hot:task}}-{label}-{}", Uuid::now_v7()),

@@ -48,3 +48,6 @@ libc = { workspace = true }
 [dev-dependencies]
 hot = { workspace = true, features = ["test-utils"] }
 sqlx = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bytes = { workspace = true }
