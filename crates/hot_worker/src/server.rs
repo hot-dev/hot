@@ -8588,18 +8588,7 @@ async fn execute_single_event_handler_inner(
         external_cancel.clone(),
     );
     let vm_wait_started = std::time::Instant::now();
-    let mask_worker_failure = |text: &str| {
-        let failure_mask = hot::lang::masking::RecordMask::new(
-            &_execution_context.secret_values,
-            &_execution_context.secret_value_hashes,
-        );
-        let masked = failure_mask.mask_text(text);
-        let mut end = masked.len().min(4096);
-        while !masked.is_char_boundary(end) {
-            end -= 1;
-        }
-        masked[..end].to_string()
-    };
+    let mask_worker_failure = |text: &str| mask_end_text(&_execution_context, text);
     let publish_worker_end_events = |masked_error: String, cancelled: bool| {
         if let Some(ref publisher) = stream_publisher {
             let run_type = if event_message.body.event.event_type == "hot:call" {
@@ -8658,23 +8647,13 @@ async fn execute_single_event_handler_inner(
                     },
                 )
             };
-            let publisher_clone = Arc::clone(publisher);
-            let start_pub = run_start_publisher.clone();
-            tokio::spawn(async move {
-                if let Some(start_pub) = start_pub {
-                    start_pub.wait_published().await;
-                }
-                let (stream_res, env_res) = tokio::join!(
-                    publisher_clone.publish(stream_event),
-                    publisher_clone.publish_env(env_event),
-                );
-                if let Err(e) = stream_res {
-                    tracing::warn!("Failed to publish the end of a stopped run: {}", e);
-                }
-                if let Err(e) = env_res {
-                    tracing::warn!("Failed to publish the end of a stopped run: {}", e);
-                }
-            });
+            tokio::spawn(publish_run_end(
+                Arc::clone(publisher),
+                run_start_publisher.clone(),
+                (!cancelled).then(|| (db.clone(), _execution_context.clone())),
+                stream_event,
+                env_event,
+            ));
         }
     };
     let mut panicked_or_aborted = false;
@@ -8973,18 +8952,7 @@ async fn execute_single_event_handler_inner(
         // A failure is recorded, and logged by what waits on it. A run's result
         // is left whole: this event delivers it to the webhook or MCP caller
         // waiting for it, and it may be what they asked for.
-        let failure_mask = hot::lang::masking::RecordMask::new(
-            &_execution_context.secret_values,
-            &_execution_context.secret_value_hashes,
-        );
-        let mask_failure = |text: String| {
-            let masked = failure_mask.mask_text(&text);
-            let mut end = masked.len().min(4096);
-            while !masked.is_char_boundary(end) {
-                end -= 1;
-            }
-            masked[..end].to_string()
-        };
+        let mask_failure = |text: String| mask_end_text(&_execution_context, &text);
 
         // Get run type as string for env event
         let run_type = if event_message.body.event.event_type == "hot:call" {
@@ -9068,30 +9036,131 @@ async fn execute_single_event_handler_inner(
             }
         };
 
-        // Spawn fire-and-forget task to publish both events (don't block execution),
-        // waiting for any in-flight asynchronous `run:start` publication first so
-        // terminal events never overtake `run:start` on stream or env channels.
-        let publisher_clone = Arc::clone(publisher);
-        let start_pub = run_start_publisher.clone();
-        tokio::spawn(async move {
-            if let Some(start_pub) = start_pub {
-                start_pub.wait_published().await;
-            }
-            let (stream_res, env_res) = tokio::join!(
-                publisher_clone.publish(stream_event),
-                publisher_clone.publish_env(env_event),
-            );
-            if let Err(e) = stream_res {
-                tracing::warn!("Failed to publish stream event: {}", e);
-            }
-            if let Err(e) = env_res {
-                tracing::warn!("Failed to publish env event: {}", e);
-            }
-        });
+        // Don't block execution on it.
+        tokio::spawn(publish_run_end(
+            Arc::clone(publisher),
+            run_start_publisher.clone(),
+            is_error_result.then(|| (db.clone(), _execution_context.clone())),
+            stream_event,
+            env_event,
+        ));
     }
 
     // The RunRegistration guard unregisters the run as this function returns.
     Ok(())
+}
+
+/// Text about how a run ended, as its followers may see it: masked, and at most
+/// 4 KB of it.
+fn mask_end_text(context: &ExecutionContext, text: &str) -> String {
+    let mask =
+        hot::lang::masking::RecordMask::new(&context.secret_values, &context.secret_value_hashes);
+    let masked = mask.mask_text(text);
+    let mut end = masked.len().min(4096);
+    while !masked.is_char_boundary(end) {
+        end -= 1;
+    }
+    masked[..end].to_string()
+}
+
+/// How long publishing a failure waits to learn whether it was recorded as one.
+const RECORDED_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Publish how a run ended to its stream and its environment, once its
+/// `run:start` is out, so neither hears of them in the wrong order.
+///
+/// A run that would be tried again can fail just before its worker sees the
+/// request to cancel it. It is recorded as cancelled, and published as that:
+/// `failed` is what it takes to look, given for a run that failed.
+async fn publish_run_end(
+    publisher: Arc<StreamPubSub>,
+    start: Option<Arc<RunStartPublisher>>,
+    failed: Option<(DatabasePool, ExecutionContext)>,
+    mut stream_event: StreamEvent,
+    mut env_event: EnvEvent,
+) {
+    if let Some(start) = start {
+        start.wait_published().await;
+    }
+    // A call is never tried again, and its caller waits for this.
+    if let Some((db, context)) = failed
+        && let EnvEvent::RunFail {
+            run_id, run_type, ..
+        } = &env_event
+        && run_type != "call"
+    {
+        let recorded = hot::db::Run::cancellation_reason(&db, run_id);
+        match tokio::time::timeout(RECORDED_END_TIMEOUT, recorded).await {
+            Ok(Ok(Some(reason))) => {
+                let reason = Some(mask_end_text(&context, &reason));
+                (stream_event, env_event) = as_cancelled(stream_event, env_event, reason);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                warn!(%run_id, "Could not check how a failed run was recorded: {error}");
+            }
+            Err(_) => warn!(%run_id, "Checking how a failed run was recorded timed out"),
+        }
+    }
+    let (stream_res, env_res) = tokio::join!(
+        publisher.publish(stream_event),
+        publisher.publish_env(env_event),
+    );
+    if let Err(e) = stream_res {
+        warn!("Failed to publish a run's end to its stream: {e}");
+    }
+    if let Err(e) = env_res {
+        warn!("Failed to publish a run's end to its environment: {e}");
+    }
+}
+
+/// The events of a run's failure as those of its cancellation.
+fn as_cancelled(
+    stream_event: StreamEvent,
+    env_event: EnvEvent,
+    reason: Option<String>,
+) -> (StreamEvent, EnvEvent) {
+    let stream_event = match stream_event {
+        StreamEvent::RunFail {
+            run_id,
+            env_id,
+            stream_id,
+            event_id,
+            ..
+        } => StreamEvent::RunCancel {
+            run_id,
+            env_id,
+            stream_id,
+            event_id,
+            reason: reason.clone(),
+        },
+        other => other,
+    };
+    let env_event = match env_event {
+        EnvEvent::RunFail {
+            run_id,
+            env_id,
+            stream_id,
+            event_id,
+            project_id,
+            fn_name,
+            run_type,
+            duration_ms,
+            ..
+        } => EnvEvent::RunCancel {
+            run_id,
+            env_id,
+            stream_id,
+            event_id,
+            project_id,
+            fn_name,
+            run_type,
+            duration_ms,
+            reason,
+        },
+        other => other,
+    };
+    (stream_event, env_event)
 }
 
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u64 = 60;
@@ -17712,6 +17781,153 @@ mod tests {
             }
         });
         format!("http://{address}")
+    }
+
+    /// A run that fails before its worker sees the request to cancel it is
+    /// recorded as cancelled if it would be tried again, and is published to its
+    /// stream and its environment as that. Nothing here polls for requests, so
+    /// the worker never sees one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failure_recorded_as_cancelled_is_published_as_cancelled() {
+        use hot::stream::{EnvSubscriberFactory, StreamNext, StreamSubscriberFactory};
+        let projects = ScheduledProjects::new().await;
+        let (db, data) = (&projects.db, &projects.test_data);
+        let source = r#"::jobs ns
+
+::http ::hot::http
+
+failing fn (event) { fail("no luck") }
+
+slow meta {timeout: 1}
+fn (event) { ::http/get(event.data.url).status }
+"#;
+        let build_id = projects.deploy(data.project_id, "jobs", source).await;
+        let build = Build::get_build(db, &build_id).await.unwrap();
+        for var in ["failing", "slow"] {
+            let event_type = format!("jobs:{var}");
+            let meta = serde_json::json!({
+                "on-event": event_type,
+                "retry": {"attempts": 1, "delay": 60_000},
+            });
+            EventHandler::insert_event_handler(
+                db,
+                &Uuid::now_v7(),
+                &build_id,
+                &event_type,
+                "::jobs",
+                var,
+                Some(&meta),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let url = format!("{}/3000", spawn_slow_http_server().await);
+        let emitter: Arc<dyn EngineEventEmitter> = Arc::new(
+            DatabaseEngineEventEmitter::new_with_pool_and_blob_store(db.clone(), None),
+        );
+        let pubsub = Arc::new(StreamPubSub::new(StreamPubSubType::Memory, None, false).unwrap());
+        let mut env_events = pubsub.subscribe_env(data.env_id).await.unwrap();
+
+        for (var, cancel, expected) in [
+            ("failing", true, ("run:cancel", "not needed any more")),
+            ("failing", false, ("run:fail", "no luck")),
+            ("slow", true, ("run:cancel", "not needed any more")),
+            ("slow", false, ("run:fail", "Run timed out after 1 second")),
+        ] {
+            let event_type = format!("jobs:{var}");
+            let message = projects.event(&event_type, val!({"url": url.clone()}), None);
+            let event = &message.body.event;
+            hot::db::Event::insert_event(
+                db,
+                &event.event_id,
+                &data.env_id,
+                &event.stream_id,
+                &event_type,
+                &serde_json::json!({"url": url}),
+                event.event_time,
+                &data.user_id,
+                None,
+            )
+            .await
+            .unwrap();
+            if cancel {
+                hot::db::CancelRequest::create(db, &data.env_id, &event.event_id, expected.1)
+                    .await
+                    .unwrap();
+            }
+            let mut stream_events = pubsub
+                .subscribe_in_env(data.env_id, event.stream_id)
+                .await
+                .unwrap();
+            let handler = EventHandler::get_event_handlers_by_build(db, &build_id, None, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|handler| handler.var == var)
+                .unwrap();
+            let run_id = Uuid::now_v7();
+            let coordinator = Arc::new(ShutdownCoordinator::new(1));
+            coordinator.register_run(run_id);
+            let _ = execute_single_event_handler(
+                db,
+                &build,
+                &data.env_id,
+                &val!({"worker": {"cancel-on-timeout": false}}),
+                &handler,
+                &message,
+                Some(Arc::clone(&emitter)),
+                None,
+                None,
+                Arc::clone(&projects.cache),
+                coordinator,
+                run_id,
+                Arc::clone(&projects.build_path_cache),
+                None,
+                Some(Arc::clone(&pubsub)),
+                Arc::clone(&projects.task_queue),
+                Arc::clone(&projects.execution_services),
+                Arc::new(Semaphore::new(4)),
+                None,
+            )
+            .await;
+
+            let wait = std::time::Duration::from_secs(10);
+            let published = tokio::time::timeout(wait, async {
+                let env_end = loop {
+                    match env_events.next().await.unwrap() {
+                        EnvEvent::RunCancel { reason, .. } => break ("run:cancel", reason),
+                        EnvEvent::RunFail { error, .. } => break ("run:fail", error),
+                        _ => {}
+                    }
+                };
+                let stream_end = loop {
+                    match stream_events.next().await {
+                        StreamNext::Event(StreamEvent::RunCancel { reason, .. }) => {
+                            break ("run:cancel", reason);
+                        }
+                        StreamNext::Event(StreamEvent::RunFail { error, .. }) => {
+                            break ("run:fail", error);
+                        }
+                        StreamNext::Event(_) => {}
+                        other => panic!("{other:?}"),
+                    }
+                };
+                [("environment", env_end), ("stream", stream_end)]
+            });
+            for (listener, (event, text)) in published.await.expect("the run's end is published") {
+                let text = text.unwrap_or_default();
+                assert!(
+                    event == expected.0 && text.contains(expected.1),
+                    "{var}, cancel {cancel}: the {listener} heard {event} {text:?}"
+                );
+            }
+        }
+        projects.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

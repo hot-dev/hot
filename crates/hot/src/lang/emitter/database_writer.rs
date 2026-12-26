@@ -3531,6 +3531,10 @@ mod tests {
             let reason = run.result.unwrap()["$val"]["msg"]
                 .as_str()
                 .map(String::from);
+            // What the worker looks up before it publishes the failure.
+            let recorded = Run::cancellation_reason(&db, &run_id).await.unwrap();
+            let cancelled = run.status == RunStatus::Cancelled.as_str();
+            assert_eq!(recorded, reason.clone().filter(|_| cancelled));
             (run.status, run.next_retry_at.is_some(), reason)
         };
         let ends_as = |status: RunStatus, retries: bool, reason: Option<&str>| {

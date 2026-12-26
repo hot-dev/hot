@@ -617,6 +617,31 @@ impl Run {
         version.ok_or(RunError::NotFound)
     }
 
+    /// Why the run was cancelled, if it was.
+    pub async fn cancellation_reason(
+        db: &crate::db::DatabasePool,
+        run_id: &Uuid,
+    ) -> Result<Option<String>, RunError> {
+        let query = "SELECT result FROM run WHERE run_id = $1 AND status_id = $2";
+        macro_rules! result {
+            ($pool:expr) => {
+                sqlx::query_scalar(query)
+                    .bind(run_id)
+                    .bind(RunStatus::Cancelled.as_id())
+                    .fetch_optional($pool)
+                    .await?
+            };
+        }
+        let result: Option<Option<serde_json::Value>> = match db {
+            crate::db::DatabasePool::Postgres(pool) => result!(pool),
+            crate::db::DatabasePool::Sqlite(pool) => result!(pool),
+        };
+        Ok(result.map(|result| {
+            let reason = result.as_ref().and_then(|r| r["$val"]["msg"].as_str());
+            reason.unwrap_or_default().to_string()
+        }))
+    }
+
     /// Get count of runs
     pub async fn get_count(db: &crate::db::DatabasePool) -> Result<i64, RunError> {
         match db {
