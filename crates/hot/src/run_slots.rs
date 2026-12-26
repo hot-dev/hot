@@ -73,6 +73,19 @@ impl RunSlots {
         }
     }
 
+    /// Wait until a run that hasn't started would get a slot at once, without
+    /// taking one. A worker claims an event only then: it leaves the events it
+    /// couldn't execute yet to workers that can. Cancel-safe.
+    pub async fn ready(&self) {
+        loop {
+            drop(self.acquire().await);
+            // With runs queued for it, the slot went straight to the next one.
+            if self.available() > 0 {
+                return;
+            }
+        }
+    }
+
     /// Slots free right now.
     pub fn available(&self) -> usize {
         self.pool.semaphore.available_permits()
@@ -254,6 +267,27 @@ mod tests {
         let slot = slots.acquire().await;
         assert_eq!(slots.available(), 0);
         drop(slot);
+        assert_eq!(slots.available(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slots_are_ready_only_when_no_run_is_queued_for_them() {
+        let slots = RunSlots::new(1);
+        slots.ready().await;
+        assert_eq!(slots.available(), 1, "readiness takes no slot");
+
+        let executing = slots.acquire().await;
+        let mut ready = std::pin::pin!(slots.ready());
+        let tick = Duration::from_millis(1);
+        assert!(tokio::time::timeout(tick, &mut ready).await.is_err());
+
+        // A run queued behind the claimer gets the slot first.
+        let mut queued = std::pin::pin!(slots.acquire());
+        assert!(tokio::time::timeout(tick, &mut queued).await.is_err());
+        drop(executing);
+        assert!(tokio::time::timeout(tick, &mut ready).await.is_err());
+        drop(queued.await);
+        ready.await;
         assert_eq!(slots.available(), 1);
     }
 

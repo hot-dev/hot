@@ -16,6 +16,15 @@ pub const DEFAULT_POSTGRES_RESERVED_CONNECTIONS: usize = 4;
 /// fleet-wide idle connection counts.
 pub const DEFAULT_POSTGRES_MIN_CONNECTIONS: u32 = 2;
 
+/// Runs a worker holds for each run it executes when `worker.vm-concurrency` is
+/// `auto`. A run that waits on a task or a remote service gives its execution
+/// slot up, and another held run can only take the slot if there is one.
+const AUTO_RUNS_PER_SLOT: usize = 8;
+
+/// The most runs `auto` holds. Each has a thread of Tokio's blocking pool (512
+/// by default), which DNS lookups and file I/O need too.
+const MAX_AUTO_HELD_RUNS: usize = 256;
+
 /// Process memory (MB) held back from the task-worker budget for the runtime
 /// itself before dividing the rest between code VMs and containers.
 const TASK_PROCESS_RESERVE_MB: u64 = 512;
@@ -23,7 +32,10 @@ const TASK_PROCESS_RESERVE_MB: u64 = 512;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivedConcurrency {
     pub requested: usize,
+    /// Runs held at once, whether they execute or wait.
     pub resolved: usize,
+    /// How many of them execute at once (see [`crate::run_slots`]).
+    pub slots: usize,
     pub cpu_limit: usize,
     pub memory_limit: Option<usize>,
     pub memory_limit_mb: Option<u64>,
@@ -44,54 +56,95 @@ pub struct DerivedContainerConcurrency {
     pub backend: String,
 }
 
+/// How many event runs a worker holds and executes.
+///
+/// `auto` executes `requested` runs at once, within the CPU count, and holds
+/// [`AUTO_RUNS_PER_SLOT`] for each. A number is how many runs to hold, of which
+/// one per CPU executes. A visible container memory limit bounds both.
 pub fn derive_worker_vm_concurrency(conf: &Val, requested: usize) -> DerivedConcurrency {
-    let requested = requested.max(1);
     let shared_process = conf.get_bool_or_default("worker.shared-process", false);
-    let cpu_limit = effective_cpu_parallelism(shared_process).max(1);
-    let memory_limit_mb = detected_memory_limit_mb();
+    resolve_worker_vm_concurrency(
+        conf,
+        requested,
+        effective_cpu_parallelism(shared_process),
+        detected_memory_limit_mb(),
+        total_memory_mb(),
+    )
+}
+
+fn resolve_worker_vm_concurrency(
+    conf: &Val,
+    requested: usize,
+    cpu_limit: usize,
+    container_memory_mb: Option<u64>,
+    total_memory_mb: Option<u64>,
+) -> DerivedConcurrency {
+    let shared_process = conf.get_bool_or_default("worker.shared-process", false);
+    let cpu_limit = cpu_limit.max(1);
     let vm_memory_mb = conf.get_int_or_default("worker.vm-memory-mb", 256).max(1) as u64;
     let reserved_memory_mb = conf
         .get_int_or_default("worker.reserved-memory-mb", 512)
         .max(0) as u64;
-    let memory_limit = memory_limit_mb.map(|limit| {
-        limit
-            .saturating_sub(reserved_memory_mb)
-            .checked_div(vm_memory_mb)
-            .unwrap_or(1)
-            .max(1) as usize
-    });
+    let runs_in = |memory_mb: u64| {
+        (memory_mb.saturating_sub(reserved_memory_mb) / vm_memory_mb).max(1) as usize
+    };
+    let container_limit = container_memory_mb.map(runs_in);
 
     if let Some(explicit) = configured_usize(conf, "worker.vm-concurrency") {
-        let mut resolved = explicit;
-        if let Some(memory_limit) = memory_limit {
-            resolved = resolved.min(memory_limit);
-        }
-
+        let resolved = container_limit.map_or(explicit, |limit| explicit.min(limit));
         return DerivedConcurrency {
             requested: explicit,
-            resolved: resolved.max(1),
+            resolved,
+            slots: cpu_limit.min(resolved),
             cpu_limit,
-            memory_limit,
-            memory_limit_mb,
+            memory_limit: container_limit,
+            memory_limit_mb: container_memory_mb,
             explicit: true,
             shared_process,
         };
     }
 
-    let mut resolved = requested.min(cpu_limit);
-    if let Some(memory_limit) = memory_limit {
-        resolved = resolved.min(memory_limit);
+    let requested = requested.max(1);
+    let mut slots = requested.min(cpu_limit);
+    if let Some(limit) = container_limit {
+        slots = slots.min(limit);
+    }
+    // Some platforms set the limit on a cgroup the container can't read, so
+    // the machine's memory also bounds what `auto` holds. It is a backstop,
+    // too generous where containers share a machine and too uncertain to lower
+    // the runs that execute, or a number somebody chose.
+    let memory_limit_mb = [container_memory_mb, total_memory_mb]
+        .into_iter()
+        .flatten()
+        .min();
+    let memory_limit = memory_limit_mb.map(runs_in);
+    let mut held = slots
+        .saturating_mul(AUTO_RUNS_PER_SLOT)
+        .min(MAX_AUTO_HELD_RUNS)
+        .min(auto_held_runs_per_pool(conf));
+    if let Some(limit) = memory_limit {
+        held = held.min(limit);
     }
 
     DerivedConcurrency {
         requested,
-        resolved: resolved.max(1),
+        resolved: held.max(slots),
+        slots,
         cpu_limit,
         memory_limit,
         memory_limit_mb,
         explicit: false,
         shared_process,
     }
+}
+
+/// The runs a database pool has a connection for, beside the reserved ones:
+/// the configured pool, or the largest one `auto` derives. Runs that each hold
+/// a connection and need another one can't then block each other.
+fn auto_held_runs_per_pool(conf: &Val) -> usize {
+    configured_pool_connections(conf)
+        .unwrap_or(DEFAULT_DB_MAX_CONNECTIONS)
+        .saturating_sub(reserved_pool_connections(conf))
 }
 
 pub fn derive_task_code_concurrency(conf: &Val, requested: usize) -> DerivedConcurrency {
@@ -120,6 +173,7 @@ pub fn derive_task_code_concurrency(conf: &Val, requested: usize) -> DerivedConc
         return DerivedConcurrency {
             requested: explicit,
             resolved: resolved.max(1),
+            slots: cpu_limit.min(resolved.max(1)),
             cpu_limit,
             memory_limit,
             memory_limit_mb,
@@ -136,6 +190,7 @@ pub fn derive_task_code_concurrency(conf: &Val, requested: usize) -> DerivedConc
     DerivedConcurrency {
         requested,
         resolved: resolved.max(1),
+        slots: resolved.max(1),
         cpu_limit,
         memory_limit,
         memory_limit_mb,
@@ -229,9 +284,7 @@ pub fn derive_postgres_pool_connections(conf: &Val) -> u32 {
         1
     };
 
-    if let Some(explicit) = configured_usize(conf, "db.max-connections")
-        .or_else(|| configured_usize(conf, "max-connections"))
-    {
+    if let Some(explicit) = configured_pool_connections(conf) {
         return explicit.max(explicit_floor).min(u32::MAX as usize) as u32;
     }
 
@@ -247,16 +300,28 @@ pub fn derive_postgres_pool_connections(conf: &Val) -> u32 {
     } else {
         0
     };
-    let reserved = configured_nonneg_u32(conf, "db.reserved-connections")
-        .or_else(|| configured_nonneg_u32(conf, "reserved-connections"))
-        .map(|n| (n as usize).max(1))
-        .unwrap_or(DEFAULT_POSTGRES_RESERVED_CONNECTIONS);
+    let reserved = reserved_pool_connections(conf);
     let capacity_budget = worker_budget.max(task_code_budget);
     let derived = capacity_budget
         .saturating_add(reserved)
         .clamp(10, DEFAULT_DB_MAX_CONNECTIONS);
 
     derived.min(u32::MAX as usize) as u32
+}
+
+/// The pool size somebody configured, from the full config or the resolved `db`
+/// section.
+fn configured_pool_connections(conf: &Val) -> Option<usize> {
+    configured_usize(conf, "db.max-connections")
+        .or_else(|| configured_usize(conf, "max-connections"))
+}
+
+/// Connections a pool keeps for work beside the runs.
+fn reserved_pool_connections(conf: &Val) -> usize {
+    configured_nonneg_u32(conf, "db.reserved-connections")
+        .or_else(|| configured_nonneg_u32(conf, "reserved-connections"))
+        .map(|n| (n as usize).max(1))
+        .unwrap_or(DEFAULT_POSTGRES_RESERVED_CONNECTIONS)
 }
 
 /// Derive the Postgres pool's `min_connections` setting, always clamped to
@@ -412,6 +477,22 @@ fn detected_memory_limit_mb() -> Option<u64> {
     Some((bytes / (1024 * 1024)).max(1))
 }
 
+/// The machine's memory, where the kernel reports it in `/proc/meminfo`.
+fn total_memory_mb() -> Option<u64> {
+    parse_mem_total_mb(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn parse_mem_total_mb(meminfo: &str) -> Option<u64> {
+    let kilobytes = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some((kilobytes / 1024).max(1))
+}
+
 fn cgroup_memory_limit_bytes() -> Option<u64> {
     for path in [
         "/sys/fs/cgroup/memory.max",
@@ -501,10 +582,80 @@ mod tests {
 
         let budget = derive_worker_vm_concurrency(&conf, 4);
 
-        assert!(budget.resolved >= 1);
-        assert!(budget.resolved <= 4);
+        assert!((1..=4).contains(&budget.slots));
+        assert!(budget.resolved >= budget.slots);
+        assert!(budget.resolved <= budget.slots * AUTO_RUNS_PER_SLOT);
         assert!(!budget.explicit);
         assert!(budget.shared_process);
+    }
+
+    #[test]
+    fn auto_holds_waiting_runs_beside_those_it_executes() {
+        let auto = val!({"worker": {"vm-concurrency": "auto"}});
+        let resolve = |requested, cpus, container_mb, total_mb| {
+            let budget =
+                resolve_worker_vm_concurrency(&auto, requested, cpus, container_mb, total_mb);
+            (budget.slots, budget.resolved)
+        };
+
+        // `worker.threads` and the CPU count still bound what executes.
+        assert_eq!(resolve(2, 8, None, None), (2, 16));
+        assert_eq!(resolve(4, 1, None, None), (1, 8));
+        // The pool `auto` derives has a connection for 46 runs.
+        assert_eq!(resolve(16, 16, None, None), (16, 46));
+
+        // Memory bounds the runs held: 512 MB reserved, 256 MB each.
+        assert_eq!(resolve(2, 2, Some(2_048), None), (2, 6));
+        assert_eq!(resolve(2, 2, Some(2_048), Some(65_536)), (2, 6));
+        assert_eq!(resolve(2, 2, None, Some(4_096)), (2, 14));
+        // A container limit also bounds what executes; the machine's total,
+        // a guess, does not.
+        assert_eq!(resolve(4, 4, Some(1_024), None), (2, 2));
+        assert_eq!(resolve(4, 4, None, Some(1_024)), (4, 4));
+    }
+
+    #[test]
+    fn auto_holds_no_more_runs_than_the_pool_has_connections_for() {
+        for (db, held) in [
+            (val!({"max-connections": 20i64}), 16),
+            (val!({"max-connections": 10i64}), 6),
+            (
+                val!({"max-connections": 10i64, "reserved-connections": 7i64}),
+                3,
+            ),
+            (val!({"max-connections": 3i64}), 2),
+            (val!({"max-connections": "auto"}), 16),
+        ] {
+            let conf = val!({"worker": {"vm-concurrency": "auto"}, "db": db});
+            let budget = resolve_worker_vm_concurrency(&conf, 2, 2, None, None);
+            assert_eq!(budget.resolved, held, "{conf:?}");
+        }
+        // The derived pool follows the runs held.
+        let conf = val!({"worker": {"threads": 1i64, "vm-concurrency": "auto"}});
+        let held = derive_worker_vm_concurrency(&conf, 1).resolved;
+        assert_eq!(
+            derive_postgres_pool_connections(&conf),
+            (held + DEFAULT_POSTGRES_RESERVED_CONNECTIONS).max(10) as u32
+        );
+    }
+
+    #[test]
+    fn a_configured_worker_concurrency_ignores_the_machines_memory() {
+        let conf = val!({"worker": {"vm-concurrency": 16i64}});
+        let budget = resolve_worker_vm_concurrency(&conf, 2, 2, None, Some(2_048));
+        assert_eq!((budget.slots, budget.resolved), (2, 16));
+        assert_eq!(budget.memory_limit, None);
+        // Only the container's own limit lowers it.
+        let budget = resolve_worker_vm_concurrency(&conf, 2, 2, Some(2_048), None);
+        assert_eq!((budget.slots, budget.resolved), (2, 6));
+    }
+
+    #[test]
+    fn the_machines_memory_is_read_from_meminfo() {
+        let meminfo = "MemTotal:        3943300 kB\nMemFree:          183204 kB\n";
+        assert_eq!(parse_mem_total_mb(meminfo), Some(3_850));
+        assert_eq!(parse_mem_total_mb("MemFree: 183204 kB\n"), None);
+        assert_eq!(parse_mem_total_mb("MemTotal: unknown\n"), None);
     }
 
     #[test]

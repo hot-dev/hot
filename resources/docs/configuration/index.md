@@ -251,13 +251,13 @@ is named from its key: `HOT_WORKER_RUN_TIMEOUT` sets `hot.worker.run-timeout`.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `hot.worker.threads` | Default worker thread count when `vm-concurrency` is `auto` | `2` |
+| `hot.worker.threads` | Runs executing at once when `vm-concurrency` is `auto`, up to the CPU count | `2` |
 | `hot.worker.run-timeout` | Seconds a run may take when its function sets no `timeout` | `300` |
 | `hot.worker.max-run-timeout` | Cap, in seconds, on a function's own `timeout`. At most 86400 | `3600` |
 | `hot.worker.cancel-on-timeout` | Ask a run to stop when it times out | `true` |
 | `hot.worker.shutdown-timeout` | Seconds to wait for runs at shutdown. `hot dev` uses 1 unless you set it | `60` |
-| `hot.worker.vm-concurrency` | Runs executing at once. `auto` caps `worker.threads` at the CPU count and memory budget; an explicit number overrides the CPU cap (for I/O-bound workloads) while still respecting the container memory limit below. For more than 46, also set `hot.db.max-connections` | `auto` |
-| `hot.worker.vm-memory-mb` | Memory counted for each run in that calculation | `256` |
+| `hot.worker.vm-concurrency` | Runs a worker holds at once, executing or waiting. A run that waits for a task or a remote service lets another one execute. `auto` holds 8 for each run in `worker.threads`, within the memory budget below and the connections of the PostgreSQL pool. A number holds that many, within the container memory limit, and executes one per CPU. For more than 46, also set `hot.db.max-connections` | `auto` |
+| `hot.worker.vm-memory-mb` | Memory counted for each run in that calculation. `auto` also counts against the machine's memory, for containers that can't see their own limit | `256` |
 | `hot.worker.reserved-memory-mb` | Memory held back from that calculation | `512` |
 | `hot.worker.shared-process` | Count half the CPUs for `auto`, for a worker that shares them with other services | `false` |
 | `hot.worker.max-blocking-executions` | Cap on executions that hold a thread. `-1` is twice the run concurrency | `-1` |
