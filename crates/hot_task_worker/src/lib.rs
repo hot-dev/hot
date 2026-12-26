@@ -4959,13 +4959,24 @@ async fn recover_containers(
     executor.sweep_box_relays().await;
 
     // Clean up orphaned data volumes only after container adoption has
-    // identified all live containers and their mounted volume paths.
-    if adoption.listing_succeeded {
+    // identified all live containers and their mounted volume paths. One still
+    // listed that adoption didn't keep couldn't be removed, and may still run.
+    let listed = match adoption.listing_succeeded {
+        true => cancellation_quota::local_containers(executor)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, "Cannot tell which data volumes are in use; leaving them to the next start");
+            })
+            .ok(),
+        false => None,
+    };
+    if let Some(listed) = listed {
         let protected_task_ids: std::collections::HashSet<Uuid> = adoption
             .adopted
             .iter()
             .map(|a| a.task_id)
             .chain(adoption.deferred.iter().map(|(id, _)| *id))
+            .chain(listed.into_keys())
             .collect();
         cleanup_stale_data_volumes(
             data_vol_base,
@@ -5102,16 +5113,26 @@ async fn retry_deferred_adoptions(
             }
         },
         |task_id: Uuid, container_id: String| async move {
-            tracing::error!(
-                task_id = %task_id,
-                container_id = %container_id,
-                limit_secs = DEFERRED_ADOPTION_LIMIT.as_secs(),
-                "Could not load an orphaned container's task in time to adopt it; stopping the container so the zombie reaper's retry runs alone"
-            );
-            kill_and_remove_with_timeout(executor, &container_id, Some(&task_id)).await;
+            abandon_deferred_adoption(executor, task_id, &container_id).await;
         },
     )
     .await;
+}
+
+/// Stop a container whose adoption ran out of time.
+async fn abandon_deferred_adoption(
+    executor: &executor::BoxExecutor,
+    task_id: Uuid,
+    container_id: &str,
+) {
+    tracing::error!(
+        task_id = %task_id,
+        container_id = %container_id,
+        limit_secs = DEFERRED_ADOPTION_LIMIT.as_secs(),
+        "Could not load an orphaned container's task in time to adopt it; stopping the container so the zombie reaper's retry runs alone"
+    );
+    kill_and_remove_with_timeout(executor, container_id, Some(&task_id)).await;
+    cancellation_quota::remember_here(task_id, container_id);
 }
 
 /// The loop of [`retry_deferred_adoptions`]. `attempt` tries one adoption
@@ -10561,22 +10582,8 @@ async fn adopt_orphaned_container(
             "Task already terminal, removing orphaned container"
         );
         kill_and_remove_with_timeout(executor, container_id, Some(&task_id)).await;
-        if task.task_status_id == TaskStatus::Cancelled.as_id()
-            && let Ok(Ok(env)) =
-                tokio::time::timeout(DB_CALL_TIMEOUT, Env::get_env_uncached(db, &task.env_id)).await
-        {
-            let scoped = db.with_scope(DatabaseScope::Environment {
-                org_id: env.org_id,
-                env_id: task.env_id,
-            });
-            cancellation_quota::settle_owned_by(
-                &scoped,
-                &task_id,
-                task.worker_id.as_deref(),
-                cancellation_quota::Termination::Confirmed,
-                None,
-            )
-            .await;
+        if task.task_status_id == TaskStatus::Cancelled.as_id() {
+            cancellation_quota::settle_left_here(db, executor, &task, container_id).await;
             finish_adopted_task_run(db, &task).await;
         }
         return ContainerAdoption::Settled;
@@ -10783,12 +10790,21 @@ async fn cleanup_kata_orphans(
 
         let task = match tokio::time::timeout(DB_CALL_TIMEOUT, Task::get(db, &task_id)).await {
             Ok(Ok(t)) => t,
-            Ok(Err(e)) => {
+            Ok(Err(db::TaskError::NotFound)) => {
                 tracing::debug!(
                     task_id = %task_id,
                     container_id = %container_id,
-                    "kata.orphans.cleanup: task not in DB ({})", e
+                    "kata.orphans.cleanup: task not in DB"
                 );
+                continue;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    task_id = %task_id,
+                    container_id = %container_id,
+                    "kata.orphans.cleanup: could not load task: {}", e
+                );
+                cancellation_quota::remember_here(task_id, &container_id);
                 continue;
             }
             Err(_) => {
@@ -10797,28 +10813,14 @@ async fn cleanup_kata_orphans(
                     container_id = %container_id,
                     "kata.orphans.cleanup: timed out loading task"
                 );
+                cancellation_quota::remember_here(task_id, &container_id);
                 continue;
             }
         };
 
         if task.task_status_id == TaskStatus::Cancelled.as_id() {
-            if let Ok(Ok(env)) =
-                tokio::time::timeout(DB_CALL_TIMEOUT, Env::get_env_uncached(db, &task.env_id)).await
-            {
-                let scoped = db.with_scope(DatabaseScope::Environment {
-                    org_id: env.org_id,
-                    env_id: task.env_id,
-                });
-                cancellation_quota::settle_owned_by(
-                    &scoped,
-                    &task_id,
-                    task.worker_id.as_deref(),
-                    cancellation_quota::Termination::Confirmed,
-                    None,
-                )
-                .await;
-                finish_adopted_task_run(db, &task).await;
-            }
+            cancellation_quota::settle_left_here(db, executor, &task, &container_id).await;
+            finish_adopted_task_run(db, &task).await;
             continue;
         }
 
@@ -15426,7 +15428,7 @@ mod tests {
         assert_eq!(billed(&task, Some(5), Some(35)), None);
     }
 
-    fn retry_test_queue(label: &str) -> ProcessingQueue<TaskRequest> {
+    pub(crate) fn retry_test_queue(label: &str) -> ProcessingQueue<TaskRequest> {
         ProcessingQueue::<TaskRequest>::new(
             QueueType::Memory,
             format!("{{hot:task}}-{label}-{}", Uuid::now_v7()),
