@@ -16,7 +16,7 @@ use futures::stream::Stream;
 use hot::db::{
     DatabasePool,
     api_key::ApiKey,
-    run::{Run, RunError, RunHead, RunType},
+    run::{Run, RunError, RunHead, RunStatus, RunType},
     stream::{Stream as DbStream, StreamError},
     task::{Task, TaskError, TaskVersion},
 };
@@ -407,7 +407,9 @@ struct HeldData {
 /// Every run the subscription reports gets `run:start` before any of its
 /// `stream:data` and before its end, and each of those at most once, however
 /// pub/sub and the DB poll interleave: a pushed `stream:data` or end for a
-/// run not yet announced announces it first, from the run's row.
+/// run not yet announced announces it first, from the run's row. Only a run
+/// whose `run:fail` said that it waits for its retry can end again, with
+/// `run:cancel`.
 struct StreamSubscription {
     db: Arc<DatabasePool>,
     blob_store: Option<Arc<BlobStore>>,
@@ -420,6 +422,9 @@ struct StreamSubscription {
     rejected: ahash::AHashSet<Uuid>,
     /// Runs whose end was sent (or skipped by the project filter).
     ended: ahash::AHashSet<Uuid>,
+    /// Runs of `ended` that waited for their retry then, and so can still be
+    /// cancelled.
+    waiting: ahash::AHashSet<Uuid>,
     /// Runs of pushed `stream:data` that had no row to announce them.
     unknown: ahash::AHashSet<Uuid>,
     /// `stream:data` of runs the project filter cannot judge yet, because
@@ -448,6 +453,7 @@ impl StreamSubscription {
             started: Default::default(),
             rejected: Default::default(),
             ended: Default::default(),
+            waiting: Default::default(),
             unknown: Default::default(),
             held_data: Default::default(),
             polled_ends: Default::default(),
@@ -591,8 +597,13 @@ impl StreamSubscription {
         };
         self.announce_with(run, retry, out).await;
         self.polled_ends.remove(&run.run_id);
-        if !self.ended.insert(run.run_id) || !self.passes_filter(run) {
+        let stopped_waiting = end == RunEnd::Cancel && self.waiting.remove(&run.run_id);
+        let first = self.ended.insert(run.run_id);
+        if !(first || stopped_waiting) || !self.passes_filter(run) {
             return;
+        }
+        if run.status_id == RunStatus::PendingRetry.as_id() {
+            self.waiting.insert(run.run_id);
         }
         if let Some(event) = self.run_event(end.event_type(), run, retry) {
             tracing::debug!("SSE: {} for {}", end.event_type(), run.run_id);
@@ -744,7 +755,8 @@ impl StreamSubscription {
             }
             _ => return,
         };
-        if self.ended.contains(&run_id) {
+        let stopped_waiting = end == RunEnd::Cancel && self.waiting.contains(&run_id);
+        if self.ended.contains(&run_id) && !stopped_waiting {
             return;
         }
         if let Some(run) = self.load_run(run_id, RUN_LOOKUP_ATTEMPTS).await {
@@ -753,13 +765,18 @@ impl StreamSubscription {
     }
 
     /// Whether the poll reports the end of a run that stopped at `stop_time`
-    /// now. The first look at the end of a run starts its grace period.
+    /// now. The first look at the end of a run starts its grace period. A run
+    /// cancelled while it waited for its retry has no more data to wait for.
     fn end_is_due(
         &mut self,
         run_id: Uuid,
+        status_id: i16,
         stop_time: Option<chrono::DateTime<chrono::Utc>>,
         pushing: bool,
     ) -> bool {
+        if status_id == RunStatus::Cancelled.as_id() && self.waiting.contains(&run_id) {
+            return true;
+        }
         if stop_time.is_none() || self.ended.contains(&run_id) {
             return false;
         }
@@ -782,7 +799,7 @@ impl StreamSubscription {
         }
         let mut heads = Run::get_heads_by_stream(&db, &stream_id, &env_id, POLL_LIMIT).await?;
         heads.retain(|head| {
-            let due = self.end_is_due(head.run_id, head.stop_time, pushing);
+            let due = self.end_is_due(head.run_id, head.status_id, head.stop_time, pushing);
             due || !self.started.contains(&head.run_id)
         });
         if heads.is_empty() {
@@ -816,7 +833,7 @@ impl StreamSubscription {
                 // Newest first from the query; report them in start order.
                 for run in runs.iter().rev() {
                     self.announce(run, &mut recent, out).await;
-                    if self.end_is_due(run.run_id, run.stop_time, pushing) {
+                    if self.end_is_due(run.run_id, run.status_id, run.stop_time, pushing) {
                         let end = RunEnd::from_status(&run.status);
                         self.end(run, end, &mut recent, out).await;
                     }
@@ -1463,10 +1480,11 @@ mod tests {
                 let retry = scheduled_retry(s, run).await;
                 s.announce_with(run, retry, out).await;
             }
-            if run.stop_time.is_none() || s.ended.contains(&run.run_id) {
+            let stopped_waiting = run.status == "cancelled" && s.waiting.remove(&run.run_id);
+            if !stopped_waiting && (run.stop_time.is_none() || s.ended.contains(&run.run_id)) {
                 continue;
             }
-            if pushing {
+            if pushing && !stopped_waiting {
                 let seen = *s.polled_ends.entry(run.run_id).or_insert_with(Instant::now);
                 if seen.elapsed() < POLLED_RUN_END_GRACE {
                     continue;
@@ -1478,11 +1496,14 @@ mod tests {
                 None => RunEnd::from_status(&run.status),
             };
             s.polled_ends.remove(&run.run_id);
-            if s.ended.insert(run.run_id)
+            if (s.ended.insert(run.run_id) || stopped_waiting)
                 && s.passes_filter(run)
                 && let Some(event) = s.run_event(end.event_type(), run, retry)
             {
                 out.push(event);
+                if run.status == "pending_retry" {
+                    s.waiting.insert(run.run_id);
+                }
             }
         }
         let tasks = Task::get_by_stream(&s.db, &s.stream_id, &s.env_id, Some(100))
@@ -1597,10 +1618,12 @@ mod tests {
             stream.start_task().await;
         }
         stream.write_run(stream.runs[1], 2, 0, true).await;
+        // This one waits for its retry.
+        stream.write_run(stream.runs[3], 5, 1, true).await;
         let mut subscription = stream.subscription(None);
         let mut out = Vec::new();
         subscription.poll(false, &mut out).await;
-        assert_eq!(out.len(), 4 + 1 + 3);
+        assert_eq!(out.len(), 4 + 2 + 3);
 
         for unreadable in [
             "UPDATE run SET result = 'not JSON'",
@@ -1793,6 +1816,74 @@ mod tests {
             let sent = format!("{out:?}");
             assert_eq!(out.len(), 2, "{sent}");
             assert!(sent.contains(&format!("event: {event}")), "{sent}");
+        }
+    }
+
+    /// A failed run that waits for its retry can still be cancelled, by
+    /// somebody whose API tells subscribers or by the scheduler, which only
+    /// stores it. Either way the client hears of it, once.
+    #[tokio::test]
+    async fn a_run_cancelled_while_it_waits_for_its_retry_ends_again() {
+        let mut stream = PolledStream::new().await;
+        let (env_id, stream_id) = (stream.data.env_id, stream.data.stream_id);
+        for pushing in [false, true] {
+            for published in [false, true] {
+                stream.start_run(RunType::Event, None, 0).await;
+                let cancelled = *stream.runs.last().unwrap();
+                stream.start_run(RunType::Event, None, 0).await;
+                let retried = *stream.runs.last().unwrap();
+                let mut subscription = stream.subscription(None);
+                let mut out = Vec::new();
+                subscription.poll(pushing, &mut out).await;
+                for run_id in [cancelled, retried] {
+                    stream.write_run(run_id, 5, 1, true).await;
+                    out.clear();
+                    let failure = PubSubEvent::RunFail {
+                        run_id,
+                        env_id,
+                        stream_id,
+                        event_id: None,
+                        error: None,
+                    };
+                    subscription.pushed(failure, &mut out).await;
+                    let sent = format!("{out:?}");
+                    assert_eq!(out.len(), 1, "{sent}");
+                    assert!(sent.contains("event: run:fail"), "{sent}");
+                }
+                out.clear();
+                subscription.poll(pushing, &mut out).await;
+                assert!(out.is_empty(), "{out:?}");
+
+                assert!(
+                    Run::cancel_pending_retry(&stream.db, &cancelled, "no longer needed")
+                        .await
+                        .unwrap()
+                );
+                Run::mark_retry_queued(&stream.db, &retried, &Uuid::now_v7(), None)
+                    .await
+                    .unwrap();
+                let cancel = PubSubEvent::RunCancel {
+                    run_id: cancelled,
+                    env_id,
+                    stream_id,
+                    event_id: None,
+                    reason: None,
+                };
+                if published {
+                    subscription.pushed(cancel.clone(), &mut out).await;
+                } else {
+                    subscription.poll(pushing, &mut out).await;
+                }
+                let sent = format!("{out:?}");
+                assert_eq!(out.len(), 1, "{sent}");
+                assert!(sent.contains("event: run:cancel"), "{sent}");
+                assert!(sent.contains(&cancelled.to_string()), "{sent}");
+                assert!(sent.contains("no longer needed"), "{sent}");
+
+                subscription.pushed(cancel, &mut out).await;
+                subscription.poll(pushing, &mut out).await;
+                assert_eq!(out.len(), 1, "{out:?}");
+            }
         }
     }
 

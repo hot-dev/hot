@@ -206,6 +206,7 @@ async fn a_streams_rows_by_id_match_its_newest_rows(
                 run_id: run.run_id,
                 origin_run_id: run.origin_run_id,
                 run_type_id: run.run_type_id,
+                status_id: run.status_id,
                 stop_time: run.stop_time,
                 retry_attempt: run.retry_attempt,
             })
