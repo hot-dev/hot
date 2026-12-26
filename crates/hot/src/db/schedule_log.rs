@@ -210,25 +210,43 @@ impl ScheduleLog {
         let log_id = Uuid::now_v7();
         match db {
             crate::db::DatabasePool::Postgres(pool) => {
-                sqlx::query(
-                    "WITH settled AS (
-                         UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL
-                         WHERE event_id = $3 AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)
-                     ), spent AS (
-                         UPDATE schedule SET active = false, deactivated_at = $6
-                         WHERE schedule_id = $2 AND active = true AND $7
-                     )
-                     INSERT INTO schedule_log (log_id, schedule_id, event_id, scheduled_time, is_backfill)
-                     VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(log_id)
-                .bind(schedule_id)
-                .bind(event_id)
-                .bind(scheduled_time)
-                .bind(is_backfill)
-                .bind(Utc::now())
-                .bind(spent)
+                // The row-level security of `schedule` makes the update that spends
+                // one cost twice the rest to plan, so only a spent one pays for it.
+                if spent {
+                    sqlx::query(
+                        "WITH settled AS (
+                             UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL
+                             WHERE event_id = $3 AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)
+                         ), spent AS (
+                             UPDATE schedule SET active = false, deactivated_at = $6
+                             WHERE schedule_id = $2 AND active = true
+                         )
+                         INSERT INTO schedule_log (log_id, schedule_id, event_id, scheduled_time, is_backfill)
+                         VALUES ($1, $2, $3, $4, $5)
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(log_id)
+                    .bind(schedule_id)
+                    .bind(event_id)
+                    .bind(scheduled_time)
+                    .bind(is_backfill)
+                    .bind(Utc::now())
+                } else {
+                    sqlx::query(
+                        "WITH settled AS (
+                             UPDATE event SET enqueue_leased_until = NULL, enqueue_payload = NULL
+                             WHERE event_id = $3 AND (enqueue_leased_until IS NOT NULL OR enqueue_payload IS NOT NULL)
+                         )
+                         INSERT INTO schedule_log (log_id, schedule_id, event_id, scheduled_time, is_backfill)
+                         VALUES ($1, $2, $3, $4, $5)
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(log_id)
+                    .bind(schedule_id)
+                    .bind(event_id)
+                    .bind(scheduled_time)
+                    .bind(is_backfill)
+                }
                 .execute(pool)
                 .await?;
             }
