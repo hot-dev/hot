@@ -1,4 +1,5 @@
 use crate::guest_network::{SUBNET, guest_policy};
+use std::collections::HashSet;
 
 /// CNI (Container Network Interface) helpers for Kata container networking.
 ///
@@ -7,7 +8,7 @@ use crate::guest_network::{SUBNET, guest_policy};
 ///   1. `setup(container_id)` — create a netns + call CNI ADD (bridge + IPAM)
 ///   2. Pass the netns path in the OCI spec so Kata's tcfilter model wires it
 ///      into the VM (tc redirects between the veth and the VM's tap)
-///   3. `teardown(container_id)` — call CNI DEL + remove the netns
+///   3. `teardown(container_id, stopped)` — call CNI DEL + remove the netns
 ///
 /// All operations run via `nsenter -t 1 -m -n` so they execute in the HOST's
 /// mount and network namespaces. This is required when the task worker itself
@@ -532,8 +533,9 @@ async fn ensure_ipv6_blocked() -> Result<(), String> {
 pub async fn setup(container_id: &str) -> Result<String, String> {
     let ns_path = netns_path(container_id);
 
-    // Make retries/restarts idempotent.
-    teardown(container_id).await;
+    // Make retries/restarts idempotent. No attempt runs under this ID: another
+    // one is made only once the last has stopped.
+    teardown(container_id, true).await;
 
     // Ensure the netns directory exists on the host.
     let status = host_command("mkdir", &["-p", NETNS_DIR])
@@ -585,7 +587,7 @@ pub async fn setup(container_id: &str) -> Result<String, String> {
     }
 
     if let Err(e) = install_task_policy(container_id).await {
-        teardown(container_id).await;
+        teardown(container_id, true).await;
         return Err(format!("failed to install public-only CNI policy: {e}"));
     }
 
@@ -596,7 +598,7 @@ pub async fn setup(container_id: &str) -> Result<String, String> {
         )),
     };
     if let Err(error) = l2_result {
-        teardown(container_id).await;
+        teardown(container_id, true).await;
         return Err(error);
     }
 
@@ -609,20 +611,33 @@ pub async fn setup(container_id: &str) -> Result<String, String> {
     Ok(ns_path)
 }
 
+/// The calls of [`teardown`], which a test can't see otherwise.
+#[cfg(test)]
+pub(crate) static TEARDOWNS: parking_lot::Mutex<Vec<(String, bool)>> =
+    parking_lot::Mutex::new(Vec::new());
+
 /// Run CNI DEL, remove the network namespace, and then remove firewall/L2
 /// rules. Destroying the netns/veth before dropping firewall rules ensures a
 /// still-exiting VM never has an unprotected window. Best-effort; errors are
 /// logged since this runs during cleanup.
-pub async fn teardown(container_id: &str) {
+///
+/// `stopped` says that the box's VM no longer runs. One that may still run is
+/// taken off the network all the same, but if that fails it keeps the
+/// namespace and the rules, for the next cleanup to try again.
+pub async fn teardown(container_id: &str, stopped: bool) {
     let ns_path = netns_path(container_id);
 
-    // Check if the netns file exists (via host namespace).
-    let netns_exists = matches!(
-        host_command("test", &["-e", &ns_path]).status().await,
+    #[cfg(test)]
+    TEARDOWNS.lock().push((container_id.to_string(), stopped));
+
+    // Whether the netns file is missing, in the host's namespace. A check that
+    // can't run doesn't say so, and `nsenter` fails with 1, as `test` does.
+    let missing = matches!(
+        host_command("test", &["!", "-e", &ns_path]).status().await,
         Ok(s) if s.success()
     );
 
-    if netns_exists {
+    if !missing {
         // CNI DEL — idempotent by spec.
         let bridge_bin = format!("{CNI_BIN_DIR}/bridge");
         let del_result = tokio::process::Command::new(NSENTER[0])
@@ -639,7 +654,7 @@ pub async fn teardown(container_id: &str) {
             .stderr(std::process::Stdio::piped())
             .spawn();
 
-        match del_result {
+        let disconnected = match del_result {
             Ok(child) => match write_stdin_and_wait(child, bridge_config()).await {
                 Ok(output) if !output.status.success() => {
                     tracing::warn!(
@@ -648,15 +663,25 @@ pub async fn teardown(container_id: &str) {
                         stderr = %String::from_utf8_lossy(&output.stderr).trim(),
                         "cni.del.nonzero"
                     );
+                    false
                 }
-                Ok(_) => {}
+                Ok(_) => true,
                 Err(e) => {
                     tracing::warn!(container_id = container_id, error = %e, "cni.del.failed");
+                    false
                 }
             },
             Err(e) => {
                 tracing::warn!(container_id = container_id, error = %e, "cni.del.spawn_failed");
+                false
             }
+        };
+        if !disconnected && !stopped {
+            tracing::warn!(
+                container_id,
+                "cni.teardown: the box may still run, keeping its firewall rules"
+            );
+            return;
         }
 
         // Remove the netns before dropping firewall/L2 anti-spoofing rules.
@@ -672,9 +697,18 @@ pub async fn teardown(container_id: &str) {
     tracing::debug!(container_id = container_id, "cni.teardown.complete");
 }
 
-/// Remove all stale network namespaces and their CNI state on startup.
-/// Called once when the Kata executor initializes to clean up after a
-/// previous crash or ungraceful shutdown.
+/// Whether a network namespace, firewall chain or bridge table is of one of
+/// the boxes in `records`.
+fn in_use(name: &str, records: &HashSet<String>) -> bool {
+    let id = name
+        .strip_prefix("hkt_")
+        .or_else(|| name.strip_prefix(TASK_CHAIN_PREFIX))
+        .unwrap_or(name);
+    records
+        .iter()
+        .any(|record| crate::executor::same_box(id, record))
+}
+
 fn stale_l2_tables(value: &serde_json::Value) -> Vec<&str> {
     value["nftables"]
         .as_array()
@@ -695,15 +729,19 @@ fn stale_l2_tables(value: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
-pub async fn cleanup_stale() {
-    // Startup precedes task admission, so all of our remaining tables are stale.
+/// Remove the network namespaces, CNI state and rules that an earlier worker
+/// left. Called once at startup, before any task is admitted, so all of ours
+/// are stale but those of the boxes that could not be removed: `records` has
+/// the IDs of the container records that are left.
+pub async fn cleanup_stale(records: &HashSet<String>) {
     if let Ok(output) = host_command("nft", &["-j", "list", "tables"])
         .output()
         .await
         && output.status.success()
         && let Ok(tables) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
     {
-        for table in stale_l2_tables(&tables) {
+        let tables = stale_l2_tables(&tables).into_iter();
+        for table in tables.filter(|table| !in_use(table, records)) {
             match host_command("nft", &["delete", "table", "bridge", table])
                 .output()
                 .await
@@ -728,7 +766,7 @@ pub async fn cleanup_stale() {
         .unwrap_or_default();
     for chain in rules.lines().filter_map(|line| {
         line.strip_prefix("-N ")
-            .filter(|name| name.starts_with(TASK_CHAIN_PREFIX))
+            .filter(|name| name.starts_with(TASK_CHAIN_PREFIX) && !in_use(name, records))
     }) {
         remove_policy_chain(chain).await;
     }
@@ -759,12 +797,12 @@ pub async fn cleanup_stale() {
         // to avoid removing other system netns entries.
         let is_container_id = name.len() == 24 && name.chars().all(|c| c.is_ascii_hexdigit());
         let is_cni_test = name.starts_with("cnitest-");
-        if !is_container_id && !is_cni_test {
+        if !is_container_id && !is_cni_test || in_use(name, records) {
             continue;
         }
 
         tracing::debug!(netns = name, "cni.cleanup: removing stale netns");
-        teardown(name).await;
+        teardown(name, true).await;
         count += 1;
     }
 
@@ -846,6 +884,23 @@ mod tests {
             stale_l2_tables(&tables),
             vec!["hkt_0123456789abcdef01234567"]
         );
+    }
+
+    #[test]
+    fn startup_keeps_the_network_of_a_box_that_could_not_be_removed() {
+        let id = "0123456789abcdef01234567";
+        let other = "0123456789abcdef89abcdef";
+        // A box set up again has its own ID and the first attempt's network.
+        for record in [id.to_string(), crate::executor::retry_container_id(id, 2)] {
+            let records = HashSet::from([record]);
+            for name in [id.to_string(), task_chain(id), l2_table(id)] {
+                assert!(in_use(&name, &records), "{name}");
+            }
+            for name in [other.to_string(), task_chain(other), l2_table(other)] {
+                assert!(!in_use(&name, &records), "{name}");
+            }
+        }
+        assert!(!in_use(id, &HashSet::new()));
     }
 
     #[test]
