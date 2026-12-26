@@ -2539,6 +2539,21 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         let should_retry = retry_config.max_retries > 0 && retry_attempt < retry_config.max_retries;
 
         if should_retry {
+            // A run's worker looks for requests to cancel it about once a
+            // second, so it can fail before the worker sees one. The scheduler
+            // looks again before it queues the retry.
+            match crate::db::CancelRequest::reason_for(pool, &run_id, event_id.as_ref()).await {
+                Ok(Some(reason)) => {
+                    let cancellation = crate::db::run::cancellation(&reason);
+                    let cancellation = serde_json::from_value(cancellation).unwrap_or(Val::Null);
+                    return Self::write_run_cancel(pool, run_id, event_time, &cancellation).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%run_id, %error, "Could not check whether a failed run was to be cancelled");
+                }
+            }
+
             // Calculate next retry time using backoff strategy
             let delay_ms = calculate_retry_delay(
                 retry_config.delay_ms,
@@ -2600,13 +2615,6 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 return Ok(());
             }
             Self::record_run_finished(pool, run_id).await?;
-            // The failure is recorded either way; the scheduler looks again
-            // before it queues the retry.
-            if let Err(error) =
-                crate::db::Run::cancel_requested_retry(pool, &run_id, event_id.as_ref()).await
-            {
-                tracing::warn!(%run_id, %error, "Could not check whether a failed run was to be cancelled");
-            }
         } else {
             // No retries or exhausted - mark as failed and publish alert
             if retry_config.max_retries > 0 {
@@ -3518,6 +3526,8 @@ mod tests {
             crate::db::with_database_scope(scope.clone(), async { writer.write(failure) }).await;
             writer.flush_run(run_id).await.unwrap();
             let run = Run::get_run(&db, &run_id).await.unwrap();
+            let retries = run.status == RunStatus::PendingRetry.as_str();
+            assert_eq!(run.retry_attempt, attempt + i16::from(retries));
             let reason = run.result.unwrap()["$val"]["msg"]
                 .as_str()
                 .map(String::from);

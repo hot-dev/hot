@@ -181,7 +181,7 @@ impl EarlierDelivery {
 }
 
 /// The result of a run cancelled for `reason`.
-fn cancellation(reason: &str) -> serde_json::Value {
+pub(crate) fn cancellation(reason: &str) -> serde_json::Value {
     serde_json::json!({
         "$type": "::hot::run/Cancellation",
         "$val": {"msg": reason, "data": null}
