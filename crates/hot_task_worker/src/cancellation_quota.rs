@@ -21,6 +21,13 @@ const UNCONFIRMED_RELEASE_GRACE: chrono::Duration = chrono::Duration::minutes(15
 /// stopped. One never seen here says nothing: it may run on another host.
 static SEEN_HERE: LazyLock<Mutex<HashMap<Uuid, String>>> = LazyLock::new(Default::default);
 
+/// Remember that this worker's runtime had a container of a task, also when
+/// the database can't say yet whether the task was cancelled: [`reap`] forgets
+/// it once it knows that it wasn't.
+pub(super) fn remember_here(task_id: Uuid, container_id: &str) {
+    SEEN_HERE.lock().insert(task_id, container_id.to_owned());
+}
+
 /// What a runtime says about a container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuntimeState {
@@ -242,9 +249,7 @@ pub(super) async fn settle_left_here(
     task: &Task,
     container_id: &str,
 ) {
-    SEEN_HERE
-        .lock()
-        .insert(task.task_id, container_id.to_owned());
+    remember_here(task.task_id, container_id);
     let state = state_after_removal(executor, &task.task_id, container_id).await;
     let termination = termination(
         Some(state),
@@ -301,7 +306,7 @@ pub(super) async fn reap(
         // only a local container or its deadline can settle it.
         let owner = task.worker_id.as_deref();
         if let Some(container_id) = local.get(&task.task_id) {
-            SEEN_HERE.lock().insert(task.task_id, container_id.clone());
+            remember_here(task.task_id, container_id);
         }
         let seen = SEEN_HERE.lock().get(&task.task_id).cloned();
         let container_id = seen.or_else(|| {
@@ -313,16 +318,21 @@ pub(super) async fn reap(
         });
         let state = match container_id {
             Some(container_id) => {
-                if !supports_inspect_status(executor)
-                    || runtime_state(executor, &container_id).await != RuntimeState::Stopped
-                {
+                let gone = if supports_inspect_status(executor) {
+                    runtime_stopped(executor, &container_id).await
+                } else {
+                    !local.contains_key(&task.task_id)
+                };
+                if gone {
+                    Some(RuntimeState::Stopped)
+                } else {
                     let _ = tokio::time::timeout(
                         CONTAINER_KILL_TIMEOUT,
                         executor.cleanup_orphan(&container_id),
                     )
                     .await;
+                    Some(state_after_removal(executor, &task.task_id, &container_id).await)
                 }
-                Some(state_after_removal(executor, &task.task_id, &container_id).await)
             }
             // This generation ran the task, never recorded a container for
             // it, and has none labelled for it: setup failed before one
@@ -373,7 +383,8 @@ pub(super) async fn no_local_container(executor: &executor::BoxExecutor, task_id
         .is_ok_and(|local| !local.contains_key(task_id))
 }
 
-async fn local_containers(
+/// The containers of tasks on this worker's runtime, running or not, by task.
+pub(super) async fn local_containers(
     executor: &executor::BoxExecutor,
 ) -> Result<HashMap<Uuid, String>, String> {
     match executor {
@@ -492,6 +503,9 @@ mod tests {
 
         type SharedRuntime = std::sync::Arc<parking_lot::Mutex<Runtime>>;
 
+        /// `SEEN_HERE` is of one worker, on one database.
+        static ONE_WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         async fn docker_api(runtime: SharedRuntime, listener: tokio::net::UnixListener) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let answer = |request: &str| {
@@ -556,8 +570,6 @@ mod tests {
         /// while it can't be stopped, and not much later because the runtime was
         /// asked at a bad moment.
         async fn quota_waits_for_the_box(executor: executor::BoxExecutor, runtime: SharedRuntime) {
-            // `SEEN_HERE` is of one worker, on one database.
-            static ONE_WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let _one = ONE_WORKER.lock().await;
             let db = hot::db::test_db().await;
             let env = hot::db::insert_test_data(&db).await.unwrap().env_id;
@@ -581,6 +593,18 @@ mod tests {
                         "next",
                     )
                     .await;
+                }
+            };
+            // The database can't be read while the worker removes the box.
+            let recover_blindly = async |task: Uuid| match &executor {
+                #[cfg(all(target_os = "linux", feature = "kata"))]
+                executor::BoxExecutor::Kata(_) => {
+                    let blank = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+                    let blank = DatabasePool::Sqlite(blank);
+                    crate::cleanup_kata_orphans(&executor, &blank, &publisher, &queue).await;
+                }
+                executor::BoxExecutor::Docker(_) => {
+                    crate::abandon_deferred_adoption(&executor, task, "left").await;
                 }
             };
             let again = || reap(&db, &executor, &coordinator, "next");
@@ -626,6 +650,64 @@ mod tests {
             again().await;
             assert!(!held(&task).await, "the runtime answers again");
             assert!(SEEN_HERE.lock().get(&task).is_none());
+
+            let task = cancelled_box(&db, env).await;
+            *runtime.lock() = Runtime {
+                task: Some(task),
+                ..Default::default()
+            };
+            recover_blindly(task).await;
+            assert!(runtime.lock().task.is_none());
+            assert!(held(&task).await, "the database didn't answer");
+            again().await;
+            assert!(!held(&task).await, "the box is gone");
+        }
+
+        /// The data volume of a box that can't be removed stays, as the box may
+        /// still write to it.
+        #[tokio::test]
+        async fn a_stuck_box_keeps_its_data_volume() {
+            let _one = ONE_WORKER.lock().await;
+            let directory = SocketDirectory::new();
+            let (socket, listener) = directory.listen();
+            let runtime = SharedRuntime::default();
+            let daemon = tokio::spawn(docker_api(runtime.clone(), listener));
+            let executor = executor::BoxExecutor::docker_at(&socket).into();
+            let db = hot::db::test_db().await;
+            let env = hot::db::insert_test_data(&db).await.unwrap().env_id;
+            let task = cancelled_box(&db, env).await;
+            let db = db.into();
+            let publisher =
+                hot::stream::StreamPubSub::new(hot::stream::StreamPubSubType::Memory, None, false);
+            let publisher = publisher.unwrap().into();
+            let queue = crate::tests::retry_test_queue("box-volume").into();
+            let coordinator = shutdown::TaskShutdownCoordinator::new().into();
+            let volumes = directory.0.join("data");
+            let volume = volumes.join(format!("{task}-1"));
+            std::fs::create_dir_all(&volume).unwrap();
+            let start = || {
+                crate::recover_containers(
+                    &executor,
+                    &db,
+                    &publisher,
+                    &queue,
+                    &coordinator,
+                    "next",
+                    &volumes,
+                )
+            };
+
+            *runtime.lock() = Runtime {
+                task: Some(task),
+                stuck: true,
+                ..Default::default()
+            };
+            start().await;
+            assert!(volume.exists(), "the box still runs");
+            runtime.lock().stuck = false;
+            start().await;
+            assert!(!volume.exists(), "the box is gone");
+            daemon.abort();
         }
 
         /// A directory for a socket, whose path has to be short.
