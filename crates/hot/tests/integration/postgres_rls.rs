@@ -98,6 +98,10 @@ async fn cancel_requests_and_mcp_tasks_stay_in_their_env(
     let seen = CancelRequest::recent(&worker, hour).await?;
     assert_eq!(seen[&run].0, "Not needed");
     assert!(!CancelRequest::recent(&b, hour).await?.contains_key(&run));
+    for (env, reason) in [(&a, Some("Not needed")), (&b, None)] {
+        let found = CancelRequest::reason_for(env, &run, None).await?;
+        assert_eq!(found.as_deref(), reason);
+    }
 
     let call = serde_json::json!({"name": "report"});
     let mut task = McpTask::new(env_a, "billing", None, call, Uuid::now_v7());

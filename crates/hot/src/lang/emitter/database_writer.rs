@@ -6,6 +6,10 @@
 /// - Handles both SQLite and PostgreSQL optimally
 /// - Provides backpressure visibility
 /// - Ensures graceful shutdown with full data persistence
+use crate::blob::{
+    BLOB_REF_TYPE, BlobError, BlobScope, BlobStore, RemaskedBlobs, SpillSource, SpilledPayload,
+    blob_refs_in_json,
+};
 use crate::db::{DatabasePool, DatabaseScope, current_database_scope};
 use crate::lang::emitter::postgres_safety::{sanitize_json_for_jsonb, sanitize_text_for_postgres};
 use crate::lang::emitter::record_json::RecordJson;
@@ -385,6 +389,16 @@ pub enum DatabaseWrite {
     /// secret they may hold.
     RemaskCalls {
         execution_context: Box<ExecutionContext>,
+        /// Where their large values are.
+        blob_store: Option<Arc<BlobStore>>,
+    },
+    /// Let go of blobs that a call's row referred to until the write before
+    /// this one.
+    ReleaseBlobs {
+        execution_context: Box<ExecutionContext>,
+        call_id: Uuid,
+        blob_refs: Vec<Uuid>,
+        blob_store: Arc<BlobStore>,
     },
 }
 
@@ -397,7 +411,12 @@ impl DatabaseWrite {
             DatabaseWrite::Call {
                 execution_context, ..
             }
-            | DatabaseWrite::RemaskCalls { execution_context } => execution_context.run_id,
+            | DatabaseWrite::RemaskCalls {
+                execution_context, ..
+            }
+            | DatabaseWrite::ReleaseBlobs {
+                execution_context, ..
+            } => execution_context.run_id,
             DatabaseWrite::RunStop { run_id, .. }
             | DatabaseWrite::RunFail { run_id, .. }
             | DatabaseWrite::RunCancel { run_id, .. }
@@ -419,6 +438,36 @@ const REMASK_RETRY_DELAYS: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(200),
     std::time::Duration::from_millis(400),
 ];
+
+/// A call, and a blob reference its row had.
+type ReplacedBlob = (Uuid, Uuid);
+
+/// Where a run's calls keep their large values.
+fn blob_scope(ctx: &ExecutionContext) -> Option<BlobScope> {
+    Some(BlobScope {
+        org_id: ctx.org_id?,
+        env_id: ctx.env_id,
+        run_id: Some(ctx.run_id),
+    })
+}
+
+/// What a written call recorded: its id, args, return value, flow and error.
+type CallPayloads = (
+    Uuid,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Why a run's written calls, or the blobs they refer to, couldn't be masked.
+#[derive(Debug, thiserror::Error)]
+enum RemaskError {
+    #[error(transparent)]
+    Call(#[from] sqlx::Error),
+    #[error(transparent)]
+    Blob(#[from] BlobError),
+}
 
 struct ScopedWrite {
     write: DatabaseWrite,
@@ -692,7 +741,12 @@ impl DatabaseWriter {
             DatabaseWrite::Call {
                 execution_context, ..
             }
-            | DatabaseWrite::RemaskCalls { execution_context } => Some(execution_context.as_ref()),
+            | DatabaseWrite::RemaskCalls {
+                execution_context, ..
+            }
+            | DatabaseWrite::ReleaseBlobs {
+                execution_context, ..
+            } => Some(execution_context.as_ref()),
             _ => None,
         };
         let provided_scope = context
@@ -941,9 +995,12 @@ impl DatabaseWriter {
                 (pool, None) => pool.clone(),
                 (None, Some(_)) => None,
             };
-            let remasks: Vec<DatabaseWrite> = batch
+            let after_calls: Vec<DatabaseWrite> = batch
                 .extract_if(.., |write| {
-                    matches!(write, DatabaseWrite::RemaskCalls { .. })
+                    matches!(
+                        write,
+                        DatabaseWrite::RemaskCalls { .. } | DatabaseWrite::ReleaseBlobs { .. }
+                    )
                 })
                 .collect();
             let remask_pool = scoped_pool.clone();
@@ -966,12 +1023,47 @@ impl DatabaseWriter {
                         .extend(run_ids.iter().copied().map(|id| (id, Instant::now())));
                 }
             }
-            for write in remasks {
-                let DatabaseWrite::RemaskCalls { execution_context } = write else {
-                    continue;
+            for write in after_calls {
+                let (execution_context, blob_store) = match write {
+                    DatabaseWrite::RemaskCalls {
+                        execution_context,
+                        blob_store,
+                    } => (execution_context, blob_store),
+                    DatabaseWrite::ReleaseBlobs {
+                        execution_context,
+                        call_id,
+                        blob_refs,
+                        blob_store,
+                    } => {
+                        let run_id = execution_context.run_id;
+                        let Some(pool) = &remask_pool else { continue };
+                        if let Err(error) = Self::release_replaced_blobs(
+                            pool,
+                            &blob_store,
+                            &execution_context,
+                            call_id,
+                            blob_refs,
+                        )
+                        .await
+                        {
+                            tracing::error!(
+                                run_id = %run_id,
+                                "DatabaseWriter: Releasing a call's replaced blobs failed: {error}"
+                            );
+                            failed_runs
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .insert(run_id, Instant::now());
+                        }
+                        continue;
+                    }
+                    _ => continue,
                 };
                 let Some(pool) = &remask_pool else { continue };
-                if let Err(error) = Self::remask_calls_retrying(pool, &execution_context).await {
+                let blobs = blob_store.as_deref();
+                if let Err(error) =
+                    Self::remask_calls_retrying(pool, &execution_context, blobs).await
+                {
                     tracing::error!(
                         run_id = %execution_context.run_id,
                         "DatabaseWriter: Masking a run's written calls failed: {error}"
@@ -985,6 +1077,76 @@ impl DatabaseWriter {
         }
     }
 
+    /// Release blob references that no row has any more. Those that fail stay
+    /// in `replaced`.
+    async fn release_blobs(
+        store: &BlobStore,
+        ctx: &ExecutionContext,
+        replaced: &mut Vec<ReplacedBlob>,
+    ) -> Result<(), BlobError> {
+        let Some(scope) = blob_scope(ctx) else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        for (call_id, blob_ref) in std::mem::take(replaced) {
+            if let Err(error) = store.release_call_ref(blob_ref, call_id, scope).await {
+                replaced.push((call_id, blob_ref));
+                result = Err(error);
+            }
+        }
+        result
+    }
+
+    /// Release the blobs a call's row referred to before it was written again,
+    /// through a brief database failure. When that write failed, the row still
+    /// refers to them: they stay, for the pass that masks the row to release.
+    async fn release_replaced_blobs(
+        pool: &DatabasePool,
+        store: &BlobStore,
+        ctx: &ExecutionContext,
+        call_id: Uuid,
+        blob_refs: Vec<Uuid>,
+    ) -> Result<(), RemaskError> {
+        const SELECT: &str = "SELECT call_id, CAST(args AS TEXT), CAST(return_value AS TEXT), \
+             CAST(flow AS TEXT), error FROM call WHERE call_id = $1";
+        let mut replaced: Vec<_> = blob_refs.into_iter().map(|id| (call_id, id)).collect();
+        let mut delays = REMASK_RETRY_DELAYS.into_iter();
+        loop {
+            let row = match pool {
+                DatabasePool::Postgres(pg) => {
+                    sqlx::query_as::<_, CallPayloads>(SELECT)
+                        .bind(call_id)
+                        .fetch_optional(pg)
+                        .await
+                }
+                DatabasePool::Sqlite(sqlite) => {
+                    sqlx::query_as::<_, CallPayloads>(SELECT)
+                        .bind(call_id)
+                        .fetch_optional(sqlite)
+                        .await
+                }
+            };
+            let result = match row {
+                Ok(row) => {
+                    if let Some((_, args, return_value, flow, _)) = row {
+                        for json in [args, return_value, flow].into_iter().flatten() {
+                            let held = blob_refs_in_json(&json);
+                            replaced.retain(|(_, id)| !held.contains(id));
+                        }
+                    }
+                    let released = Self::release_blobs(store, ctx, &mut replaced).await;
+                    released.map_err(RemaskError::Blob)
+                }
+                Err(error) => Err(error.into()),
+            };
+            let Err(error) = result else { return Ok(()) };
+            let Some(delay) = delays.next() else {
+                return Err(error);
+            };
+            tokio::time::sleep(delay).await;
+        }
+    }
+
     /// Mask a run's written calls, through a brief database failure: nothing
     /// asks for this pass again, and once the run's process is gone nothing can.
     /// A failure holds up only this shard, whose other writes are likely failing
@@ -992,42 +1154,57 @@ impl DatabaseWriter {
     async fn remask_calls_retrying(
         pool: &DatabasePool,
         ctx: &ExecutionContext,
-    ) -> Result<(), sqlx::Error> {
-        for delay in REMASK_RETRY_DELAYS {
-            match Self::remask_calls(pool, ctx).await {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    tracing::warn!(
-                        run_id = %ctx.run_id,
-                        "DatabaseWriter: Masking a run's written calls failed, retrying: {error}"
-                    );
-                    tokio::time::sleep(delay).await;
-                }
-            }
+        blobs: Option<&BlobStore>,
+    ) -> Result<(), RemaskError> {
+        // Kept from one try to the next: a row that has been written again no
+        // longer names what it referred to.
+        let mut replaced = Vec::new();
+        let mut delays = REMASK_RETRY_DELAYS.into_iter();
+        loop {
+            let masked = Self::remask_calls(pool, ctx, blobs, &mut replaced).await;
+            let released = match blobs {
+                Some(store) => Self::release_blobs(store, ctx, &mut replaced).await,
+                None => Ok(()),
+            };
+            let Err(error) = masked.and(released.map_err(RemaskError::Blob)) else {
+                return Ok(());
+            };
+            let Some(delay) = delays.next() else {
+                return Err(error);
+            };
+            tracing::warn!(
+                run_id = %ctx.run_id,
+                "DatabaseWriter: Masking a run's written calls failed, retrying: {error}"
+            );
+            tokio::time::sleep(delay).await;
         }
-        Self::remask_calls(pool, ctx).await
     }
 
-    /// Mask what a run's call rows hold with all it has registered. Rows are
-    /// read in pages, and only those that change are written.
-    async fn remask_calls(pool: &DatabasePool, ctx: &ExecutionContext) -> Result<(), sqlx::Error> {
+    /// Mask what a run's call rows hold with all it has registered, the values
+    /// they keep in blob storage included. Rows are read in pages, and only
+    /// those that change are written. A blob that fails doesn't stop the rest.
+    /// The references those rows no longer have are added to `released`, for the
+    /// caller to release: a blob left with none can't be read, and is then
+    /// collected.
+    async fn remask_calls(
+        pool: &DatabasePool,
+        ctx: &ExecutionContext,
+        blobs: Option<&BlobStore>,
+        released: &mut Vec<ReplacedBlob>,
+    ) -> Result<(), RemaskError> {
         const PAGE: i64 = 200;
-        type Row = (
-            Uuid,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
         const SELECT: &str = "SELECT call_id, CAST(args AS TEXT), CAST(return_value AS TEXT), \
              CAST(flow AS TEXT), error FROM call \
              WHERE run_id = $1 AND call_id > $2 ORDER BY call_id LIMIT $3";
         let mask = RecordMask::new(&ctx.secret_values, &ctx.secret_value_hashes);
+        let blobs = blobs.zip(blob_scope(ctx));
+        let mut remasked_blobs = RemaskedBlobs::default();
+        let mut blob_error = None;
         let mut after = Uuid::nil();
         loop {
-            let rows: Vec<Row> = match pool {
+            let rows: Vec<CallPayloads> = match pool {
                 DatabasePool::Postgres(pg) => {
-                    sqlx::query_as::<_, Row>(SELECT)
+                    sqlx::query_as::<_, CallPayloads>(SELECT)
                         .bind(ctx.run_id)
                         .bind(after)
                         .bind(PAGE)
@@ -1035,7 +1212,7 @@ impl DatabaseWriter {
                         .await?
                 }
                 DatabasePool::Sqlite(sqlite) => {
-                    sqlx::query_as::<_, Row>(SELECT)
+                    sqlx::query_as::<_, CallPayloads>(SELECT)
                         .bind(ctx.run_id)
                         .bind(after)
                         .bind(PAGE)
@@ -1044,18 +1221,44 @@ impl DatabaseWriter {
                 }
             };
             let Some((last, ..)) = rows.last() else {
-                return Ok(());
+                break;
             };
             after = *last;
             let full_page = rows.len() as i64 == PAGE;
+            let mut spilled = match &blobs {
+                Some((store, scope)) => {
+                    let mut spilled = Self::spilled_payloads(&rows);
+                    let mut payloads: Vec<_> = spilled.values_mut().collect();
+                    let failed = store
+                        .remask_payloads(&mut payloads, scope, &mask, &mut remasked_blobs)
+                        .await;
+                    blob_error = blob_error.or(failed.into_iter().next());
+                    spilled
+                }
+                None => AHashMap::new(),
+            };
             for (call_id, args, return_value, flow, error) in rows {
-                let remask = |json: &Option<String>| {
-                    json.as_deref()
-                        .and_then(|json| mask.remask_json(json))
+                let mut replaced = Vec::new();
+                let mut remask = |json: &Option<String>, source: SpillSource| {
+                    let json = json.as_deref()?;
+                    let stored_again = spilled
+                        .remove(&(call_id, source))
+                        .filter(|spilled| !spilled.replaced.is_empty())
+                        .and_then(|spilled| {
+                            let json = serde_json::to_string(&spilled.payload).ok()?;
+                            replaced.extend(spilled.replaced);
+                            Some(json)
+                        });
+                    let masked = mask.remask_json(stored_again.as_deref().unwrap_or(json));
+                    masked
+                        .or(stored_again)
                         .map(|masked| sanitize_json_for_jsonb(&masked).into_owned())
                 };
-                let (new_args, new_return, new_flow) =
-                    (remask(&args), remask(&return_value), remask(&flow));
+                let (new_args, new_return, new_flow) = (
+                    remask(&args, SpillSource::CallArgs),
+                    remask(&return_value, SpillSource::CallReturn),
+                    remask(&flow, SpillSource::CallFlow),
+                );
                 let new_error = error
                     .as_deref()
                     .and_then(|error| match mask.mask_text(error) {
@@ -1103,11 +1306,43 @@ impl DatabaseWriter {
                         .await?;
                     }
                 }
+                released.extend(replaced.into_iter().map(|blob_ref| (call_id, blob_ref)));
             }
             if !full_page {
-                return Ok(());
+                break;
             }
         }
+        match blob_error {
+            Some(error) => Err(RemaskError::Blob(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// The payloads of `rows` that refer to blobs, by call and column.
+    fn spilled_payloads(rows: &[CallPayloads]) -> AHashMap<(Uuid, SpillSource), SpilledPayload> {
+        let mut spilled = AHashMap::new();
+        for (call_id, args, return_value, flow, _error) in rows {
+            for (json, source) in [
+                (args, SpillSource::CallArgs),
+                (return_value, SpillSource::CallReturn),
+                (flow, SpillSource::CallFlow),
+            ] {
+                let Some(json) = json.as_deref().filter(|json| json.contains(BLOB_REF_TYPE)) else {
+                    continue;
+                };
+                if let Ok(payload) = serde_json::from_str::<Val>(json) {
+                    let source_id = call_id.to_string();
+                    let payload = SpilledPayload {
+                        payload,
+                        source,
+                        source_id,
+                        replaced: Vec::new(),
+                    };
+                    spilled.insert((*call_id, source), payload);
+                }
+            }
+        }
+        spilled
     }
 
     async fn process_scoped_batch(
@@ -1287,7 +1522,9 @@ impl DatabaseWriter {
                         );
                     }
                 }
-                DatabaseWrite::Call { .. } | DatabaseWrite::RemaskCalls { .. } => {
+                DatabaseWrite::Call { .. }
+                | DatabaseWrite::RemaskCalls { .. }
+                | DatabaseWrite::ReleaseBlobs { .. } => {
                     unreachable!("call writes were partitioned out")
                 }
             }
@@ -2539,6 +2776,21 @@ WHERE hot.call.run_id = EXCLUDED.run_id
         let should_retry = retry_config.max_retries > 0 && retry_attempt < retry_config.max_retries;
 
         if should_retry {
+            // A run's worker looks for requests to cancel it about once a
+            // second, so it can fail before the worker sees one. The scheduler
+            // looks again before it queues the retry.
+            match crate::db::CancelRequest::reason_for(pool, &run_id, event_id.as_ref()).await {
+                Ok(Some(reason)) => {
+                    let cancellation = crate::db::run::cancellation(&reason);
+                    let cancellation = serde_json::from_value(cancellation).unwrap_or(Val::Null);
+                    return Self::write_run_cancel(pool, run_id, event_time, &cancellation).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%run_id, %error, "Could not check whether a failed run was to be cancelled");
+                }
+            }
+
             // Calculate next retry time using backoff strategy
             let delay_ms = calculate_retry_delay(
                 retry_config.delay_ms,
@@ -2560,9 +2812,9 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                 retry_config.backoff
             );
 
-            match pool {
+            let updated = match pool {
                 DatabasePool::Postgres(pg_pool) => {
-                    let result = sqlx::query(
+                    sqlx::query(
                         "UPDATE hot.run SET stop_time = $1, status_id = $2, result = $3::jsonb, retry_attempt = $4, next_retry_at = $5 WHERE run_id = $6 AND status_id = $7"
                     )
                     .bind(event_time)
@@ -2573,18 +2825,11 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .bind(run_id)
                     .bind(1i16) // running
                     .execute(pg_pool)
-                    .await?;
-                    if result.rows_affected() == 0 {
-                        tracing::debug!(
-                            run_id = %run_id,
-                            "Skipped retry scheduling for run that is no longer running"
-                        );
-                    } else {
-                        Self::record_run_finished(pool, run_id).await?;
-                    }
+                    .await?
+                    .rows_affected()
                 }
                 DatabasePool::Sqlite(sqlite_pool) => {
-                    let result = sqlx::query(
+                    sqlx::query(
                         "UPDATE run SET stop_time = ?, status_id = ?, result = ?, retry_attempt = ?, next_retry_at = ? WHERE run_id = ? AND status_id = ?",
                     )
                     .bind(event_time)
@@ -2595,17 +2840,18 @@ WHERE hot.call.run_id = EXCLUDED.run_id
                     .bind(run_id)
                     .bind(1i16) // running
                     .execute(sqlite_pool)
-                    .await?;
-                    if result.rows_affected() == 0 {
-                        tracing::debug!(
-                            run_id = %run_id,
-                            "Skipped retry scheduling for run that is no longer running"
-                        );
-                    } else {
-                        Self::record_run_finished(pool, run_id).await?;
-                    }
+                    .await?
+                    .rows_affected()
                 }
+            };
+            if updated == 0 {
+                tracing::debug!(
+                    run_id = %run_id,
+                    "Skipped retry scheduling for run that is no longer running"
+                );
+                return Ok(());
             }
+            Self::record_run_finished(pool, run_id).await?;
         } else {
             // No retries or exhausted - mark as failed and publish alert
             if retry_config.max_retries > 0 {
@@ -3427,6 +3673,157 @@ mod tests {
         assert_eq!(fail_at_attempt(0).await, (pending_retry, 1));
         assert_eq!(fail_at_attempt(1).await, (pending_retry, 2));
         assert_eq!(fail_at_attempt(2).await, (failed, 2));
+    }
+
+    /// A run that fails before its worker sees the request to cancel it, or to
+    /// cancel the runs of its event, isn't tried again. One that has no retry
+    /// left has just failed.
+    async fn a_cancel_requested_before_a_failure_stops_the_retry(
+        db: DatabasePool,
+        data: crate::db::TestData,
+    ) {
+        use crate::db::run::{Run, RunStatus, RunType};
+        use crate::db::{CancelRequest, Event};
+        crate::db::Schedule::insert_dynamic_schedule(
+            &db,
+            &Uuid::now_v7(),
+            &data.build_id,
+            &crate::db::ScheduleType::Cron("0 * * * * *".to_string()),
+            crate::db::SchedulePolicy::self_hosted_default(),
+            "::app::jobs",
+            "nightly",
+            Some(&serde_json::json!({"retry": {"attempts": 2, "delay": 5000}})),
+            None,
+        )
+        .await
+        .unwrap();
+        let writer = DatabaseWriter::new(Arc::new(RwLock::new(Some(db.clone()))));
+        // A run's start tells the writer whose run it is.
+        let scope = DatabaseScope::Environment {
+            org_id: data.org_id,
+            env_id: data.env_id,
+        };
+        let fail = async |attempt: i16, cancel: &[&str]| {
+            let (run_id, event_id) = (Uuid::now_v7(), Uuid::now_v7());
+            Event::insert_event(
+                &db,
+                &event_id,
+                &data.env_id,
+                &data.stream_id,
+                "hot:schedule",
+                &serde_json::json!({"fn": "::app::jobs/nightly", "args": []}),
+                chrono::Utc::now(),
+                &data.user_id,
+                None,
+            )
+            .await
+            .unwrap();
+            Run::insert_run(
+                &db,
+                &run_id,
+                &data.env_id,
+                &data.stream_id,
+                Some(&data.build_id),
+                RunType::Schedule.as_id(),
+                None,
+                &data.user_id,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let sql = "UPDATE run SET event_id = $1, retry_attempt = $2 WHERE run_id = $3";
+            macro_rules! update {
+                ($pool:expr) => {
+                    sqlx::query(sql)
+                        .bind(event_id)
+                        .bind(attempt)
+                        .bind(run_id)
+                        .execute($pool)
+                        .await
+                        .map(|_| ())
+                };
+            }
+            match &db {
+                DatabasePool::Postgres(pool) => update!(pool),
+                DatabasePool::Sqlite(pool) => update!(pool),
+            }
+            .unwrap();
+            for target in cancel {
+                let target_id = if *target == "run" { run_id } else { event_id };
+                CancelRequest::create(&db, &data.env_id, &target_id, target)
+                    .await
+                    .unwrap();
+            }
+            let failure = DatabaseWrite::RunFail {
+                run_id,
+                event_time: chrono::Utc::now(),
+                failure: Val::from("failed"),
+            };
+            crate::db::with_database_scope(scope.clone(), async { writer.write(failure) }).await;
+            writer.flush_run(run_id).await.unwrap();
+            let run = Run::get_run(&db, &run_id).await.unwrap();
+            let retries = run.status == RunStatus::PendingRetry.as_str();
+            assert_eq!(run.retry_attempt, attempt + i16::from(retries));
+            let reason = run.result.unwrap()["$val"]["msg"]
+                .as_str()
+                .map(String::from);
+            (run.status, run.next_retry_at.is_some(), reason)
+        };
+        let ends_as = |status: RunStatus, retries: bool, reason: Option<&str>| {
+            (
+                status.as_str().to_string(),
+                retries,
+                reason.map(String::from),
+            )
+        };
+
+        let waiting = ends_as(RunStatus::PendingRetry, true, None);
+        assert_eq!(fail(0, &[]).await, waiting);
+        for target in ["run", "event"] {
+            let cancelled = ends_as(RunStatus::Cancelled, false, Some(target));
+            assert_eq!(fail(0, &[target]).await, cancelled);
+            assert_eq!(fail(1, &[target]).await, cancelled, "a retry fails");
+        }
+        let failed = ends_as(RunStatus::Failed, false, None);
+        assert_eq!(fail(2, &["run"]).await, failed, "no retry is left");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_requested_before_a_failure_stops_the_retry_on_sqlite() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        a_cancel_requested_before_a_failure_stops_the_retry(db, data).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_requested_before_a_failure_stops_the_retry_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&uri).await.unwrap();
+        let name = format!("review_cancel_{}", Uuid::new_v4().simple());
+        let run_as_admin = async |sql: String| {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&admin)
+                .await
+                .unwrap()
+        };
+        run_as_admin(format!("CREATE DATABASE {name}")).await;
+        let mut url = url::Url::parse(&uri).unwrap();
+        url.set_path(&name);
+        let conf =
+            crate::val!({"uri": url.to_string(), "schema": "hot", "rls": {"enforce": false}});
+        crate::db::run_migrations(&conf).await.unwrap();
+        let db = crate::db::create_db_pool(&conf).await.unwrap();
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let env_db = db.with_scope(DatabaseScope::Environment {
+            org_id: data.org_id,
+            env_id: data.env_id,
+        });
+        a_cancel_requested_before_a_failure_stops_the_retry(env_db, data).await;
+        run_as_admin(format!("DROP DATABASE {name} WITH (FORCE)")).await;
     }
 
     #[tokio::test]

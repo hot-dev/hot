@@ -1157,7 +1157,8 @@ Returns `202 Accepted` with the run as it is now. Its worker sees the request
 within about a second and stops the run at the next step of its code, or cuts
 off what it is waiting for. The run then ends as `cancelled`, and its `result`
 has the reason. A run that is `pending_retry` is cancelled at once and not
-tried again. A run that finishes first keeps its own result.
+tried again, and so is one that fails before its worker sees the request. A
+run that finishes first, or fails with no retry left, keeps its own result.
 
 For the run of a task, this cancels the task, as
 [`::hot::task/cancel`](/docs/tasks) does. The `reason` isn't kept then.

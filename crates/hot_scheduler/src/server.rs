@@ -2372,6 +2372,16 @@ async fn queue_retry(
         }
     }
 
+    // Somebody may have asked to cancel the attempt just as it failed.
+    match hot::db::run::Run::cancel_requested_retry(db, &run.run_id, Some(&event_id)).await {
+        Ok(false) => {}
+        Ok(true) => return RetryOutcome::Settled,
+        Err(e) => {
+            warn!("Failed to check run {} for a cancel: {}", run.run_id, e);
+            return RetryOutcome::Failed;
+        }
+    }
+
     // An attempt's retry is one event, however often it takes to queue it: a
     // scheduler that stopped after enqueueing it, but before marking the
     // attempt, left the attempt due.
@@ -4098,6 +4108,34 @@ mod tests {
         assert_eq!(app.status_of(&run_id).await, "cancelled");
     }
 
+    /// Nor is one whose attempt, or the attempt's event, somebody asked to
+    /// cancel as the attempt was failing. Other retries are.
+    async fn a_retry_whose_attempt_was_to_be_cancelled_is_not_queued(app: Redeployed) {
+        let (of_run, of_event, kept) = (
+            app.due_retry().await,
+            app.due_retry().await,
+            app.due_retry().await,
+        );
+        let event = hot::db::Run::get_run(&app.env_db, &of_event).await.unwrap();
+        for target in [of_run, event.event_id.unwrap()] {
+            hot::db::CancelRequest::create(&app.env_db, &app.env_id, &target, "not needed")
+                .await
+                .unwrap();
+        }
+        app.poll_retries().await;
+        let queued = app.queued().await;
+        assert_eq!(queued.len(), 1, "a cancelled attempt is tried again");
+        assert_eq!(queued[0].body.execution_context.origin_run_id, Some(kept));
+        for run_id in [of_run, of_event] {
+            let run = hot::db::Run::get_run(&app.env_db, &run_id).await.unwrap();
+            assert_eq!(
+                (run.status.as_str(), run.next_retry_at),
+                ("cancelled", None)
+            );
+            assert_eq!(run.result.unwrap()["$val"]["msg"], "not needed");
+        }
+    }
+
     /// A retry cancelled on its way to the queue stays cancelled, and the
     /// worker is asked to cancel what was queued. One that was queued in time
     /// is left alone.
@@ -4142,6 +4180,24 @@ mod tests {
             return;
         };
         a_retry_cancelled_before_it_is_queued_is_not(Redeployed::on_postgres(&uri).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_whose_attempt_was_to_be_cancelled_is_not_queued_on_sqlite() {
+        a_retry_whose_attempt_was_to_be_cancelled_is_not_queued(Redeployed::on_sqlite().await)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_whose_attempt_was_to_be_cancelled_is_not_queued_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        a_retry_whose_attempt_was_to_be_cancelled_is_not_queued(
+            Redeployed::on_postgres(&uri).await,
+        )
+        .await;
     }
 
     #[tokio::test]

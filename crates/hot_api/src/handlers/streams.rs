@@ -581,9 +581,14 @@ impl StreamSubscription {
         recent: &mut Option<Vec<RunHead>>,
         out: &mut Vec<SseEvent>,
     ) {
-        // A retried attempt is never a success, whatever reported its end.
+        // A retried attempt is never a success, whatever reported its end, and
+        // one that failed is cancelled if somebody had asked for that.
         let retry = self.scheduled_retry(run, recent).await;
-        let end = if retry.is_some() { RunEnd::Fail } else { end };
+        let end = match RunEnd::from_status(&run.status) {
+            RunEnd::Cancel => RunEnd::Cancel,
+            _ if retry.is_some() => RunEnd::Fail,
+            _ => end,
+        };
         self.announce_with(run, retry, out).await;
         self.polled_ends.remove(&run.run_id);
         if !self.ended.insert(run.run_id) || !self.passes_filter(run) {
@@ -1764,6 +1769,30 @@ mod tests {
             assert_eq!(out.len(), 2, "{sent}");
             assert_eq!(sent.matches(&id).count(), 2, "{sent}");
             assert!(!sent.contains("another value"), "{sent}");
+        }
+    }
+
+    /// A run that failed after somebody asked to cancel it is stored as
+    /// cancelled, and its end says so, though its worker reports a failure.
+    #[tokio::test]
+    async fn a_cancelled_run_ends_as_cancelled_whatever_its_worker_reports() {
+        let mut stream = PolledStream::new().await;
+        for (status, event) in [(4, "run:cancel"), (3, "run:fail"), (5, "run:fail")] {
+            stream.start_run(RunType::Event, None, 0).await;
+            let run_id = *stream.runs.last().unwrap();
+            stream.write_run(run_id, status, 0, true).await;
+            let mut out = Vec::new();
+            let failure = PubSubEvent::RunFail {
+                run_id,
+                env_id: stream.data.env_id,
+                stream_id: stream.data.stream_id,
+                event_id: None,
+                error: None,
+            };
+            stream.subscription(None).pushed(failure, &mut out).await;
+            let sent = format!("{out:?}");
+            assert_eq!(out.len(), 2, "{sent}");
+            assert!(sent.contains(&format!("event: {event}")), "{sent}");
         }
     }
 
