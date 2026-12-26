@@ -26,6 +26,7 @@ use crate::db::blob::{
     self as blob_db, BlobDbError, BlobObjectRecord, BlobRefRecord, object_status,
 };
 use crate::file_storage::{FileStorage, FileStorageContext};
+use crate::lang::masking::RecordMask;
 use crate::val::Val;
 
 /// Typed-map `$type` tag for blob references.
@@ -59,7 +60,7 @@ pub enum BlobError {
 }
 
 /// Where a spilled value came from; maps to `blob_ref.source_kind`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpillSource {
     CallArgs,
     CallReturn,
@@ -541,6 +542,63 @@ struct FoundRefs {
     objects: AHashMap<Uuid, BlobObjectRecord>,
 }
 
+impl FoundRefs {
+    /// Whether a reference was recorded for the source `spilled` is of.
+    fn is_from(&self, blob_ref_id: Uuid, spilled: &SpilledPayload) -> bool {
+        self.refs.get(&blob_ref_id).is_some_and(|blob_ref| {
+            blob_ref.source_kind == spilled.source.as_str()
+                && blob_ref.source_id.as_deref() == Some(spilled.source_id.as_str())
+        })
+    }
+}
+
+/// The BlobRefs in `val` that are well-formed.
+fn collect_valid_refs(val: &Val, refs: &mut Vec<BlobRefVal>) {
+    match val {
+        Val::Map(_) if is_blob_ref_val(val) => {
+            refs.extend(BlobRefVal::from_val(val).ok().flatten());
+        }
+        Val::Map(m) => m.values().for_each(|value| collect_valid_refs(value, refs)),
+        Val::Vec(items) => items.iter().for_each(|item| collect_valid_refs(item, refs)),
+        _ => {}
+    }
+}
+
+/// The ids of the BlobRefs in a payload's JSON.
+pub fn blob_refs_in_json(json: &str) -> Vec<Uuid> {
+    let mut refs = Vec::new();
+    if json.contains(BLOB_REF_TYPE)
+        && let Ok(payload) = serde_json::from_str(json)
+    {
+        collect_valid_refs(&payload, &mut refs);
+    }
+    refs.into_iter().map(|blob_ref| blob_ref.id).collect()
+}
+
+/// Replace the BlobRefs in `val` that `leaves` has something for, by id.
+fn replace_refs_by_id(val: &mut Val, leaves: &AHashMap<Uuid, Val>) {
+    if is_blob_ref_val(val) {
+        let blob_ref = BlobRefVal::from_val(val).ok().flatten();
+        if let Some(leaf) = blob_ref.and_then(|blob_ref| leaves.get(&blob_ref.id)) {
+            *val = leaf.clone();
+        }
+        return;
+    }
+    match val {
+        Val::Vec(items) => {
+            for item in Arc::make_mut(items).iter_mut() {
+                replace_refs_by_id(item, leaves);
+            }
+        }
+        Val::Map(m) => {
+            for (_key, value) in Arc::make_mut(m).iter_mut() {
+                replace_refs_by_id(value, leaves);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Every BlobRef in `val`, in the order [`replace_refs`] replaces them.
 fn collect_refs(val: &Val, max_refs: usize, refs: &mut Vec<BlobRefVal>) -> Result<(), BlobError> {
     if let Some(blob_ref) = BlobRefVal::from_val(val)? {
@@ -621,6 +679,47 @@ pub struct BlobStore {
     db: Arc<DatabasePool>,
     storage: Arc<dyn FileStorage>,
     config: BlobConfig,
+}
+
+impl std::fmt::Debug for BlobStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobStore")
+            .field("storage", &self.storage.storage_type())
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stored payload that may refer to blobs, and what they were spilled for.
+#[derive(Debug)]
+pub struct SpilledPayload {
+    pub payload: Val,
+    pub source: SpillSource,
+    pub source_id: String,
+    /// The references masking replaced in `payload`. The caller releases them
+    /// once it has stored the payload.
+    pub replaced: Vec<Uuid>,
+}
+
+/// What masking blobs again made of each, by object and encoding, for one
+/// pass over a run's payloads: a value passed from call to call is one object
+/// with a reference from each.
+#[derive(Default)]
+pub struct RemaskedBlobs(AHashMap<(Uuid, String), RemaskedBlob>);
+
+/// How large a masked leaf may be to take its reference's place in a payload,
+/// which then stays about as large as it was.
+const MAX_LEAF_IN_PLACE: usize = 1024;
+
+enum RemaskedBlob {
+    Unchanged,
+    /// Small enough to be stored in the payload.
+    Inline(Val),
+    Object {
+        object: Box<BlobObjectRecord>,
+        encoding: &'static str,
+        preview: Option<String>,
+    },
 }
 
 struct SpillStats {
@@ -906,13 +1005,7 @@ impl BlobStore {
         path: &str,
         stats: &mut SpillStats,
     ) -> Result<Val, BlobError> {
-        let db = self.scoped_db(scope);
-        let content_type = match encoding {
-            ENCODING_STRING => "text/plain",
-            ENCODING_JSON => "application/json",
-            _ => "application/octet-stream",
-        };
-        let object = self.put_object(bytes, Some(content_type), scope).await?;
+        let object = self.put_leaf(bytes, encoding, scope).await?;
 
         // Cap diagnostics paths.
         if stats.json_paths.len() < 20 {
@@ -926,29 +1019,67 @@ impl BlobStore {
                 .collect(),
         );
 
+        stats.spilled_leaves += 1;
+        stats.spilled_bytes += bytes.len();
+
+        let preview = self.make_preview(bytes, encoding);
+        self.refer_to(
+            &object,
+            encoding,
+            preview,
+            scope,
+            source,
+            source_id,
+            &json_paths,
+        )
+        .await
+    }
+
+    /// Store a leaf's bytes as an object.
+    async fn put_leaf(
+        &self,
+        bytes: &[u8],
+        encoding: &str,
+        scope: &BlobScope,
+    ) -> Result<BlobObjectRecord, BlobError> {
+        let content_type = match encoding {
+            ENCODING_STRING => "text/plain",
+            ENCODING_JSON => "application/json",
+            _ => "application/octet-stream",
+        };
+        self.put_object(bytes, Some(content_type), scope).await
+    }
+
+    /// Refer to a leaf's object from a source; returns the BlobRef typed map.
+    #[allow(clippy::too_many_arguments)]
+    async fn refer_to(
+        &self,
+        object: &BlobObjectRecord,
+        encoding: &str,
+        preview: Option<String>,
+        scope: &BlobScope,
+        source: SpillSource,
+        source_id: Option<&str>,
+        json_paths: &JsonValue,
+    ) -> Result<Val, BlobError> {
         let blob_ref = blob_db::insert_ref(
-            &db,
+            &self.scoped_db(scope),
             object.blob_object_id,
             scope.org_id,
             scope.env_id,
             source.as_str(),
             source_id,
-            Some(&json_paths),
+            Some(json_paths),
             scope.run_id,
         )
         .await?;
-
-        stats.spilled_leaves += 1;
-        stats.spilled_bytes += bytes.len();
-
-        let preview = self.make_preview(bytes, encoding);
         Ok(BlobRefVal {
             id: blob_ref.blob_ref_id,
             object_id: object.blob_object_id,
-            hash_alg: object.hash_alg,
-            hash: object.hash,
+            hash_alg: object.hash_alg.clone(),
+            hash: object.hash.clone(),
             size: object.size,
-            content_type: object.content_type,
+            content_type: object.content_type.clone(),
             preview,
             encoding: encoding.to_string(),
         }
@@ -1242,11 +1373,188 @@ impl BlobStore {
             .map_err(|_| BlobError::InvalidRef("json blob is not a valid value".to_string()))
     }
 
+    /// Mask again what `payloads` keep in blob storage, with what their run
+    /// has registered since they were spilled. An object is addressed by what
+    /// it holds, and others may refer to it, so one that has to change is
+    /// stored masked as another, which the payload then refers to.
+    ///
+    /// A payload can hold a map shaped like a reference that isn't its own:
+    /// only one recorded for the payload's source is read or replaced.
+    ///
+    /// Returns what went wrong. Whatever could be masked has been.
+    pub async fn remask_payloads(
+        &self,
+        payloads: &mut [&mut SpilledPayload],
+        scope: &BlobScope,
+        mask: &RecordMask<'_>,
+        done: &mut RemaskedBlobs,
+    ) -> Vec<BlobError> {
+        let refs: Vec<Vec<BlobRefVal>> = payloads
+            .iter()
+            .map(|spilled| {
+                let mut refs = Vec::new();
+                collect_valid_refs(&spilled.payload, &mut refs);
+                refs
+            })
+            .collect();
+        let ids: Vec<Uuid> = refs.iter().flatten().map(|blob_ref| blob_ref.id).collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let found = match self.find_refs(&ids, scope).await {
+            Ok(found) => found,
+            Err(error) => return vec![error],
+        };
+        let mut errors = Vec::new();
+
+        // The objects to read, each once.
+        let mut unread: AHashMap<(Uuid, String), &BlobObjectRecord> = AHashMap::new();
+        for (spilled, refs) in payloads.iter().zip(&refs) {
+            for blob_ref in refs.iter().filter(|r| found.is_from(r.id, spilled)) {
+                match self.readable_object(&found, blob_ref.id, scope) {
+                    Ok(object) => {
+                        let key = (object.blob_object_id, blob_ref.encoding.clone());
+                        if !done.0.contains_key(&key) {
+                            unread.insert(key, object);
+                        }
+                    }
+                    // Nothing else can read it either.
+                    Err(error) => tracing::debug!("a spilled value wasn't masked again: {error}"),
+                }
+            }
+        }
+        let room = Semaphore::new(MAX_READ_BYTES);
+        let masked: Vec<_> = unread
+            .into_iter()
+            .map(|(key, object)| {
+                let room = &room;
+                async move {
+                    let _held = room
+                        .acquire_many(read_cost(object) as u32)
+                        .await
+                        .expect("nothing closes the semaphore");
+                    let masked = self.remask_object(object, &key.1, scope, mask).await;
+                    (key, masked)
+                }
+            })
+            .collect();
+        let mut masked = stream::iter(masked).buffer_unordered(MAX_CONCURRENT_READS);
+        while let Some((key, masked)) = masked.next().await {
+            match masked {
+                Ok(masked) => {
+                    done.0.insert(key, masked);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        drop(masked);
+
+        for (spilled, refs) in payloads.iter_mut().zip(refs) {
+            let mut leaves: AHashMap<Uuid, Val> = AHashMap::new();
+            for blob_ref in refs {
+                if leaves.contains_key(&blob_ref.id) || !found.is_from(blob_ref.id, spilled) {
+                    continue;
+                }
+                let recorded = &found.refs[&blob_ref.id];
+                let key = (recorded.blob_object_id, blob_ref.encoding);
+                let leaf = match done.0.get(&key) {
+                    None | Some(RemaskedBlob::Unchanged) => continue,
+                    Some(RemaskedBlob::Inline(leaf)) => leaf.clone(),
+                    Some(RemaskedBlob::Object {
+                        object,
+                        encoding,
+                        preview,
+                    }) => {
+                        let paths = recorded.json_paths.clone().unwrap_or_default();
+                        let leaf = self
+                            .refer_to(
+                                object,
+                                encoding,
+                                preview.clone(),
+                                scope,
+                                spilled.source,
+                                Some(&spilled.source_id),
+                                &paths,
+                            )
+                            .await;
+                        match leaf {
+                            Ok(leaf) => leaf,
+                            Err(error) => {
+                                errors.push(error);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                spilled.replaced.push(blob_ref.id);
+                leaves.insert(blob_ref.id, leaf);
+            }
+            if !leaves.is_empty() {
+                replace_refs_by_id(&mut spilled.payload, &leaves);
+            }
+        }
+        errors
+    }
+
+    /// Mask what one object holds again, and store it if that changes it.
+    async fn remask_object(
+        &self,
+        object: &BlobObjectRecord,
+        encoding: &str,
+        scope: &BlobScope,
+        mask: &RecordMask<'_>,
+    ) -> Result<RemaskedBlob, BlobError> {
+        let bytes = self.read_object(object).await?;
+        let (text, encoding) = if encoding == ENCODING_JSON {
+            let json = String::from_utf8(bytes)
+                .map_err(|_| BlobError::InvalidRef("json blob is not valid UTF-8".to_string()))?;
+            let Some(masked) = mask.remask_json(&json) else {
+                return Ok(RemaskedBlob::Unchanged);
+            };
+            if masked.len() <= MAX_LEAF_IN_PLACE {
+                return decode_leaf(ENCODING_JSON, masked.into_bytes()).map(RemaskedBlob::Inline);
+            }
+            (masked, ENCODING_JSON)
+        } else {
+            let leaf = decode_leaf(encoding, bytes)?;
+            let masked = mask.mask_val(leaf.clone());
+            if masked == leaf {
+                return Ok(RemaskedBlob::Unchanged);
+            }
+            match masked {
+                Val::Str(text) if text.len() > MAX_LEAF_IN_PLACE => {
+                    ((*text).to_string(), ENCODING_STRING)
+                }
+                masked => return Ok(RemaskedBlob::Inline(masked)),
+            }
+        };
+        let object = Box::new(self.put_leaf(text.as_bytes(), encoding, scope).await?);
+        let preview = self.make_preview(text.as_bytes(), encoding);
+        Ok(RemaskedBlob::Object {
+            object,
+            encoding,
+            preview,
+        })
+    }
+
     /// Stop holding on to a blob through one reference, so GC can collect it
     /// once it has none left.
     pub async fn release_ref(&self, blob_ref_id: Uuid, scope: BlobScope) -> Result<(), BlobError> {
         let db = self.scoped_db(&scope);
         blob_db::deactivate_ref(&db, blob_ref_id).await?;
+        Ok(())
+    }
+
+    /// [`Self::release_ref`] for a reference a call's payload had. A payload can
+    /// hold a map shaped like another source's, which is left alone.
+    pub async fn release_call_ref(
+        &self,
+        blob_ref_id: Uuid,
+        call_id: Uuid,
+        scope: BlobScope,
+    ) -> Result<(), BlobError> {
+        let db = self.scoped_db(&scope);
+        blob_db::deactivate_call_ref(&db, blob_ref_id, call_id).await?;
         Ok(())
     }
 

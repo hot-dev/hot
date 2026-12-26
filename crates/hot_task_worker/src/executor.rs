@@ -737,6 +737,23 @@ impl BoxExecutor {
         Ok(Self::Docker(docker::DockerExecutor::new(1, 5)?))
     }
 
+    /// Boxes on the Docker daemon behind `socket`.
+    #[cfg(all(test, unix))]
+    pub(crate) fn docker_at(socket: &std::path::Path) -> Self {
+        let client = bollard::Docker::connect_with_socket(
+            socket.to_str().unwrap(),
+            120,
+            bollard::API_DEFAULT_VERSION,
+        );
+        Self::Docker(docker::DockerExecutor::with_client(client.unwrap()))
+    }
+
+    /// Boxes on the containerd behind `socket`.
+    #[cfg(all(test, target_os = "linux", feature = "kata"))]
+    pub(crate) async fn kata_at(socket: &std::path::Path) -> Self {
+        Self::Kata(kata::KataExecutor::connected_to(socket.to_str().unwrap()).await)
+    }
+
     /// `timings` is caller-owned (rather than constructed here) so that
     /// phase stamps made before a cancellation point survive when the
     /// caller's outer deadline drops this future mid-flight — the partial
@@ -2647,6 +2664,20 @@ finally:
                 slot_timeout_secs,
                 vmm,
             })
+        }
+
+        #[cfg(test)]
+        pub(super) async fn connected_to(socket_path: &str) -> Self {
+            Self {
+                image_maintenance: Default::default(),
+                active_images: Default::default(),
+                image_last_used: Default::default(),
+                socket_path: socket_path.to_string(),
+                channel: connect(socket_path).await.unwrap(),
+                semaphore: Arc::new(Semaphore::new(1)),
+                slot_timeout_secs: 5,
+                vmm: KataVmm::Qemu,
+            }
         }
 
         pub fn vmm(&self) -> KataVmm {

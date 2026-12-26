@@ -18,6 +18,8 @@ mod live_build_cache;
 mod local_setup;
 #[cfg(unix)]
 mod model_stream;
+#[cfg(unix)]
+mod run_endings;
 mod skill_legacy_migration;
 mod undefined_project;
 #[cfg(unix)]
