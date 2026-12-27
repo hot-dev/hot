@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "hot"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "aes-gcm",
  "ahash",
@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "hot_api"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "ahash",
  "async-stream",
@@ -3482,7 +3482,7 @@ dependencies = [
 
 [[package]]
 name = "hot_app"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "ahash",
  "askama",
@@ -3522,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "hot_cli"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "ahash",
  "base64 0.23.1",
@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "hot_docs"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "axum",
  "hot",
@@ -3578,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "hot_lsp"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3595,7 +3595,7 @@ dependencies = [
 
 [[package]]
 name = "hot_scheduler"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "ahash",
  "async-trait",
@@ -3615,7 +3615,7 @@ dependencies = [
 
 [[package]]
 name = "hot_task_worker"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "hot_worker"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "ahash",
  "chrono",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "hotbox"
-version = "3.0.31"
+version = "3.0.32"
 dependencies = [
  "clap",
  "libc",

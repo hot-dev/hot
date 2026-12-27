@@ -36,6 +36,12 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.31 to 3.0.32 {#upgrading-from-3-0-31-to-3-0-32}
+
+**No database migrations.** 3.0.32 runs on a 3.0.31 database as is. Replace the binaries and restart.
+
+The [3.0.32 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.32) list every change. There is nothing to change in your configuration.
+
 ## Upgrading from Hot 3.0.30 to 3.0.31 {#upgrading-from-3-0-30-to-3-0-31}
 
 **No database migrations.** 3.0.31 runs on a 3.0.30 database as is. Replace the binaries and restart.
