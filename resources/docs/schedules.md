@@ -387,21 +387,34 @@ Scheduled runs are tracked and visible in the Hot App alongside event-triggered 
 
 ## Missed Runs and Backfill
 
-A recurring schedule's times that pass while the scheduler is down are skipped
-by default. With `scheduler.backfill` set to `true` (`--scheduler.backfill true`
-on `hot scheduler` or `hot dev`), the scheduler queues the missed times when it
-syncs again:
+A recurring schedule's times can pass while the scheduler is down. After a short
+gap, such as a restart or an upgrade of Hot, the scheduler makes up for them when
+it's back:
+
+- The gap is short when it's no more than 5 minutes since the scheduler's last
+  sync. The scheduler syncs every 30 seconds
+  (`hot.scheduler.sync-interval-seconds`).
+- It queues at most the latest 5 missed times for each schedule. The rest are
+  dropped.
+
+After a longer gap, the missed times are skipped by default. With
+`scheduler.backfill` set to `true` (`--scheduler.backfill true` on
+`hot scheduler` or `hot dev`), the scheduler queues them after a gap of any
+length:
 
 - It counts from the later of the schedule's last run and the scheduler's last
   sync, up to now.
 - It queues at most 100 missed times for each schedule. The rest are dropped.
+
+Either way:
+
 - A schedule that has never run isn't backfilled in its first 5 minutes.
 - Each backfilled run of a metadata schedule gets `is_backfill: true`, the
   missed time as `scheduled_at`, and the time it was queued as `backfilled_at`.
   A dynamic recurring schedule is called with its `args` as usual.
 
-One-time schedules don't depend on this setting. One that came due while the
-scheduler was down runs when the scheduler is back.
+One-time schedules don't depend on the gap or this setting. One that came due
+while the scheduler was down runs when the scheduler is back.
 
 Backfilled runs arrive together, so a handler that must not repeat work should
 check `event.is_backfill` or `event.scheduled_at`.
