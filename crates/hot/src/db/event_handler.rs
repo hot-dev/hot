@@ -700,6 +700,24 @@ impl EventHandler {
         }
     }
 
+    /// The same handlers, read from the database whatever is cached.
+    pub async fn read_event_handlers_by_env_and_event_type(
+        db: &crate::db::DatabasePool,
+        env_id: &Uuid,
+        event_type: &str,
+    ) -> Result<Vec<EventHandler>, EventHandlerError> {
+        match db {
+            crate::db::DatabasePool::Postgres(pool) => {
+                Self::get_event_handlers_by_env_and_event_type_postgres(pool, env_id, event_type)
+                    .await
+            }
+            crate::db::DatabasePool::Sqlite(pool) => {
+                Self::get_event_handlers_by_env_and_event_type_sqlite(pool, env_id, event_type)
+                    .await
+            }
+        }
+    }
+
     async fn get_event_handlers_by_env_and_event_type_sqlite(
         db: &Pool<Sqlite>,
         env_id: &Uuid,
