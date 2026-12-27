@@ -312,9 +312,11 @@ Each PostgreSQL-backed process sizes its pool with `hot.db.max-connections`
   value sets the process's pool size directly — allowing API, App, scheduler,
   and worker processes to scale up or down independently (a singleton scheduler
   always keeps at least `2` connections: one for its advisory lock and one for
-  normal queries). When unset or `auto`, Hot derives the pool size from local
-  worker/task execution concurrency plus `hot.db.reserved-connections`
-  (`HOT_DB_RESERVED_CONNECTIONS`, default `4`), clamped between `10` and `50`.
+  normal queries). When unset or `auto`, Hot derives the pool size from the
+  runs and tasks the process holds at once, executing or waiting, plus
+  `hot.db.reserved-connections` (`HOT_DB_RESERVED_CONNECTIONS`, default `4`),
+  clamped between `10` and `50`. A default worker holds 16 runs, so its pool is
+  `20`.
 - **`hot.db.min-connections`**: Warm connections kept open per process so the
   first query after an idle period doesn't pay a TLS handshake and session
   setup. Clamped to the process's `max_connections`; set it to `0` if you run

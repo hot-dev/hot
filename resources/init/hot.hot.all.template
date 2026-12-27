@@ -77,7 +77,7 @@ hot.db.schema "hot"
 hot.db.statement-timeout-ms Int(::env/get("HOT_DB_STATEMENT_TIMEOUT_MS", "30000"))
 hot.db.lock-timeout-ms Int(::env/get("HOT_DB_LOCK_TIMEOUT_MS", "5000"))
 // PostgreSQL only: connection pool sizing per process.
-// max-connections: "auto" derives from worker/task concurrency + reserved-connections (floor 10, cap 50);
+// max-connections: "auto" derives from the runs and tasks held at once + reserved-connections (floor 10, cap 50);
 // an explicit integer sets the pool size directly for any process (including API and App).
 hot.db.max-connections ::env/get("HOT_DB_MAX_CONNECTIONS", "auto")
 hot.db.reserved-connections Int(::env/get("HOT_DB_RESERVED_CONNECTIONS", "4"))
