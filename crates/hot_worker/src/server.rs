@@ -4535,11 +4535,17 @@ async fn hydrate_event_message_from_db(
     })
 }
 
+/// Whether an event with nothing to run waits for a deployment: one is under
+/// way, or the environment's handlers for the event aren't the ones in `found`
+/// any more. A build can finish activating after `found` was read and before the
+/// first check, which then sees no deployment. Its handlers are what the event
+/// is for.
 async fn should_defer_missing_event_handlers(
     worker_id: usize,
     db: &DatabasePool,
     env_id: &Uuid,
     event_type: &str,
+    found: &[Uuid],
     infra_retry_backoff_ms: u64,
 ) -> Result<bool, WorkerError> {
     let deployment_in_progress = Build::has_deployment_in_progress(db, env_id)
@@ -4558,9 +4564,30 @@ async fn should_defer_missing_event_handlers(
             "hot.dev: WORKER {} deferring event '{}' while bundle deployment preparation is in progress",
             worker_id, event_type
         );
+        return Ok(true);
     }
 
-    Ok(deployment_in_progress)
+    let now = EventHandler::read_event_handlers_by_env_and_event_type(db, env_id, event_type)
+        .await
+        .map_err(|e| {
+            let err_msg = format!(
+                "Failed to look again for event handlers for '{}': {}",
+                event_type, e
+            );
+            error!("hot.dev: WORKER {} {}", worker_id, err_msg);
+            worker_infrastructure_retry_error(err_msg, infra_retry_backoff_ms)
+        })?;
+    let appeared = now
+        .iter()
+        .any(|handler| !found.contains(&handler.event_handler_id));
+    if appeared {
+        info!(
+            "hot.dev: WORKER {} deferring event '{}': a build went live while its handlers were looked up",
+            worker_id, event_type
+        );
+    }
+
+    Ok(appeared)
 }
 
 async fn acknowledge_unhandled_event_if_stable(
@@ -4568,6 +4595,7 @@ async fn acknowledge_unhandled_event_if_stable(
     db: &DatabasePool,
     env_id: &Uuid,
     event_type: &str,
+    found: &[Uuid],
     err_msg: String,
     infra_retry_backoff_ms: u64,
 ) -> Result<(), WorkerError> {
@@ -4576,6 +4604,7 @@ async fn acknowledge_unhandled_event_if_stable(
         db,
         env_id,
         event_type,
+        found,
         infra_retry_backoff_ms,
     )
     .await?
@@ -12107,6 +12136,7 @@ pub async fn run_with_components_shared_context_and_db(
 
                                                 match handlers_result {
                                                     Ok((target_build_id, mut all_handlers)) => {
+                                                        let found: Vec<Uuid> = all_handlers.iter().map(|handler| handler.event_handler_id).collect();
                                                         // A retry belongs to the handler whose run failed, not to
                                                         // the whole event. If a redeploy removed that handler,
                                                         // nothing is left to retry. When `target_project_id` is
@@ -12155,6 +12185,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 db,
                                                                 &env_id,
                                                                 &event_message.body.event.event_type,
+                                                                &found,
                                                                 err_msg,
                                                                 infra_retry_backoff_ms,
                                                             ).await?;
@@ -12246,7 +12277,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                                 "Function '{}' not found in any deployed build. This may be due to cache issues - try redeploying the build.",
                                                                                 target_fn
                                                                             );
-                                                                            let deploying = should_defer_missing_event_handlers(worker_id, db, &env_id, &event_message.body.event.event_type, infra_retry_backoff_ms).await?;
+                                                                            let deploying = should_defer_missing_event_handlers(worker_id, db, &env_id, &event_message.body.event.event_type, &found, infra_retry_backoff_ms).await?;
                                                                             let call_handler = if event_message.body.event.event_type == "hot:call" && !deploying {
                                                                                 handler_for_missing_function(db, &once_handlers, target_project_id).await
                                                                                     .map_err(|e| worker_infrastructure_retry_error(e, infra_retry_backoff_ms.max(5_000)))?
@@ -12306,6 +12337,7 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 db,
                                                                 &env_id,
                                                                 &event_message.body.event.event_type,
+                                                                &found,
                                                                 err_msg,
                                                                 infra_retry_backoff_ms,
                                                             ).await?;
@@ -19728,6 +19760,7 @@ handler fn () { initialized }
             &db,
             &test_data.env_id,
             "slack:post",
+            &[],
             "No event handlers found for event type 'slack:post'".to_string(),
             0,
         )
@@ -19773,6 +19806,7 @@ handler fn () { initialized }
             &db,
             &test_data.env_id,
             "slack:post",
+            &[],
             "No event handlers found for event type 'slack:post'".to_string(),
             250,
         )
@@ -19938,6 +19972,83 @@ fn (event) {{ "{name}" }}
         held.release().await;
     }
 
+    /// A build that goes live after the lookup, and before the check for a
+    /// deployment, leaves neither: the event has to be looked up again.
+    #[tokio::test]
+    async fn missing_event_handlers_defer_when_a_build_just_went_live() {
+        let (db, db_path) = migrated_sqlite_file_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let look = || {
+            EventHandler::get_event_handlers_by_env_and_event_type(&db, &data.env_id, "slack:post")
+        };
+        let missing = async |found: &[Uuid]| {
+            acknowledge_unhandled_event_if_stable(
+                0,
+                &db,
+                &data.env_id,
+                "slack:post",
+                found,
+                "No event handlers found for event type 'slack:post'".to_string(),
+                250,
+            )
+            .await
+        };
+        let go_live = async |hash: &str| {
+            let build = Uuid::now_v7();
+            Build::insert_build(
+                &db,
+                &build,
+                &data.project_id,
+                hash,
+                0,
+                Build::BUILD_TYPE_BUNDLE,
+                &data.user_id,
+            )
+            .await
+            .unwrap();
+            let handler = Uuid::now_v7();
+            EventHandler::insert_event_handler(
+                &db,
+                &handler,
+                &build,
+                "slack:post",
+                "::app::slack",
+                "posted",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            Build::activate_build_directly(&db, &build, &data.user_id)
+                .await
+                .unwrap();
+            handler
+        };
+        let is_deferred = |result: Result<(), WorkerError>| {
+            result.is_err_and(|e| e.downcast_ref::<QueueInfrastructureError>().is_some())
+        };
+
+        assert!(look().await.unwrap().is_empty());
+        let first = go_live("first").await;
+        assert!(is_deferred(missing(&[]).await));
+
+        // An event whose own handler is gone, such as a retry's, isn't held up
+        // by the handlers it saw, only by ones that came since.
+        assert!(missing(&[first]).await.is_ok());
+        let second = go_live("second").await;
+        assert!(is_deferred(missing(&[first]).await));
+        assert!(missing(&[second]).await.is_ok());
+
+        if let DatabasePool::Sqlite(pool) = &db {
+            pool.close().await;
+        }
+        let _ = std::fs::remove_file(db_path);
+    }
+
     /// Deployed builds sort first in the environment's build list, so one
     /// pending behind them must still count, however many there are.
     #[tokio::test]
@@ -19994,6 +20105,7 @@ fn (event) {{ "{name}" }}
             &db,
             &test_data.env_id,
             "slack:post",
+            &[],
             "No event handlers found for event type 'slack:post'".to_string(),
             250,
         )
