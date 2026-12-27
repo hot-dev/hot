@@ -4,6 +4,7 @@
 //! Tokio does not inherit task locals into spawned tasks: use `with_scope` on
 //! the database handle or explicitly carry the scope when spawning work.
 
+use sqlx::Row;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -143,6 +144,36 @@ impl DatabaseScope {
             .execute(connection)
             .await?;
         Ok(())
+    }
+
+    /// Read one number under the current scope, bound to `id` as `$1`, then
+    /// apply this scope, in one exchange: for a transaction that holds a lock
+    /// others wait for. `sql` is materialized, so it has read its last row
+    /// before the scope changes.
+    pub(crate) async fn apply_after_reading(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        sql: &'static str,
+        id: Uuid,
+    ) -> Result<i64, sqlx::Error> {
+        self.validate()?;
+        let (mode, org, env, orgs, envs, operation, user) = self.settings();
+        let statement = format!(
+            "WITH reading(number) AS MATERIALIZED ({sql}) \
+             SELECT number, hot.apply_scope($2, $3, $4, $5, $6, $7, $8) FROM reading"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(id)
+            .bind(mode)
+            .bind(org)
+            .bind(env)
+            .bind(orgs)
+            .bind(envs)
+            .bind(operation)
+            .bind(user)
+            .fetch_one(connection)
+            .await?
+            .try_get(0)
     }
 
     pub fn is_read_only(&self) -> bool {
