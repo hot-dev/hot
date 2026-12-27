@@ -351,7 +351,7 @@ These set what a CLI command does when you don't pass the flag.
 | Setting | Description | Default |
 |---------|-------------|---------|
 | `hot.db.statement-timeout-ms` | PostgreSQL statement timeout | `30000` |
-| `hot.db.lock-timeout-ms` | PostgreSQL lock timeout | `5000` |
+| `hot.db.lock-timeout-ms` | PostgreSQL lock timeout. Store, file and trace writes that hit it while other writes of the same organization go first are tried again for about 20 seconds | `5000` |
 | `hot.db.max-connections` | Maximum PostgreSQL connections per process. `auto` derives from worker/task concurrency plus `hot.db.reserved-connections` (floor `10`, cap `50`); an explicit integer sets the pool size directly. Also `HOT_DB_MAX_CONNECTIONS` | `auto` |
 | `hot.db.reserved-connections` | Extra connections added to the derived PostgreSQL pool when `hot.db.max-connections` is `auto`. Also `HOT_DB_RESERVED_CONNECTIONS` | `4` |
 | `hot.db.min-connections` | Warm PostgreSQL connections kept open per process, clamped to the pool maximum. `0` disables. Also `HOT_DB_MIN_CONNECTIONS` | `2` |

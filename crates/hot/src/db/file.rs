@@ -35,6 +35,58 @@ enum StorageWriteTransaction {
     Sqlite(sqlx::Transaction<'static, sqlx::Sqlite>),
 }
 
+/// Admit a file of `new_size` bytes against the account's storage limit, under
+/// the account lock when it has one, and leave the transaction in the scope of
+/// the file's owner.
+async fn admit_postgres_file(
+    conn: &mut sqlx::PgConnection,
+    root_id: Uuid,
+    (org_id, env_id, file_id, new_size): (Uuid, Option<Uuid>, Option<Uuid>, i64),
+) -> Result<(), crate::store::quota::AdmissionError> {
+    // Decide on the plan before locking: an unlimited account needs
+    // neither the root lock nor a total over every active file.
+    let plan: Option<serde_json::Value> = sqlx::query_scalar(
+                "SELECT CASE WHEN op.status_id = 1 THEN COALESCE(p.features,'{}'::jsonb) ELSE '{}'::jsonb END FROM org_plan op JOIN plan p ON p.plan_uuid=op.plan_uuid WHERE op.org_id=$1"
+            ).bind(root_id).fetch_optional(&mut *conn).await?.flatten();
+    let overrides: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT features FROM org WHERE org_id=$1")
+            .bind(root_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if storage_limit(plan.as_ref(), overrides.as_ref()) >= 0 {
+        // NO KEY UPDATE serializes quota writers without blocking the
+        // foreign-key checks of inserts that reference the org.
+        let overrides: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT features FROM org WHERE org_id=$1 FOR NO KEY UPDATE")
+                .bind(root_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        // The account's active file bytes, kept per environment and
+        // organization by triggers on `file` (migration 016).
+        let counted: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(u.active_bytes),0)::bigint FROM usage_file u JOIN org o ON o.org_id=u.org_id WHERE o.org_id=$1 OR o.parent_org_id=$1"
+                ).bind(root_id).fetch_one(&mut *conn).await?;
+        let replaced: Option<i64> = match file_id {
+            Some(file_id) => {
+                sqlx::query_scalar("SELECT size FROM file WHERE file_id=$1 AND active")
+                    .bind(file_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            None => None,
+        };
+        // The usage besides the file this write replaces.
+        let usage = counted - replaced.unwrap_or(0);
+        validate_storage_limit(plan.as_ref(), overrides.as_ref(), usage, new_size, replaced)?;
+    }
+    let scope = match env_id {
+        Some(env_id) => DatabaseScope::Environment { org_id, env_id },
+        None => DatabaseScope::Organization { org_id },
+    };
+    scope.apply_to_connection(conn).await?;
+    Ok(())
+}
+
 async fn begin_storage_write(
     db: &DatabasePool,
     org_id: Uuid,
@@ -71,59 +123,19 @@ async fn begin_storage_write(
     });
     match &billing {
         DatabasePool::Postgres(pool) => {
-            let mut tx = pool.begin().await.map_err(fwe)?;
-            // Decide on the plan before locking: an unlimited account needs
-            // neither the root lock nor a total over every active file.
-            let plan: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT CASE WHEN op.status_id = 1 THEN COALESCE(p.features,'{}'::jsonb) ELSE '{}'::jsonb END FROM org_plan op JOIN plan p ON p.plan_uuid=op.plan_uuid WHERE op.org_id=$1"
-            ).bind(root_id).fetch_optional(&mut *tx).await.map_err(fwe)?.flatten();
-            let overrides: Option<serde_json::Value> =
-                sqlx::query_scalar("SELECT features FROM org WHERE org_id=$1")
-                    .bind(root_id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(fwe)?;
-            if storage_limit(plan.as_ref(), overrides.as_ref()) >= 0 {
-                // NO KEY UPDATE serializes quota writers without blocking the
-                // foreign-key checks of inserts that reference the org.
-                let overrides: Option<serde_json::Value> = sqlx::query_scalar(
-                    "SELECT features FROM org WHERE org_id=$1 FOR NO KEY UPDATE",
-                )
-                .bind(root_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(fwe)?;
-                // The account's active file bytes, kept per environment and
-                // organization by triggers on `file` (migration 016).
-                let counted: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(SUM(u.active_bytes),0)::bigint FROM usage_file u JOIN org o ON o.org_id=u.org_id WHERE o.org_id=$1 OR o.parent_org_id=$1"
-                ).bind(root_id).fetch_one(&mut *tx).await.map_err(fwe)?;
-                let replaced: Option<i64> = match file_id {
-                    Some(file_id) => {
-                        sqlx::query_scalar("SELECT size FROM file WHERE file_id=$1 AND active")
-                            .bind(file_id)
-                            .fetch_optional(&mut *tx)
-                            .await
-                            .map_err(fwe)?
+            // Nothing is written yet, so a busy account lock is asked for again.
+            let mut patience = crate::store::quota::Patience::new();
+            loop {
+                let mut tx = pool.begin().await.map_err(fwe)?;
+                let write = (org_id, env_id, file_id, new_size);
+                match admit_postgres_file(&mut tx, root_id, write).await {
+                    Ok(()) => return Ok(StorageWriteTransaction::Postgres(tx)),
+                    Err(error) => {
+                        let _ = tx.rollback().await;
+                        patience.wait(error).await.map_err(fwe)?;
                     }
-                    None => None,
-                };
-                // The usage besides the file this write replaces.
-                let usage = counted - replaced.unwrap_or(0);
-                validate_storage_limit(
-                    plan.as_ref(),
-                    overrides.as_ref(),
-                    usage,
-                    new_size,
-                    replaced,
-                )?;
+                }
             }
-            let scope = match env_id {
-                Some(env_id) => DatabaseScope::Environment { org_id, env_id },
-                None => DatabaseScope::Organization { org_id },
-            };
-            scope.apply_to_connection(&mut tx).await.map_err(fwe)?;
-            Ok(StorageWriteTransaction::Postgres(tx))
         }
         DatabasePool::Sqlite(pool) => {
             // A deferred transaction that reads first can't wait for the
@@ -170,7 +182,8 @@ async fn begin_storage_write(
                     usage,
                     new_size,
                     replaced,
-                )?;
+                )
+                .map_err(fwe)?;
             }
             Ok(StorageWriteTransaction::Sqlite(tx))
         }
@@ -195,16 +208,16 @@ fn validate_storage_limit(
     usage: i64,
     size: i64,
     replaced: Option<i64>,
-) -> Result<(), FileWriteError> {
+) -> Result<(), String> {
     if replaced.is_some_and(|replaced| size <= replaced) {
         return Ok(());
     }
     let limit = storage_limit(plan, overrides);
     if limit >= 0 && usage.checked_add(size).is_none_or(|total| total > limit) {
-        return Err(fwe(format!(
+        return Err(format!(
             "{STORAGE_QUOTA_EXCEEDED}: account usage {} + file {} > limit {}",
             usage, size, limit
-        )));
+        ));
     }
     Ok(())
 }

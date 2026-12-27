@@ -32,8 +32,6 @@ pub(crate) struct Budget {
     used: i64,
     limit: i64,
     root_id: Uuid,
-    org_id: Uuid,
-    env_id: Uuid,
     kind: QuotaKind,
 }
 impl Budget {
@@ -46,27 +44,7 @@ impl Budget {
         }
         Ok(())
     }
-    /// Read counters after merged call UPSERT payloads under the held root lock, restoring
-    /// exact environment scope before returning. The caller commits only on Ok.
-    pub(crate) async fn check_postgres(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
-        if self.limit < 0 {
-            return Ok(());
-        }
-        DatabaseScope::Maintenance {
-            operation: MaintenanceOperation::Billing,
-            org_id: Some(self.root_id),
-        }
-        .apply_to_connection(conn)
-        .await
-        .map_err(|e| e.to_string())?;
-        let total = sqlx::query_scalar(sqlx::AssertSqlSafe(self.kind.usage_sql()))
-            .bind(self.root_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| e.to_string());
-        narrow_postgres(conn, self.org_id, self.env_id).await?;
-        self.check_total(total?)
-    }
+    /// Read the counters after a batch of call writes, under the held writer lock.
     pub(crate) async fn check_sqlite(
         &self,
         conn: &mut sqlx::SqliteConnection,
@@ -157,81 +135,222 @@ fn limit(plan: Option<String>, overrides: Option<String>, kind: QuotaKind) -> Re
         .ok_or_else(|| "Missing account store limit".into())
 }
 
-macro_rules! begin {
-    ($name:ident,$transaction:ty,$variant:ident,$begin:expr,$lock:literal,$narrow:expr) => {
-        pub(crate) async fn $name(db:&DatabasePool,org:Uuid,env:Uuid,kind:QuotaKind)
-            -> Result<($transaction,Budget),String> {
-            let root=root_for(db,org,env).await?;
-            let billing=db.with_scope(DatabaseScope::Maintenance { operation:MaintenanceOperation::Billing,org_id:Some(root) });
-            let DatabasePool::$variant(pool)=&billing else { return Err("Incorrect store database backend".into()); };
-            let mut tx=$begin(pool,kind).await.map_err(|e| e.to_string())?;
-            let overrides:Option<String>=sqlx::query_scalar("SELECT CAST(features AS TEXT) FROM org WHERE org_id=$1")
-                .bind(root).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?;
-            let plan:Option<String>=sqlx::query_scalar("SELECT CASE WHEN op.status_id = 1 THEN CAST(COALESCE(p.features,'{}') AS TEXT) ELSE '{}' END FROM org_plan op JOIN plan p ON p.plan_uuid=op.plan_uuid WHERE op.org_id=$1")
-                .bind(root).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
-            let limit=limit(plan,overrides,kind)?;
-            // Unlimited accounts need neither the sibling-serializing account
-            // lock nor a recount of every stored byte in the account.
-            let used:i64=if limit<0 { 0 } else {
-                // Every limited write, traces included, takes the account lock.
-                // Under SERIALIZABLE instead, any two overlapping trace batches
-                // in one account read the shared usage sum and write a slot of
-                // it, so one aborts with 40001 and a busy account exhausts its
-                // retries and re-runs handlers.
-                sqlx::query($lock).bind(root).execute(&mut *tx).await.map_err(|e|e.to_string())?;
-                sqlx::query_scalar(sqlx::AssertSqlSafe(kind.usage_sql()))
-                    .bind(root).fetch_one(&mut *tx).await.map_err(|e|e.to_string())?
-            };
-            $narrow(&mut tx,org,env).await?;
-            Ok((tx,Budget {used,limit,root_id:root,org_id:org,env_id:env,kind}))
+const OVERRIDES_SQL: &str = "SELECT CAST(features AS TEXT) FROM org WHERE org_id=$1";
+const PLAN_SQL: &str = "SELECT CASE WHEN op.status_id = 1 THEN CAST(COALESCE(p.features,'{}') AS TEXT) ELSE '{}' END FROM org_plan op JOIN plan p ON p.plan_uuid=op.plan_uuid WHERE op.org_id=$1";
+
+/// How long a write keeps asking for a busy account lock. One wait ends at
+/// `db.lock-timeout-ms`, 5 seconds by default. Many writers of one account on a
+/// slow database can queue for longer than that, and none of them has failed.
+pub(crate) const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Why a write was not admitted.
+#[derive(Debug)]
+pub(crate) struct AdmissionError {
+    pub(crate) message: String,
+    /// Another transaction was in the way: nothing is wrong with this write,
+    /// and the same transaction can succeed when it is tried again.
+    pub(crate) contended: bool,
+}
+impl From<sqlx::Error> for AdmissionError {
+    fn from(error: sqlx::Error) -> Self {
+        // Serialization failure, deadlock, lock timeout.
+        let contended = matches!(&error, sqlx::Error::Database(e)
+            if matches!(e.code().as_deref(), Some("40001" | "40P01" | "55P03")));
+        Self {
+            message: error.to_string(),
+            contended,
         }
-    };
+    }
+}
+impl From<String> for AdmissionError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            contended: false,
+        }
+    }
+}
+impl From<&str> for AdmissionError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
 }
 
-async fn narrow_postgres(
+/// Decides whether a transaction that failed is tried again.
+pub(crate) struct Patience {
+    started: tokio::time::Instant,
+    pause: std::time::Duration,
+}
+impl Patience {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            pause: std::time::Duration::from_millis(5),
+        }
+    }
+    /// Wait a moment before the next try when another transaction was in the
+    /// way. Any other error, or a busy one after [`LOCK_PATIENCE`], comes back.
+    /// The failed transaction must have rolled back.
+    pub(crate) async fn wait(&mut self, error: AdmissionError) -> Result<(), String> {
+        if !error.contended || self.started.elapsed() >= LOCK_PATIENCE {
+            return Err(error.message);
+        }
+        tracing::debug!(error = %error.message, "Account is busy; trying the write again");
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(std::time::Duration::from_millis(250));
+        Ok(())
+    }
+}
+
+/// Begin a store write, waiting for the account lock as long as
+/// [`LOCK_PATIENCE`] allows. Nothing is written yet, so trying again is safe.
+pub(crate) async fn begin_postgres(
+    db: &DatabasePool,
+    org: Uuid,
+    env: Uuid,
+    kind: QuotaKind,
+) -> Result<(crate::db::ScopedPgTransaction, Budget), String> {
+    let mut patience = Patience::new();
+    loop {
+        match try_begin_postgres(db, org, env, kind).await {
+            Ok(begun) => return Ok(begun),
+            Err(error) => patience.wait(error).await?,
+        }
+    }
+}
+
+/// Begin a write: verify who owns the environment, read the account's limit
+/// and, when it has one, lock the account and read what it uses. The
+/// transaction comes back in the environment's scope.
+///
+/// The account's other writers wait for as long as this transaction holds the
+/// lock, so everything that can happen before it does, and a caller should
+/// commit in as few statements as it can.
+pub(crate) async fn try_begin_postgres(
+    db: &DatabasePool,
+    org: Uuid,
+    env: Uuid,
+    kind: QuotaKind,
+) -> Result<(crate::db::ScopedPgTransaction, Budget), AdmissionError> {
+    let root = root_for(db, org, env).await?;
+    let billing = db.with_scope(DatabaseScope::Maintenance {
+        operation: MaintenanceOperation::Billing,
+        org_id: Some(root),
+    });
+    let DatabasePool::Postgres(pool) = &billing else {
+        return Err("Incorrect store database backend".into());
+    };
+    let environment = DatabaseScope::Environment {
+        org_id: org,
+        env_id: env,
+    };
+    let mut tx = pool.begin().await?;
+    match admit(&mut tx, root, environment, kind).await {
+        Ok(budget) => Ok((tx, budget)),
+        Err(error) => {
+            // Dropping the transaction would close its connection, and a busy
+            // database would have to open another for every try.
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+async fn admit(
     tx: &mut sqlx::PgConnection,
-    org_id: Uuid,
-    env_id: Uuid,
-) -> Result<(), String> {
-    DatabaseScope::Environment { org_id, env_id }
-        .apply_to_connection(tx)
-        .await
-        .map_err(|e| e.to_string())
+    root: Uuid,
+    environment: DatabaseScope,
+    kind: QuotaKind,
+) -> Result<Budget, AdmissionError> {
+    let overrides: Option<String> = sqlx::query_scalar(OVERRIDES_SQL)
+        .bind(root)
+        .fetch_one(&mut *tx)
+        .await?;
+    let plan: Option<String> = sqlx::query_scalar(PLAN_SQL)
+        .bind(root)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let limit = limit(plan, overrides, kind)?;
+    // Unlimited accounts need neither the sibling-serializing account lock nor
+    // a recount of every stored byte in the account.
+    let used = if limit < 0 {
+        environment.apply_to_connection(tx).await?;
+        0
+    } else {
+        // Every limited write, traces included, takes the account lock. Under
+        // SERIALIZABLE instead, any two overlapping trace batches in one
+        // account read the shared usage sum and write a slot of it, so one
+        // aborts with 40001 and a busy account exhausts its retries and
+        // re-runs handlers.
+        sqlx::query("SELECT org_id FROM org WHERE org_id=$1 FOR NO KEY UPDATE")
+            .bind(root)
+            .execute(&mut *tx)
+            .await?;
+        // A statement of its own: the lock's snapshot is from before the wait,
+        // and misses what the previous holder committed.
+        environment
+            .apply_after_reading(tx, kind.usage_sql(), root)
+            .await?
+    };
+    Ok(Budget {
+        used,
+        limit,
+        root_id: root,
+        kind,
+    })
 }
-async fn narrow_sqlite(_: &mut sqlx::SqliteConnection, _: Uuid, _: Uuid) -> Result<(), String> {
-    Ok(())
-}
-async fn begin_postgres_tx(
-    pool: &crate::db::ScopedPgPool,
-    _kind: QuotaKind,
-) -> Result<crate::db::ScopedPgTransaction, sqlx::Error> {
-    pool.begin().await
-}
+
 /// Admission reads before it writes. A deferred SQLite transaction that has
 /// read cannot wait for the writer lock: its first write fails at once with
 /// SQLITE_BUSY instead of honoring busy_timeout. Take the writer lock up front.
-async fn begin_sqlite_tx(
-    pool: &sqlx::SqlitePool,
-    _kind: QuotaKind,
-) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
-    pool.begin_with("BEGIN IMMEDIATE").await
+pub(crate) async fn begin_sqlite(
+    db: &DatabasePool,
+    org: Uuid,
+    env: Uuid,
+    kind: QuotaKind,
+) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, Budget), String> {
+    let root = root_for(db, org, env).await?;
+    let DatabasePool::Sqlite(pool) = db else {
+        return Err("Incorrect store database backend".into());
+    };
+    let begin = async || -> Result<_, sqlx::Error> {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let overrides: Option<String> = sqlx::query_scalar(OVERRIDES_SQL)
+            .bind(root)
+            .fetch_one(&mut *tx)
+            .await?;
+        let plan: Option<String> = sqlx::query_scalar(PLAN_SQL)
+            .bind(root)
+            .fetch_optional(&mut *tx)
+            .await?;
+        Ok((tx, overrides, plan))
+    };
+    let (mut tx, overrides, plan) = begin().await.map_err(|e| e.to_string())?;
+    let limit = limit(plan, overrides, kind)?;
+    let used = if limit < 0 {
+        0
+    } else {
+        sqlx::query("UPDATE org SET updated_at=updated_at WHERE org_id=$1")
+            .bind(root)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(kind.usage_sql()))
+            .bind(root)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    Ok((
+        tx,
+        Budget {
+            used,
+            limit,
+            root_id: root,
+            kind,
+        },
+    ))
 }
-begin!(
-    begin_postgres,
-    crate::db::ScopedPgTransaction,
-    Postgres,
-    begin_postgres_tx,
-    "SELECT org_id FROM org WHERE org_id=$1 FOR NO KEY UPDATE",
-    narrow_postgres
-);
-begin!(
-    begin_sqlite,
-    sqlx::Transaction<'static, sqlx::Sqlite>,
-    Sqlite,
-    begin_sqlite_tx,
-    "UPDATE org SET updated_at=updated_at WHERE org_id=$1",
-    narrow_sqlite
-);
 
 #[cfg(test)]
 mod tests {
@@ -292,5 +411,25 @@ mod tests {
         budget.check_sqlite(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
         release.await.unwrap();
+    }
+
+    /// Every busy try is repeated until the patience ends; nothing else is.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_contended_write_is_tried_again_and_not_forever() {
+        let busy = || AdmissionError {
+            message: "canceling statement due to lock timeout".into(),
+            contended: true,
+        };
+        let mut patience = Patience::new();
+        assert!(patience.wait("Account limit reached".into()).await.is_err());
+        let started = tokio::time::Instant::now();
+        let mut tries = 0;
+        while patience.wait(busy()).await.is_ok() {
+            tries += 1;
+        }
+        assert!(tries > 10, "{tries}");
+        let waited = started.elapsed();
+        assert!(waited >= LOCK_PATIENCE, "{waited:?}");
+        assert!(waited < LOCK_PATIENCE * 2, "{waited:?}");
     }
 }

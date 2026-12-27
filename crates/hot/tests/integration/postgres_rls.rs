@@ -2018,6 +2018,36 @@ async fn scoped_pool_enforces_isolation_under_a_restricted_login()
     .map_err(|e| format!("claim beside an in-flight counter change: {e:?}"))?;
     assert!(claimed);
     in_flight.rollback().await?;
+    // A cancel that commits while a limited claim is being admitted wins: the
+    // claim finds the task taken, and leaves no admitted run behind.
+    let mut cancel = a.begin().await?;
+    sqlx::query("UPDATE task SET task_status_id=5,stop_time=now() WHERE task_id=$1")
+        .bind(enqueued[1])
+        .execute(&mut *cancel)
+        .await?;
+    let (claim_db, cancelled) = (db_a.clone(), enqueued[1]);
+    let losing = tokio::spawn(async move {
+        db::Task::claim_for_worker_with_quota(&claim_db, &cancelled, "late", container_reserve)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !losing.is_finished(),
+        "the claim must wait for the uncommitted cancel"
+    );
+    cancel.commit().await?;
+    assert!(
+        !losing
+            .await?
+            .map_err(|e| format!("claim of a cancelled task: {e:?}"))?
+    );
+    let (status, admissions): (i16, i64) = sqlx::query_as(
+        "SELECT t.task_status_id::smallint, (SELECT count(*) FROM hot.run_admission r WHERE r.run_id=t.task_id) FROM hot.task t WHERE t.task_id=$1",
+    )
+    .bind(enqueued[1])
+    .fetch_one(&admin)
+    .await?;
+    assert_eq!((status, admissions), (5, 0));
     sqlx::query("DELETE FROM hot.task WHERE task_id=ANY($1)")
         .bind(enqueued.to_vec())
         .execute(&admin)

@@ -533,6 +533,46 @@ pub struct DatabaseWriter {
     pressure_stats: Option<Arc<DatabaseWriterPressureStats>>,
 }
 
+/// Write a batch of calls: `$1` is an array of call objects. Gives the rows it
+/// wrote and their bytes before and after, as the `usage_storage` triggers
+/// count them, so the caller can check the account's limit without reading the
+/// counters again. A call that belongs to another run is left alone.
+const UPSERT_CALLS_SQL: &str = r#"
+WITH written AS (
+INSERT INTO hot.call (call_id, run_id, parent_call_id, function_name, static_scope, runtime_path, call_depth, args, return_value, error, flow, file, line, "column", position, start_time, stop_time, duration_us, size, env_id)
+SELECT call_id, run_id, parent_call_id, function_name, static_scope, runtime_path, call_depth, args::jsonb, return_value::jsonb, error, flow::jsonb, file, line, "column", position, start_time, stop_time, duration_us,
+    COALESCE(octet_length(args::jsonb::text),0) + COALESCE(octet_length(return_value::jsonb::text),0) + COALESCE(octet_length(error),0) + COALESCE(octet_length(flow::jsonb::text),0) + 50, env_id
+FROM jsonb_to_recordset($1::jsonb) AS c(call_id uuid, run_id uuid, parent_call_id uuid, function_name text, static_scope text, runtime_path text, call_depth integer, args text, return_value text, error text, flow text, file text, line bigint, "column" bigint, position bigint, start_time timestamptz, stop_time timestamptz, duration_us bigint, env_id uuid)
+ON CONFLICT (call_id) DO UPDATE SET
+    stop_time = COALESCE(EXCLUDED.stop_time, hot.call.stop_time),
+    return_value = COALESCE(EXCLUDED.return_value, hot.call.return_value),
+    error = COALESCE(EXCLUDED.error, hot.call.error),
+    flow = COALESCE(EXCLUDED.flow, hot.call.flow),
+    duration_us = COALESCE(EXCLUDED.duration_us, hot.call.duration_us),
+    -- A stop flushed after its start carries the stop time as a NOT NULL
+    -- placeholder, so the earlier start always wins.
+    start_time = LEAST(hot.call.start_time, EXCLUDED.start_time),
+    parent_call_id = COALESCE(EXCLUDED.parent_call_id, hot.call.parent_call_id),
+    -- Use NULLIF to treat 'unknown' as NULL, preferring real function names
+    function_name = COALESCE(NULLIF(EXCLUDED.function_name, 'unknown'), NULLIF(hot.call.function_name, 'unknown'), 'unknown'),
+    static_scope = COALESCE(NULLIF(EXCLUDED.static_scope, 'unknown'), NULLIF(hot.call.static_scope, 'unknown'), 'unknown'),
+    runtime_path = COALESCE(NULLIF(EXCLUDED.runtime_path, 'unknown'), NULLIF(hot.call.runtime_path, 'unknown'), 'unknown'),
+    call_depth = CASE WHEN EXCLUDED.call_depth = 0 AND hot.call.call_depth != 0 THEN hot.call.call_depth ELSE COALESCE(EXCLUDED.call_depth, hot.call.call_depth) END,
+    args = COALESCE(EXCLUDED.args, hot.call.args),
+    file = COALESCE(EXCLUDED.file, hot.call.file),
+    line = COALESCE(EXCLUDED.line, hot.call.line),
+    "column" = COALESCE(EXCLUDED."column", hot.call."column"),
+    position = COALESCE(EXCLUDED.position, hot.call.position),
+    size = COALESCE(octet_length(COALESCE(EXCLUDED.args, hot.call.args)::text), 0) +
+           COALESCE(octet_length(COALESCE(EXCLUDED.return_value, hot.call.return_value)::text), 0) +
+           COALESCE(octet_length(COALESCE(EXCLUDED.flow, hot.call.flow)::text), 0) +
+           COALESCE(octet_length(COALESCE(EXCLUDED.error, hot.call.error)), 0) + 50
+WHERE hot.call.run_id = EXCLUDED.run_id
+RETURNING GREATEST(COALESCE(old.size, 0), 0)::bigint AS old_size, GREATEST(new.size, 0)::bigint AS new_size
+)
+SELECT COUNT(*), COALESCE(SUM(old_size), 0)::bigint, COALESCE(SUM(new_size), 0)::bigint FROM written
+"#;
+
 impl DatabaseWriter {
     /// Create a new database writer with the given database pool
     pub fn new(db: Arc<RwLock<Option<DatabasePool>>>) -> Self {
@@ -1770,58 +1810,49 @@ impl DatabaseWriter {
                 rows.insert(*call_id, row);
             }
         }
-        let count = rows.len() as u64;
+        let count = rows.len() as i64;
         let payload = serde_json::Value::Array(rows.into_values().collect());
-        for attempt in 0..8 {
-            let result = async {
-                let (mut tx, budget) = crate::store::quota::begin_postgres(pool, org, env, crate::store::quota::QuotaKind::Call).await?;
-                let affected = sqlx::query(r#"
-INSERT INTO hot.call (call_id, run_id, parent_call_id, function_name, static_scope, runtime_path, call_depth, args, return_value, error, flow, file, line, "column", position, start_time, stop_time, duration_us, size, env_id)
-SELECT call_id, run_id, parent_call_id, function_name, static_scope, runtime_path, call_depth, args::jsonb, return_value::jsonb, error, flow::jsonb, file, line, "column", position, start_time, stop_time, duration_us,
-    COALESCE(octet_length(args::jsonb::text),0) + COALESCE(octet_length(return_value::jsonb::text),0) + COALESCE(octet_length(error),0) + COALESCE(octet_length(flow::jsonb::text),0) + 50, env_id
-FROM jsonb_to_recordset($1::jsonb) AS c(call_id uuid, run_id uuid, parent_call_id uuid, function_name text, static_scope text, runtime_path text, call_depth integer, args text, return_value text, error text, flow text, file text, line bigint, "column" bigint, position bigint, start_time timestamptz, stop_time timestamptz, duration_us bigint, env_id uuid)
-ON CONFLICT (call_id) DO UPDATE SET
-    stop_time = COALESCE(EXCLUDED.stop_time, hot.call.stop_time),
-    return_value = COALESCE(EXCLUDED.return_value, hot.call.return_value),
-    error = COALESCE(EXCLUDED.error, hot.call.error),
-    flow = COALESCE(EXCLUDED.flow, hot.call.flow),
-    duration_us = COALESCE(EXCLUDED.duration_us, hot.call.duration_us),
-    -- A stop flushed after its start carries the stop time as a NOT NULL
-    -- placeholder, so the earlier start always wins.
-    start_time = LEAST(hot.call.start_time, EXCLUDED.start_time),
-    parent_call_id = COALESCE(EXCLUDED.parent_call_id, hot.call.parent_call_id),
-    -- Use NULLIF to treat 'unknown' as NULL, preferring real function names
-    function_name = COALESCE(NULLIF(EXCLUDED.function_name, 'unknown'), NULLIF(hot.call.function_name, 'unknown'), 'unknown'),
-    static_scope = COALESCE(NULLIF(EXCLUDED.static_scope, 'unknown'), NULLIF(hot.call.static_scope, 'unknown'), 'unknown'),
-    runtime_path = COALESCE(NULLIF(EXCLUDED.runtime_path, 'unknown'), NULLIF(hot.call.runtime_path, 'unknown'), 'unknown'),
-    call_depth = CASE WHEN EXCLUDED.call_depth = 0 AND hot.call.call_depth != 0 THEN hot.call.call_depth ELSE COALESCE(EXCLUDED.call_depth, hot.call.call_depth) END,
-    args = COALESCE(EXCLUDED.args, hot.call.args),
-    file = COALESCE(EXCLUDED.file, hot.call.file),
-    line = COALESCE(EXCLUDED.line, hot.call.line),
-    "column" = COALESCE(EXCLUDED."column", hot.call."column"),
-    position = COALESCE(EXCLUDED.position, hot.call.position),
-    size = COALESCE(octet_length(COALESCE(EXCLUDED.args, hot.call.args)::text), 0) +
-           COALESCE(octet_length(COALESCE(EXCLUDED.return_value, hot.call.return_value)::text), 0) +
-           COALESCE(octet_length(COALESCE(EXCLUDED.flow, hot.call.flow)::text), 0) +
-           COALESCE(octet_length(COALESCE(EXCLUDED.error, hot.call.error)), 0) + 50
-WHERE hot.call.run_id = EXCLUDED.run_id
-"#).bind(sqlx::types::Json(&payload)).execute(&mut *tx).await.map_err(|e| e.to_string())?.rows_affected();
-                if affected != count { return Err("Trace call ownership changed".into()); }
-                budget.check_postgres(&mut tx).await?;
-                tx.commit().await.map_err(|e| e.to_string())
-            }.await;
-            match result {
-                Err(error)
-                    if attempt < 7
-                        && (error.contains("could not serialize")
-                            || error.contains("deadlock detected")) =>
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(5 * (attempt + 1))).await;
-                }
-                result => return result,
+        let mut patience = crate::store::quota::Patience::new();
+        loop {
+            match Self::try_write_postgres_calls(pool, org, env, &payload, count).await {
+                Ok(()) => return Ok(()),
+                Err(error) => patience.wait(error).await?,
             }
         }
-        unreachable!()
+    }
+
+    async fn try_write_postgres_calls(
+        pool: &DatabasePool,
+        org: Uuid,
+        env: Uuid,
+        payload: &serde_json::Value,
+        count: i64,
+    ) -> Result<(), crate::store::quota::AdmissionError> {
+        let (mut tx, mut budget) = crate::store::quota::try_begin_postgres(
+            pool,
+            org,
+            env,
+            crate::store::quota::QuotaKind::Call,
+        )
+        .await?;
+        // A limited account's other writers wait from here on: write, check
+        // against the sizes the statement itself reports, and commit.
+        let written: Result<(i64, i64, i64), sqlx::Error> = sqlx::query_as(UPSERT_CALLS_SQL)
+            .bind(sqlx::types::Json(payload))
+            .fetch_one(&mut *tx)
+            .await;
+        let admitted = match written {
+            Ok((affected, _, _)) if affected != count => Err("Trace call ownership changed".into()),
+            Ok((_, old, new)) => budget.replace(old, new).map_err(Into::into),
+            Err(error) => Err(error.into()),
+        };
+        match admitted {
+            Ok(()) => Ok(tx.commit().await?),
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
     }
 
     /// Verify trace authority using the original scope before acquiring the
@@ -3516,6 +3547,134 @@ mod tests {
             )))
             .await
             .unwrap();
+    }
+
+    /// Many writers of one account can queue for its lock for longer than one
+    /// `lock-timeout-ms`. None of their writes may be lost, and the limit must
+    /// still hold to the byte when they all get in.
+    #[tokio::test]
+    async fn postgres_writes_outlast_a_busy_account_lock_and_keep_its_limit() {
+        use crate::store::Store;
+        use sqlx::{Connection, Executor};
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        let mut admin = sqlx::PgConnection::connect(&uri).await.unwrap();
+        let name = format!("review_lock_{}", Uuid::new_v4().simple());
+        let create = format!("CREATE DATABASE {name}");
+        admin.execute(sqlx::AssertSqlSafe(create)).await.unwrap();
+        let mut url = url::Url::parse(&uri).unwrap();
+        url.set_path(&name);
+        let conf = crate::val!({
+            "uri": url.to_string(),
+            "schema": "hot",
+            "lock-timeout-ms": 200i64,
+            "rls": {"enforce": false},
+        });
+        crate::db::run_migrations(&conf).await.unwrap();
+        let db = crate::db::create_db_pool(&conf).await.unwrap();
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let (org, env) = (data.org_id, data.env_id);
+        let db = db.with_scope(DatabaseScope::Environment {
+            org_id: org,
+            env_id: env,
+        });
+        let ctx = ExecutionContext::new(
+            data.run_id,
+            data.stream_id,
+            4,
+            Some(env),
+            Some(org),
+            Some(data.user_id),
+            Some(data.build_id),
+        );
+        // `trace_write` with a 20 byte error is 70 bytes.
+        let limit = async |sql: &str| {
+            let mut conn = sqlx::PgConnection::connect(url.as_str()).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .bind(org)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        };
+        limit(
+            r#"UPDATE hot.org SET features='{"call_storage_bytes":100000,"store_storage_bytes":100000,"file_storage_bytes":100000}' WHERE org_id=$1"#,
+        )
+        .await;
+
+        let mut holder = sqlx::PgConnection::connect(url.as_str()).await.unwrap();
+        let mut held = holder.begin().await.unwrap();
+        sqlx::query("SELECT org_id FROM hot.org WHERE org_id=$1 FOR NO KEY UPDATE")
+            .bind(org)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let release = async {
+            // Several lock timeouts long.
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            held.commit().await.unwrap();
+        };
+        let trace = [trace_write(&ctx, Uuid::now_v7(), None, &"x".repeat(20))];
+        let store = crate::store::postgres::PgStore::new(Arc::new(db.clone()), org, env);
+        let (_, traced, stored, filed) = tokio::join!(
+            release,
+            DatabaseWriter::write_postgres_calls(&db, org, env, &trace),
+            store.put("busy", 1.into(), 2.into(), None, None),
+            crate::db::file::insert_file_record(
+                &db,
+                "busy.txt",
+                5,
+                None,
+                None,
+                "local",
+                "busy/busy.txt",
+                org,
+                Some(env),
+                data.user_id,
+                None,
+            )
+        );
+        assert_eq!(traced, Ok(()));
+        stored.unwrap();
+        filed.unwrap();
+
+        // Room for exactly three more of eight writers that start together.
+        limit(
+            "UPDATE hot.org SET features=jsonb_build_object('call_storage_bytes', 280) WHERE org_id=$1",
+        )
+        .await;
+        let batches: Vec<_> = (0..8)
+            .map(|_| [trace_write(&ctx, Uuid::now_v7(), None, &"x".repeat(20))])
+            .collect();
+        let written = futures::future::join_all(
+            batches
+                .iter()
+                .map(|batch| DatabaseWriter::write_postgres_calls(&db, org, env, batch)),
+        )
+        .await;
+        let admitted = written.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(admitted, 3, "{written:?}");
+        let totals: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*), COALESCE(SUM(size),0)::bigint, (SELECT COALESCE(SUM(call_bytes),0)::bigint FROM hot.usage_storage) FROM hot.call",
+        )
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+        assert_eq!(totals, (4, 280, 280));
+
+        // At the limit, a stored call may be written again, but may not grow.
+        let DatabaseWrite::Call { call_id, .. } = &trace[0] else {
+            unreachable!()
+        };
+        let again = |length| [trace_write(&ctx, *call_id, None, &"x".repeat(length))];
+        let write = async |length| {
+            DatabaseWriter::write_postgres_calls(&db, org, env, &again(length)).await
+        };
+        assert_eq!(write(20).await, Ok(()));
+        assert!(write(21).await.unwrap_err().contains("limit reached"));
+        let drop = format!("DROP DATABASE {name} WITH (FORCE)");
+        admin.execute(sqlx::AssertSqlSafe(drop)).await.unwrap();
     }
 
     #[tokio::test]

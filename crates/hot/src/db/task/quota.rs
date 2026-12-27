@@ -482,31 +482,20 @@ impl Task {
                     .bind(root_id)
                     .execute(&mut *tx)
                     .await?;
-                // Row locks also require UPDATE policy visibility. Billing
-                // authority can read sibling tasks, but may not mutate them.
-                // Lock this candidate under its verified environment first.
-                DatabaseScope::Environment {
-                    org_id: env_org_id,
-                    env_id: task_env_id,
-                }
-                .apply_to_connection(&mut tx)
-                .await?;
-                let queued: bool = sqlx::query_scalar(
-                    "SELECT task_status_id=1 FROM task WHERE task_id=$1 FOR UPDATE",
-                )
-                .bind(task_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                if !queued {
+                // Every other claim, run and trace of the account waits from
+                // here on. Billing authority can read the task, so check it
+                // without changing the scope back and forth. Nothing holds the
+                // row until the update below, which claims only a task that is
+                // still queued.
+                let queued: Option<bool> =
+                    sqlx::query_scalar("SELECT task_status_id=1 FROM task WHERE task_id=$1")
+                        .bind(task_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if queued != Some(true) {
                     tx.rollback().await?;
                     return Ok(false);
                 }
-                DatabaseScope::Maintenance {
-                    operation: MaintenanceOperation::Billing,
-                    org_id: Some(root_id),
-                }
-                .apply_to_connection(&mut tx)
-                .await?;
                 // Re-read lifecycle, overrides, and plan freshly under the root lock.
                 let (admitted, overrides, plan_features, plan_id, period_start, period_end): PgTaskAccountRow =
                     sqlx::query_as(PG_TASK_ACCOUNT_STATE)
