@@ -47,7 +47,7 @@ The [3.0.31 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.31) 
 These two apply if `hot.worker.vm-concurrency` (`HOT_WORKER_VM_CONCURRENCY`) is `auto`, the default.
 
 - **Memory.** A worker now holds 8 runs for each one it executes, 16 with the default `hot.worker.threads` of 2. Until now it held only the runs it executed. Most of them wait for a request or a task, but each one takes memory. `auto` counts 256 MB for each run (`hot.worker.vm-memory-mb`) and stays within the container's or the machine's memory. If several containers share a machine and can't see their own limits, or your runs need more memory, raise `hot.worker.vm-memory-mb` or set `hot.worker.vm-concurrency` to a number. `2` keeps what a default worker had.
-- **PostgreSQL connections.** With `hot.db.max-connections` at `auto`, a default worker's pool goes from 10 to 20 connections, and up to 50 with more `hot.worker.threads`. Check that the database accepts every process's pool. If you set `hot.db.max-connections`, the pool stays as it is, and the worker holds only as many runs as it has connections for.
+- **PostgreSQL connections.** With `hot.db.max-connections` at `auto`, a default worker's pool goes from 10 to 20 connections, and up to 50 with more `hot.worker.threads`. Check that the database accepts every process's pool. If you set `hot.db.max-connections`, the pool stays as it is, and the worker holds only as many runs as it has connections for, but never fewer than it executes.
 
 **What to check in your alerts:**
 

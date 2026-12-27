@@ -2629,11 +2629,11 @@ pub const RUN_TIMEOUT_HARD_GRACE: std::time::Duration = std::time::Duration::fro
 /// contradict the hard-timeout guarantee by pinning the executor slot forever.
 pub const RUN_RESULT_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Wall-clock ceiling for the post-retrieval half of handler preparation:
-/// bytecode-cache work, context loading, store creation, and blocking-slot
-/// admission. The watchdog window for this half starts once source
-/// resolution completes (see `await_event_handler_setup`); the resolution
-/// half — which may include a full bundle download — is bounded separately
-/// by `EVENT_SOURCE_RETRIEVAL_TIMEOUT`.
+/// bytecode-cache work, context loading and store creation. The watchdog
+/// window for this half starts once source resolution completes (see
+/// `await_event_handler_setup`); the resolution half — which may include a
+/// full bundle download — is bounded separately by
+/// `EVENT_SOURCE_RETRIEVAL_TIMEOUT`.
 pub const EVENT_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Wall-clock ceiling for the source-resolution phase of handler setup —
@@ -2675,9 +2675,9 @@ where
 /// accumulate — each detached thread intentionally holds its permit until it
 /// actually exits. 30 seconds is long enough to ride out a burst of detached
 /// work draining, but short enough that the un-ACKed event goes back for
-/// redelivery promptly. `min_event_orphan_idle_floor_ms` includes this
-/// ceiling so orphan reclaim can never start a duplicate execution while a
-/// handler is still legally waiting at this gate.
+/// redelivery promptly. Like the wait for an execution slot, it is on the
+/// event's keepalive, so orphan reclaim can't start a duplicate execution
+/// meanwhile.
 pub const BLOCKING_SLOT_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Setup failures from before any of the run's code ran. The bracketed tokens
@@ -2782,6 +2782,27 @@ async fn can_hand_back(
         || hot::db::run::Run::earlier_deliveries(db, event_id)
             .await
             .is_ok_and(|recorded| all_runs_finished(&recorded, executed_runs))
+}
+
+/// What decides whether a handler that still waits for its execution slot at
+/// shutdown gives its event back to the queue (see `can_hand_back`).
+struct HandBack<'a> {
+    db: &'a DatabasePool,
+    event_id: Uuid,
+    nothing_started: bool,
+    executed_runs: &'a [Uuid],
+}
+
+impl HandBack<'_> {
+    async fn is_safe(&self) -> bool {
+        can_hand_back(
+            self.db,
+            &self.event_id,
+            self.nothing_started,
+            self.executed_runs,
+        )
+        .await
+    }
 }
 
 /// Redelivery backoff after a handler's setup failed: long enough for a
@@ -2927,14 +2948,16 @@ const RUN_SLOT_POLL: std::time::Duration = std::time::Duration::from_millis(250)
 
 /// Wait for a run's execution slot, for as long as the runs ahead of it take:
 /// the event's keepalive holds its claim meanwhile. Gives up, with none of the
-/// run's code executed, once another worker has the event or, with
-/// `hand_back_on_shutdown`, once this one is shutting down. A memory queue ends
-/// with the process, so its events keep waiting instead.
+/// run's code executed, once another worker has the event or, while this one is
+/// shutting down, once `hand_back` says that the event can go back. Until then,
+/// or without a `hand_back`, the run keeps its place: a memory queue ends with
+/// the process, and an earlier handler of the event may not have recorded its
+/// end yet.
 async fn acquire_run_slot(
     slots: &hot::run_slots::RunSlots,
     claim: Option<&watch::Receiver<Option<ClaimLoss>>>,
     shutdown_coordinator: &ShutdownCoordinator,
-    hand_back_on_shutdown: bool,
+    hand_back: Option<&HandBack<'_>>,
 ) -> Result<hot::run_slots::RunSlot, String> {
     let mut acquire = std::pin::pin!(slots.acquire());
     loop {
@@ -2949,9 +2972,69 @@ async fn acquire_run_slot(
         if let Some(slot) = slot {
             return Ok(slot);
         }
-        if hand_back_on_shutdown && shutdown_coordinator.is_shutting_down() {
+        if let Some(hand_back) = hand_back
+            && shutdown_coordinator.is_shutting_down()
+            && hand_back.is_safe().await
+        {
             return Err(WORKER_STOPPING_ERROR.to_string());
         }
+    }
+}
+
+/// Wait for what a run needs to go to the VM: an execution slot, then a
+/// blocking-execution permit. The slot comes first, because its wait has no
+/// limit: runs that only wait must not use up the permits that bundle
+/// preparation, the other handlers and task waits need.
+///
+/// None is free only while detached timed-out VMs hold the spare ones. One of
+/// those may need this slot to finish, so the slot goes back while the run
+/// waits for a permit, for `permit_timeout` at most. It then keeps the permit
+/// and waits for a slot again.
+async fn acquire_run_capacity(
+    slots: Option<&hot::run_slots::RunSlots>,
+    claim: Option<&watch::Receiver<Option<ClaimLoss>>>,
+    shutdown_coordinator: &ShutdownCoordinator,
+    hand_back: Option<&HandBack<'_>>,
+    blocking_execution_slots: &Arc<Semaphore>,
+    run_id: Uuid,
+    permit_timeout: std::time::Duration,
+) -> Result<
+    (
+        Option<hot::run_slots::RunSlot>,
+        tokio::sync::OwnedSemaphorePermit,
+    ),
+    String,
+> {
+    let mut permit = None;
+    loop {
+        let slot = match slots {
+            Some(slots) => {
+                Some(acquire_run_slot(slots, claim, shutdown_coordinator, hand_back).await?)
+            }
+            None => None,
+        };
+        if let Some(permit) = permit.take().or_else(|| {
+            Arc::clone(blocking_execution_slots)
+                .try_acquire_owned()
+                .ok()
+        }) {
+            return Ok((slot, permit));
+        }
+        drop(slot);
+        let waited = std::time::Instant::now();
+        permit = Some(
+            acquire_blocking_execution_slot(
+                Arc::clone(blocking_execution_slots),
+                run_id,
+                permit_timeout,
+            )
+            .await?,
+        );
+        warn!(
+            run_id = %run_id,
+            wait_ms = waited.elapsed().as_millis() as u64,
+            "Event handler waited for a blocking execution slot; detached timed-out work is applying backpressure"
+        );
     }
 }
 
@@ -2960,7 +3043,7 @@ async fn acquire_run_slot(
 /// A handler that claimed an event may legally spend up to
 /// `EVENT_SOURCE_RETRIEVAL_TIMEOUT` resolving sources (including a cold
 /// bundle download), plus `EVENT_SETUP_TIMEOUT` in post-retrieval
-/// preparation (including blocking-slot admission), then `run-timeout` plus
+/// preparation, then `run-timeout` plus
 /// `RUN_TIMEOUT_HARD_GRACE` executing, before the worker gives up — and the
 /// event is only ACKed after that. This floor budgets that FULL legal
 /// pre-ACK lifetime: for a SINGLE-handler event, reclaiming below it would
@@ -2975,9 +3058,8 @@ async fn acquire_run_slot(
 /// worker.
 ///
 /// Multi-handler liveness: this floor budgets ONE full setup (retrieval,
-/// preparation, admission wait) plus ONE run budget, while an event with N
-/// matching handlers executes them serially — each with its own setup and
-/// run budget — before the
+/// preparation) plus ONE run budget, while an event with N matching handlers
+/// executes them serially — each with its own setup and run budget — before the
 /// single trailing ACK. That gap is closed by the PEL-touch keepalive
 /// (`spawn_event_lease_keepalive`): while an event is being processed, the
 /// executor periodically resets the delivery's PEL idle clock
@@ -2991,7 +3073,8 @@ async fn acquire_run_slot(
 /// though it remains available for a wider reclaim margin.
 ///
 /// Slot waits: a run that is ready but has no execution slot yet waits for as
-/// long as the runs ahead of it take, on the keepalive too.
+/// long as the runs ahead of it take, on the keepalive too. So does the bounded
+/// wait for a blocking-execution permit.
 ///
 /// Long runs: a function's `timeout` meta can give a run more than
 /// `run-timeout`, up to `max-run-timeout`. Like a multi-handler event, such a
@@ -7276,7 +7359,7 @@ async fn execute_single_event_handler(
         execution_services,
         blocking_execution_slots,
         claim,
-        true,
+        None,
     )
     .await
 }
@@ -7309,7 +7392,7 @@ async fn execute_single_event_handler_with_opts(
     execution_services: Arc<WorkerExecutionServices>,
     blocking_execution_slots: Arc<Semaphore>,
     claim: Option<watch::Receiver<Option<ClaimLoss>>>,
-    hand_back_on_shutdown: bool,
+    hand_back: Option<HandBack<'_>>,
 ) -> Result<(), String> {
     let (setup_complete_tx, setup_complete_rx) = tokio::sync::oneshot::channel();
     let (source_resolved_tx, source_resolved_rx) = tokio::sync::oneshot::channel();
@@ -7337,7 +7420,7 @@ async fn execute_single_event_handler_with_opts(
         execution_services,
         blocking_execution_slots,
         claim,
-        hand_back_on_shutdown,
+        hand_back,
         source_resolved_tx,
         setup_complete_tx,
         Arc::clone(&run_started),
@@ -7403,7 +7486,7 @@ async fn execute_single_event_handler_inner(
     execution_services: Arc<WorkerExecutionServices>,
     blocking_execution_slots: Arc<Semaphore>,
     claim: Option<watch::Receiver<Option<ClaimLoss>>>,
-    hand_back_on_shutdown: bool,
+    hand_back: Option<HandBack<'_>>,
     source_resolved: tokio::sync::oneshot::Sender<()>,
     setup_complete: tokio::sync::oneshot::Sender<()>,
     // Set once the run has started (see `RunStartWatch`).
@@ -8204,31 +8287,6 @@ async fn execute_single_event_handler_inner(
         timing_before_spawn
     );
 
-    // A Tokio spawn_blocking task cannot be forcefully cancelled. Keep the
-    // permit inside the blocking closure so a timed-out, detached VM continues
-    // to count against the process-wide ceiling until it actually exits.
-    //
-    // The acquire is bounded by BLOCKING_SLOT_ACQUIRE_TIMEOUT: this await runs
-    // while the handler already holds an executor slot, so waiting forever here
-    // would let accumulated detached threads pin the whole worker. On timeout
-    // the error propagates to the event executor, which leaves the event
-    // un-ACKed for redelivery (no run side effects have happened yet).
-    let blocking_slot_wait_started = std::time::Instant::now();
-    let blocking_execution_permit = acquire_blocking_execution_slot(
-        blocking_execution_slots,
-        run_id,
-        BLOCKING_SLOT_ACQUIRE_TIMEOUT,
-    )
-    .await?;
-    let blocking_slot_wait = blocking_slot_wait_started.elapsed();
-    if blocking_slot_wait >= std::time::Duration::from_millis(100) {
-        warn!(
-            run_id = %run_id,
-            wait_ms = blocking_slot_wait.as_millis(),
-            "Event handler waited for a blocking execution slot; detached timed-out work is applying backpressure"
-        );
-    }
-
     let file_storage = execution_services.file_storage.clone();
     let store = execution_services
         .store_for(worker_conf, org_id, project.env_id)
@@ -8245,25 +8303,29 @@ async fn execute_single_event_handler_inner(
     // slot via `native_io::park_current()` so other runs use the CPU while
     // network/task awaits are pending. The wait is part of neither the setup,
     // which has not stalled, nor the run's budget, which starts below.
-    let run_slot_wait_started = std::time::Instant::now();
-    let run_slot = match execution_services.run_slots.as_ref() {
-        Some(slots) => Some(
-            acquire_run_slot(
-                slots,
-                claim.as_ref(),
-                &shutdown_coordinator,
-                hand_back_on_shutdown,
-            )
-            .await?,
-        ),
-        None => None,
-    };
+    //
+    // A Tokio spawn_blocking task cannot be forcefully cancelled. Keep the
+    // permit inside the blocking closure so a timed-out, detached VM continues
+    // to count against the process-wide ceiling until it actually exits. When
+    // those hold every permit for BLOCKING_SLOT_ACQUIRE_TIMEOUT, the error
+    // leaves the event un-ACKed for redelivery (no run side effects yet).
+    let capacity_wait_started = std::time::Instant::now();
+    let (run_slot, blocking_execution_permit) = acquire_run_capacity(
+        execution_services.run_slots.as_ref(),
+        claim.as_ref(),
+        &shutdown_coordinator,
+        hand_back.as_ref(),
+        &blocking_execution_slots,
+        run_id,
+        BLOCKING_SLOT_ACQUIRE_TIMEOUT,
+    )
+    .await?;
     let run_slot_handle = run_slot.as_ref().map(|slot| slot.handle());
-    let run_slot_wait = run_slot_wait_started.elapsed();
-    if run_slot_wait >= std::time::Duration::from_secs(1) {
+    let capacity_wait = capacity_wait_started.elapsed();
+    if capacity_wait >= std::time::Duration::from_secs(1) {
         info!(
             run_id = %run_id,
-            wait_ms = run_slot_wait.as_millis() as u64,
+            wait_ms = capacity_wait.as_millis() as u64,
             "Event handler waited for an execution slot"
         );
     }
@@ -8283,9 +8345,8 @@ async fn execute_single_event_handler_inner(
     let (budget_tx, budget_rx) = tokio::sync::oneshot::channel();
     let mut execution_context_for_events = _execution_context.clone();
     if let Some(timing) = execution_context_for_events.queue_timing.as_mut() {
-        let slot_wait = blocking_slot_wait + run_slot_wait;
         timing.stages.blocking_slot_wait_us =
-            Some(slot_wait.as_micros().min(u128::from(u64::MAX)) as u64);
+            Some(capacity_wait.as_micros().min(u128::from(u64::MAX)) as u64);
         timing.stages.vm_scheduled_at = Some(run_started_at);
     }
 
@@ -12546,7 +12607,14 @@ pub async fn run_with_components_shared_context_and_db(
                                                                 {
                                                                     timing.handler_dispatched_at = Some(chrono::Utc::now());
                                                                 }
-                                                                let execution_future = execute_single_event_handler_with_opts(db, &handler_build, handler_project, true, event_message.body.execution_context.origin_run_id, &env_id, &worker_conf_ref, &event_handler, &handler_event_message, _emitter_ref.clone(), _event_publisher_ref.clone(), encryption_ref.clone(), cache_ref.clone(), shutdown_coord_ref.clone(), run_id, build_path_cache_ref.clone(), dev_context_storage_ref.clone(), stream_publisher_ref.clone(), task_queue_ref.clone(), execution_services_ref.clone(), blocking_execution_slots_ref.clone(), claim_ref.clone(), queue_backend != "memory");
+                                                                // A memory queue ends with the process: its events wait on.
+                                                                let hand_back = (queue_backend != "memory").then(|| HandBack {
+                                                                    db,
+                                                                    event_id: event_message.body.event.event_id,
+                                                                    nothing_started: !started_any_handler && held_setup_failures.is_empty(),
+                                                                    executed_runs: &executed_runs,
+                                                                });
+                                                                let execution_future = execute_single_event_handler_with_opts(db, &handler_build, handler_project, true, event_message.body.execution_context.origin_run_id, &env_id, &worker_conf_ref, &event_handler, &handler_event_message, _emitter_ref.clone(), _event_publisher_ref.clone(), encryption_ref.clone(), cache_ref.clone(), shutdown_coord_ref.clone(), run_id, build_path_cache_ref.clone(), dev_context_storage_ref.clone(), stream_publisher_ref.clone(), task_queue_ref.clone(), execution_services_ref.clone(), blocking_execution_slots_ref.clone(), claim_ref.clone(), hand_back);
 
                                                                                             let outcome = execution_future.await;
                                                                                             if let Some(reason) = outcome.as_ref().err().and_then(|error| run_never_started(error)) {
@@ -12555,10 +12623,8 @@ pub async fn run_with_components_shared_context_and_db(
                                                                                                     warn!("hot.dev: WORKER {} did not start event handler {}: {:?}", worker_id, event_handler.event_handler_id, loss);
                                                                                                     return Err(worker_error(format!("Event handlers not started: {}", RunStop::ClaimLost(loss).error())));
                                                                                                 }
-                                                                                                let nothing_started = !started_any_handler && held_setup_failures.is_empty();
-                                                                                                if reason == WORKER_STOPPING_ERROR
-                                                                                                    && can_hand_back(db, &event_message.body.event.event_id, nothing_started, &executed_runs).await
-                                                                                                {
+                                                                                                // Given up only once the event could go back (see `HandBack`).
+                                                                                                if reason == WORKER_STOPPING_ERROR {
                                                                                                     info!("hot.dev: WORKER {} hands event {} back to the queue: shutting down before its next handler started", worker_id, event_message.body.event.event_id);
                                                                                                     return Err(worker_infrastructure_retry_error(reason, 0));
                                                                                                 }
@@ -15154,7 +15220,7 @@ mod tests {
 
         // The floor must exceed the longest an un-ACKed SINGLE-handler event
         // can legally be alive on a healthy worker (source retrieval +
-        // post-retrieval setup incl. admission wait + run budget + hard
+        // post-retrieval setup + run budget + hard
         // grace), or reclaim would start a duplicate live execution.
         // Multi-handler events and runs with a longer `timeout` of their own
         // can legally exceed the floor; the PEL-touch keepalive keeps those
@@ -16190,16 +16256,29 @@ mod tests {
 
     /// A run waits for its slot as long as the runs ahead of it take, far past
     /// the setup watchdog, and stops waiting once it may not start here.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_run_waits_for_its_slot_until_it_may_not_start() {
         let secs = std::time::Duration::from_secs;
+        let db = hot::db::test_db().await;
+        tokio::time::pause();
         let slots = hot::run_slots::RunSlots::new(1);
         let busy = slots.acquire().await;
         let running = ShutdownCoordinator::new(1);
         let (claim_tx, claim) = watch::channel(None);
+        let hand_back = HandBack {
+            db: &db,
+            event_id: Uuid::now_v7(),
+            nothing_started: true,
+            executed_runs: &[],
+        };
 
         {
-            let mut wait = std::pin::pin!(acquire_run_slot(&slots, Some(&claim), &running, true));
+            let mut wait = std::pin::pin!(acquire_run_slot(
+                &slots,
+                Some(&claim),
+                &running,
+                Some(&hand_back)
+            ));
             assert!(
                 tokio::time::timeout(EVENT_SETUP_TIMEOUT * 10, &mut wait)
                     .await
@@ -16215,22 +16294,131 @@ mod tests {
         let stopping = ShutdownCoordinator::new(1);
         stopping.begin_shutdown_for_test();
         assert_eq!(
-            acquire_run_slot(&slots, None, &stopping, true).await.err(),
+            acquire_run_slot(&slots, None, &stopping, Some(&hand_back))
+                .await
+                .err(),
             Some(WORKER_STOPPING_ERROR.to_string())
         );
         // A memory queue's event would be lost.
         assert!(
-            tokio::time::timeout(secs(60), acquire_run_slot(&slots, None, &stopping, false))
+            tokio::time::timeout(secs(60), acquire_run_slot(&slots, None, &stopping, None))
                 .await
                 .is_err()
         );
         claim_tx.send_replace(Some(ClaimLoss::Lost));
         assert_eq!(
-            acquire_run_slot(&slots, Some(&claim), &running, true)
+            acquire_run_slot(&slots, Some(&claim), &running, Some(&hand_back))
                 .await
                 .err(),
             Some(RunStop::ClaimLost(ClaimLoss::Lost).error())
         );
+    }
+
+    /// At shutdown, a handler that waits for its slot gives its event back only
+    /// once the event's earlier handlers have recorded their end. Until then it
+    /// keeps its place: giving up would count as a failed setup.
+    #[tokio::test]
+    async fn a_waiting_handler_gives_its_event_back_once_the_earlier_runs_ended() {
+        use hot::db::run::{Run, RunStatus};
+
+        let (db, db_path) = migrated_sqlite_file_db().await;
+        let data = hot::db::insert_test_data(&db).await.unwrap();
+        let (event_message, build, earlier) = event_with_run(&db, &data).await;
+        let handler = test_handler("demo", "on-event");
+        Run::open_event_run(
+            &db,
+            &event_handler_run_row(&event_message, &build, &handler, earlier),
+        )
+        .await
+        .unwrap();
+
+        let slots = hot::run_slots::RunSlots::new(1);
+        let busy = slots.acquire().await;
+        let stopping = ShutdownCoordinator::new(1);
+        stopping.begin_shutdown_for_test();
+        let hand_back = HandBack {
+            db: &db,
+            event_id: event_message.body.event.event_id,
+            nothing_started: false,
+            executed_runs: &[earlier],
+        };
+        {
+            let mut wait =
+                std::pin::pin!(acquire_run_slot(&slots, None, &stopping, Some(&hand_back)));
+            assert!(
+                tokio::time::timeout(RUN_SLOT_POLL * 4, &mut wait)
+                    .await
+                    .is_err()
+            );
+            // A slot that frees up meanwhile is the handler's.
+            drop(busy);
+            drop(wait.await.expect("the slot is free"));
+        }
+
+        let _busy = slots.acquire().await;
+        Run::update_stop_time_and_status(&db, &earlier, None, &RunStatus::Succeeded)
+            .await
+            .unwrap();
+        assert_eq!(
+            acquire_run_slot(&slots, None, &stopping, Some(&hand_back))
+                .await
+                .err(),
+            Some(WORKER_STOPPING_ERROR.to_string())
+        );
+
+        if let DatabasePool::Sqlite(pool) = &db {
+            pool.close().await;
+        }
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    /// A handler that waits for its execution slot holds no blocking permit,
+    /// and one that waits for a permit holds no slot: the detached run that has
+    /// the permit may need the slot to finish.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_handler_holds_neither_a_slot_nor_a_permit() {
+        let slots = hot::run_slots::RunSlots::new(1);
+        let permits = Arc::new(Semaphore::new(1));
+        let running = ShutdownCoordinator::new(1);
+        let capacity = |timeout| {
+            acquire_run_capacity(
+                Some(&slots),
+                None,
+                &running,
+                None,
+                &permits,
+                Uuid::now_v7(),
+                timeout,
+            )
+        };
+        let limit = BLOCKING_SLOT_ACQUIRE_TIMEOUT;
+
+        let busy = slots.acquire().await;
+        {
+            // Far longer than the permit's limit, which has not begun.
+            let mut wait = std::pin::pin!(capacity(limit));
+            assert!(tokio::time::timeout(limit * 10, &mut wait).await.is_err());
+            assert_eq!(permits.available_permits(), 1);
+            drop(busy);
+            let (slot, permit) = wait.await.expect("both are free");
+            assert!(slot.is_some());
+            assert_eq!((slots.available(), permits.available_permits()), (0, 0));
+            drop((slot, permit));
+        }
+
+        let detached = Arc::clone(&permits).acquire_owned().await.unwrap();
+        {
+            let mut wait = std::pin::pin!(capacity(limit));
+            assert!(tokio::time::timeout(limit / 2, &mut wait).await.is_err());
+            assert_eq!(slots.available(), 1);
+            drop(detached);
+            drop(wait.await.expect("the permit is free"));
+        }
+
+        let _detached = Arc::clone(&permits).acquire_owned().await.unwrap();
+        let error = capacity(limit).await.expect_err("no permit in time");
+        assert!(error.contains(BLOCKING_SLOT_TIMEOUT_ERROR), "{error}");
+        assert_eq!(slots.available(), 1);
     }
 
     /// Before each handler, a delivery checks its claim: none starts once
@@ -17622,7 +17810,7 @@ mod tests {
             Arc::new(services),
             Arc::new(Semaphore::new(4)),
             None,
-            true,
+            None,
             source_tx,
             setup_tx,
             Arc::clone(&run_started),
