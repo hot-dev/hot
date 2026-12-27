@@ -650,8 +650,9 @@ All five SDKs follow the same conventions:
   use by a different event or environment and is not retried.
 - **Resending a subscribe-with-event.** When `subscribeWithEvent` loses its
   connection before Hot confirms the event, the event may already be published.
-  By default the SDKs resend that request only after a 429, a 503 or a
-  connection that never opened. To resend it after any lost connection or 5xx,
+  By default the JavaScript, Python and Go SDKs resend that request only after a
+  429 or a 503, and Go also after a connection that never opened. Java and Rust
+  send it once. To resend it after any lost connection, 429 or 5xx,
   give the event an `event_id` and set the `retryPublish` option
   (`retry_publish` in Python and Rust, `RetryPublish` in Go): Hot returns the
   first request's event and publishes nothing new. Needs SDK 1.5.0 and Hot
