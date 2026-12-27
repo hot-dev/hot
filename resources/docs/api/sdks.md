@@ -648,6 +648,15 @@ All five SDKs follow the same conventions:
   after `retry_after` seconds while an earlier publish of that `event_id` is
   still in flight; `409 event_id_conflict` means the `event_id` is already in
   use by a different event or environment and is not retried.
+- **Resending a subscribe-with-event.** When `subscribeWithEvent` loses its
+  connection before Hot confirms the event, the event may already be published.
+  By default the SDKs resend that request only after a 429, a 503 or a
+  connection that never opened. To resend it after any lost connection or 5xx,
+  give the event an `event_id` and set the `retryPublish` option
+  (`retry_publish` in Python and Rust, `RetryPublish` in Go): Hot returns the
+  first request's event and publishes nothing new. Needs SDK 1.5.0 and Hot
+  3.0.28 or newer. Older servers ignore `event_id` on this request, so a resend
+  could publish the event twice.
 - **Reconnects.** Durable waiters (`runs.wait`, `tasks.wait`,
   `subscribeWithEvent`, `callHot`, `waitForRunResult`) stop at once on
   permanent errors, meaning any 4xx except 408 and 429 (including
