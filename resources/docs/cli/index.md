@@ -115,7 +115,7 @@ Scheduler options, which `hot dev` also takes:
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--scheduler.backfill <BOOL>` | On restart, fire the scheduled events missed while the scheduler was down | `false` |
+| `--scheduler.backfill <BOOL>` | On restart, fire the scheduled events missed while the scheduler was down. A gap of up to 5 minutes is [made up for](/docs/schedules#missed-runs-and-backfill) without it | `false` |
 | `--scheduler.sync-interval-seconds <SECONDS>` | How often to sync schedules from the database | `30` |
 | `--scheduler.retry-interval-seconds <SECONDS>` | How often to poll for due retries | `1` |
 | `--scheduler.at-interval-seconds <SECONDS>` | How often to poll for due one-shot (`@at`) schedules | `1` |

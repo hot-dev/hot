@@ -294,7 +294,7 @@ is named from its key: `HOT_WORKER_RUN_TIMEOUT` sets `hot.worker.run-timeout`.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `hot.scheduler.backfill` | On restart, fire the scheduled events missed while the scheduler was down | `false` |
+| `hot.scheduler.backfill` | On restart, fire the scheduled events missed while the scheduler was down. A gap of up to 5 minutes is [made up for](/docs/schedules#missed-runs-and-backfill) without it | `false` |
 | `hot.scheduler.sync-interval-seconds` | How often to sync schedules from the database | `30` |
 | `hot.scheduler.retry-interval-seconds` | How often to poll for due retries | `1` |
 | `hot.scheduler.at-interval-seconds` | How often to poll for due one-shot schedules | `1` |

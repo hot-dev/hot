@@ -839,8 +839,9 @@ pub async fn run_for_environment(
         let sync_health = Arc::clone(&dispatch_health);
         sync_health.watch_loop("database sync", Duration::from_secs(sync_interval));
         let sync_stopping = stopping.clone();
-        let sync_options = SyncOptions {
+        let mut sync_options = SyncOptions {
             backfill_enabled,
+            first_sync: true,
             schedule_policy,
             env_id,
         };
@@ -866,7 +867,10 @@ pub async fn run_for_environment(
                         )
                         .await
                         {
-                            Ok(_) => sync_health.loop_passed("database sync"),
+                            Ok(_) => {
+                                sync_options.first_sync = false;
+                                sync_health.loop_passed("database sync");
+                            }
                             Err(e) => error!("hot.dev: SCHEDULER database sync failed: {}", e),
                         }
                         if let Some(initial_sync) = initial_sync.take() {
@@ -1205,11 +1209,31 @@ pub async fn run_for_environment(
     Ok(())
 }
 
-/// What a sync covers, the same for every sync of a scheduler.
+/// The longest a scheduler may have been away for the next one to make up for
+/// the times that passed without `scheduler.backfill`: a restart or an upgrade,
+/// not an outage. A scheduler that stalls that long catches up too (see
+/// `catch_up_seconds`).
+const RESTART_GAP: chrono::Duration = chrono::Duration::minutes(5);
+/// How many of a schedule's times it makes up for then, the latest ones. A
+/// schedule that runs once a minute has no more in that gap.
+const RESTART_CATCH_UP: usize = 5;
+
+/// Which of the times that passed since the last sync to queue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CatchUp {
+    /// All of them, for `scheduler.backfill`.
+    Backfill,
+    /// Those of a [`RESTART_GAP`], when a scheduler starts.
+    Restart,
+}
+
+/// What a sync covers.
 #[derive(Debug, Clone, Copy)]
 struct SyncOptions {
     /// Whether to queue executions missed since the last sync.
     backfill_enabled: bool,
+    /// Whether this scheduler has yet to complete a sync.
+    first_sync: bool,
     /// The installation's limits, which each account's plan adjusts.
     schedule_policy: SchedulePolicy,
     /// The one environment to schedule, or every one.
@@ -1228,6 +1252,7 @@ async fn sync_with_database(
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     let SyncOptions {
         backfill_enabled,
+        first_sync,
         schedule_policy,
         env_id,
     } = options;
@@ -1261,8 +1286,19 @@ async fn sync_with_database(
     let schedules = without_builds_awaiting_redeploy(schedules);
 
     // Queue missed executions BEFORE updating/adding the jobs (only if backfill is enabled)
-    let backfilled_count = if backfill_enabled {
-        backfill_missed_executions(db, event_queue, &schedules, last_sync_time, now, stopping).await
+    let mut backfilled_count = if backfill_enabled {
+        let due: Vec<_> = schedules.iter().map(|r| &r.schedule).collect();
+        let catch_up = CatchUp::Backfill;
+        backfill_missed_executions(
+            db,
+            event_queue,
+            &due,
+            last_sync_time,
+            now,
+            catch_up,
+            stopping,
+        )
+        .await
     } else {
         debug!("Backfill disabled, skipping missed execution check");
         0
@@ -1308,17 +1344,17 @@ async fn sync_with_database(
     // Add or update jobs for each schedule
     for RecurringSchedule {
         schedule, org_id, ..
-    } in schedules
+    } in &schedules
     {
         seen_schedule_ids.insert(schedule.schedule_id);
 
         // Every account with a job to add or update has its policy
-        let policy = policies.get(&org_id).copied().unwrap_or(schedule_policy);
+        let policy = policies.get(org_id).copied().unwrap_or(schedule_policy);
 
         // Check if we already have this job running
         if let Some(existing_job) = jobs_map.get(&schedule.schedule_id) {
             // Check if the job needs to be updated (cron, function, or build changed)
-            if existing_job.outdated(&schedule) {
+            if existing_job.outdated(schedule) {
                 // Log what changed
                 if existing_job.build_id != schedule.build_id {
                     debug!(
@@ -1342,7 +1378,7 @@ async fn sync_with_database(
                 }
 
                 // Try to add the updated job
-                match create_scheduled_job(db, scheduler, event_queue, &schedule, policy).await {
+                match create_scheduled_job(db, scheduler, event_queue, schedule, policy).await {
                     Ok(job_info) => {
                         jobs_map.insert(schedule.schedule_id, job_info);
                         updated_count += 1;
@@ -1375,7 +1411,7 @@ async fn sync_with_database(
             }
         } else {
             // Try to add new job
-            match create_scheduled_job(db, scheduler, event_queue, &schedule, policy).await {
+            match create_scheduled_job(db, scheduler, event_queue, schedule, policy).await {
                 Ok(job_info) => {
                     jobs_map.insert(schedule.schedule_id, job_info);
                     added_count += 1;
@@ -1426,6 +1462,32 @@ async fn sync_with_database(
         jobs_map.remove(&schedule_id);
     }
 
+    // Restarting takes a moment, and so does an upgrade: a time that came due
+    // meanwhile still runs. After the jobs are added, so that none falls between
+    // the two; one that a job fires as well is queued once. A schedule without a
+    // job breaks its account's limits.
+    let away = last_sync_time.map(|last_sync| now - last_sync);
+    if !backfill_enabled && first_sync && away.is_some_and(|away| away <= RESTART_GAP) {
+        let due: Vec<_> = schedules
+            .iter()
+            .map(|recurring| &recurring.schedule)
+            .filter(|schedule| jobs_map.contains_key(&schedule.schedule_id))
+            .collect();
+        backfilled_count = backfill_missed_executions(
+            db,
+            event_queue,
+            &due,
+            last_sync_time,
+            Utc::now(),
+            CatchUp::Restart,
+            stopping,
+        )
+        .await;
+        if stopping.begun() {
+            return Ok(0);
+        }
+    }
+
     // Update the scheduler's last successful sync time
     if let Err(e) = SchedulerState::update_sync_time(db, now).await {
         error!(
@@ -1435,7 +1497,7 @@ async fn sync_with_database(
     }
 
     // Log sync summary
-    if failed_count > 0 || backfilled_count > 0 {
+    if failed_count > 0 || (backfill_enabled && backfilled_count > 0) {
         if failed_count > 0 {
             error!(
                 "hot.dev: SCHEDULER sync complete with errors. Active: {}, Added: {}, Updated: {}, Removed: {}, Failed: {}, Backfilled: {}. Failed schedules: [{}]",
@@ -1622,9 +1684,10 @@ async fn schedule_on_deployed_build(
 async fn backfill_missed_executions(
     db: &Arc<DatabasePool>,
     event_queue: &Arc<dyn Queue<Message>>,
-    schedules: &[RecurringSchedule],
+    schedules: &[&Schedule],
     last_sync_time: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
+    catch_up: CatchUp,
     stopping: &Stopping,
 ) -> usize {
     // Guard 1: Require last sync time
@@ -1642,7 +1705,7 @@ async fn backfill_missed_executions(
     // Guard 2: Only a schedule that came due since the last sync can have
     // missed that, whenever it last executed
     let mut came_due = Vec::new();
-    for RecurringSchedule { schedule, .. } in schedules {
+    for &schedule in schedules {
         match next_execution(&schedule.cron, last_sync) {
             Ok(Some(next)) if next < now => came_due.push(schedule),
             Ok(_) => {}
@@ -1675,6 +1738,7 @@ async fn backfill_missed_executions(
                     last_execution_time,
                     last_sync,
                     now,
+                    catch_up,
                     stopping,
                 )
                 .await
@@ -1694,6 +1758,7 @@ async fn backfill_missed_executions(
 
 /// Check one schedule for missed executions and backfill them
 /// Returns the number of executions that were backfilled
+#[allow(clippy::too_many_arguments)]
 async fn check_and_backfill_missed_executions(
     db: &Arc<DatabasePool>,
     event_queue: &Arc<dyn Queue<Message>>,
@@ -1701,6 +1766,7 @@ async fn check_and_backfill_missed_executions(
     last_execution_time: Option<chrono::DateTime<Utc>>,
     last_sync: chrono::DateTime<Utc>,
     now: chrono::DateTime<Utc>,
+    catch_up: CatchUp,
     stopping: &Stopping,
 ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
     // Guard 4: Grace period for new schedules (don't backfill within 5 minutes of creation)
@@ -1747,7 +1813,12 @@ async fn check_and_backfill_missed_executions(
     }
 
     // Calculate missed executions in the valid window
-    let missed_executions = calculate_missed_executions(&schedule.cron, check_window_start, now)?;
+    let mut missed_executions =
+        calculate_missed_executions(&schedule.cron, check_window_start, now, catch_up)?;
+    if catch_up == CatchUp::Restart {
+        let skipped = missed_executions.len().saturating_sub(RESTART_CATCH_UP);
+        missed_executions.drain(..skipped);
+    }
 
     if missed_executions.is_empty() {
         return Ok(0);
@@ -1768,10 +1839,13 @@ async fn check_and_backfill_missed_executions(
         if stopping.begun() {
             break;
         }
-        warn!(
-            "Backfilling missed execution for schedule {} ({}:{}) that should have run at {}",
-            schedule.schedule_id, schedule.ns, schedule.var, missed_time
-        );
+        // The line above names the schedule, and a restart is no cause for a warning
+        if catch_up == CatchUp::Backfill {
+            warn!(
+                "Backfilling missed execution for schedule {} ({}:{}) that should have run at {}",
+                schedule.schedule_id, schedule.ns, schedule.var, missed_time
+            );
+        }
 
         queue_schedule_execution(db, event_queue, schedule, *missed_time, true).await?;
     }
@@ -1854,6 +1928,7 @@ fn calculate_missed_executions(
     cron_expr: &str,
     start_time: chrono::DateTime<Utc>,
     end_time: chrono::DateTime<Utc>,
+    catch_up: CatchUp,
 ) -> Result<Vec<chrono::DateTime<Utc>>, Box<dyn std::error::Error + Send + Sync>> {
     let scheduler_cron = convert_to_scheduler_cron(cron_expr)?;
     let cron = hot::db::schedule::parse_cron(&scheduler_cron)?;
@@ -1861,8 +1936,12 @@ fn calculate_missed_executions(
     let mut missed = Vec::new();
     let mut check_time = chrono::DateTime::from_timestamp(start_time.timestamp(), 0)
         .ok_or("invalid backfill start")?;
-    const MAX_MISSED_EXECUTIONS: usize = 100;
-    while missed.len() < MAX_MISSED_EXECUTIONS {
+    let max_missed_executions = match catch_up {
+        CatchUp::Backfill => 100,
+        // Every second of the gap, and of the sync itself
+        CatchUp::Restart => 600,
+    };
+    while missed.len() < max_missed_executions {
         let Ok(next) = cron.find_next_occurrence(&check_time, false) else {
             break;
         };
@@ -1873,10 +1952,10 @@ fn calculate_missed_executions(
         check_time = next;
     }
 
-    if missed.len() >= MAX_MISSED_EXECUTIONS {
+    if missed.len() >= max_missed_executions {
         warn!(
             "Truncated missed executions at {} (safety limit). Cron: {}",
-            MAX_MISSED_EXECUTIONS, cron_expr
+            max_missed_executions, cron_expr
         );
     }
 
@@ -2671,7 +2750,8 @@ mod tests {
     async fn backfill_starts_strictly_after_the_last_fired_second() {
         let start = chrono::DateTime::from_timestamp(1_800_000_000, 123_000_000).unwrap();
         let end = start + chrono::Duration::seconds(4);
-        let times = calculate_missed_executions("* * * * * *", start, end).unwrap();
+        let times =
+            calculate_missed_executions("* * * * * *", start, end, CatchUp::Backfill).unwrap();
         assert_eq!(
             times.iter().map(|at| at.timestamp()).collect::<Vec<_>>(),
             (start.timestamp() + 1..=start.timestamp() + 4).collect::<Vec<_>>()
@@ -3684,6 +3764,7 @@ mod tests {
                 &self.db,
                 SyncOptions {
                     backfill_enabled: true,
+                    first_sync: true,
                     schedule_policy: SchedulePolicy::self_hosted_default(),
                     env_id: Some(self.env_id),
                 },
@@ -4424,6 +4505,136 @@ mod tests {
         assert_eq!(app.fired().await, [(first, due)]);
     }
 
+    impl Redeployed {
+        /// A schedule past the grace period of a new one.
+        async fn scheduled_long_ago(&self, cron: &str, var: &str) -> Schedule {
+            const SQL: &str = "UPDATE schedule SET created_at = $1 WHERE schedule_id = $2";
+            let schedule = self.scheduled(&self.first, cron, var).await;
+            let at = Utc::now() - chrono::Duration::days(1);
+            match &self.env_db {
+                DatabasePool::Postgres(pool) => {
+                    let query = sqlx::query(SQL).bind(at).bind(schedule.schedule_id);
+                    query.execute(pool).await.unwrap();
+                }
+                DatabasePool::Sqlite(pool) => {
+                    let query = sqlx::query(SQL).bind(at).bind(schedule.schedule_id);
+                    query.execute(pool).await.unwrap();
+                }
+            }
+            schedule
+        }
+
+        /// The first sync of a scheduler, `away` after the last one's.
+        async fn restart(&self, away: chrono::Duration, stopping: &Stopping) -> RunningJobs {
+            SchedulerState::update_sync_time(&self.db, Utc::now() - away)
+                .await
+                .unwrap();
+            let jobs: RunningJobs = Arc::default();
+            self.sync_as(&jobs, true, stopping).await;
+            jobs
+        }
+
+        /// A sync with `scheduler.backfill` off.
+        async fn sync_as(&self, jobs: &RunningJobs, first_sync: bool, stopping: &Stopping) {
+            sync_with_database(
+                &JobScheduler::new().await.unwrap(),
+                &self.queue,
+                jobs,
+                &self.db,
+                SyncOptions {
+                    backfill_enabled: false,
+                    first_sync,
+                    schedule_policy: SchedulePolicy::self_hosted_default(),
+                    env_id: Some(self.env_id),
+                },
+                stopping,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A cron that's due once a day, at the minute `ago` before now.
+    fn daily_due(ago: chrono::Duration) -> String {
+        let at = Utc::now() - ago;
+        format!("0 {} {} * * *", at.minute(), at.hour())
+    }
+
+    async fn a_restart_makes_up_for_the_times_it_missed(app: Redeployed) {
+        let minutes = chrono::Duration::minutes;
+        app.activate(&app.first).await;
+        let daily = app
+            .scheduled_long_ago(&daily_due(minutes(2)), "daily")
+            .await;
+        let minutely = app.scheduled_long_ago("0 * * * * *", "minutely").await;
+        let each_second = app.scheduled_long_ago("* * * * * *", "each-second").await;
+        // Just created: the time may be from before that, or its build's
+        // predecessor may have run it.
+        let new = app
+            .scheduled(&app.first, &daily_due(minutes(2)), "new")
+            .await;
+        let runs = |fired: &[(Uuid, Uuid)], schedule: &Schedule| {
+            let of = |(_, id): &&(Uuid, Uuid)| *id == schedule.schedule_id;
+            fired.iter().filter(of).count()
+        };
+
+        let running = Stopping::default();
+        let jobs = app.restart(minutes(4), &running).await;
+        let fired = app.fired().await;
+        assert_eq!(runs(&fired, &daily), 1);
+        // Four minutes begin in four minutes, or five with the sync itself.
+        assert!((4..=5).contains(&runs(&fired, &minutely)), "{fired:?}");
+        assert_eq!(runs(&fired, &each_second), RESTART_CATCH_UP);
+        assert_eq!(runs(&fired, &new), 0);
+
+        // The next sync of this scheduler, and a second restart, find them run.
+        SchedulerState::update_sync_time(&app.db, Utc::now() - minutes(4))
+            .await
+            .unwrap();
+        app.sync_as(&jobs, false, &running).await;
+        assert_eq!(app.fired().await, []);
+        app.restart(minutes(4), &running).await;
+        assert_eq!(runs(&app.fired().await, &daily), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restart_makes_up_for_the_times_it_missed_on_sqlite() {
+        a_restart_makes_up_for_the_times_it_missed(Redeployed::on_sqlite().await).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_makes_up_for_the_times_it_missed_on_postgres() {
+        let Ok(uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
+            eprintln!("skipping: HOT_TEST_POSTGRES_URI not set");
+            return;
+        };
+        a_restart_makes_up_for_the_times_it_missed(Redeployed::on_postgres(&uri).await).await;
+    }
+
+    /// An outage is for `scheduler.backfill`, and a scheduler that stops while
+    /// it catches up leaves the rest to the next one.
+    #[tokio::test]
+    async fn a_long_outage_or_a_stop_is_not_a_restart() {
+        let minutes = chrono::Duration::minutes;
+        let app = Redeployed::on_sqlite().await;
+        app.activate(&app.first).await;
+        let daily = app
+            .scheduled_long_ago(&daily_due(minutes(2)), "daily")
+            .await;
+
+        app.restart(minutes(6), &Stopping::default()).await;
+        assert_eq!(app.fired().await, []);
+
+        let stopping = Stopping::default();
+        stopping.begin();
+        app.restart(minutes(4), &stopping).await;
+        assert_eq!(app.fired().await, []);
+        let synced = SchedulerState::get_last_sync_time(&app.db).await.unwrap();
+        assert!(Utc::now() - synced.unwrap() >= minutes(4));
+        app.restart(minutes(4), &Stopping::default()).await;
+        assert_eq!(app.fired().await, [(app.first, daily.schedule_id)]);
+    }
+
     /// A sync reads an account's plan itself, so a change applies to the next.
     #[tokio::test]
     async fn a_changed_plan_applies_to_the_next_sync() {
@@ -4602,6 +4813,7 @@ mod tests {
                 &db,
                 SyncOptions {
                     backfill_enabled: backfill,
+                    first_sync: true,
                     schedule_policy: SchedulePolicy::self_hosted_default(),
                     env_id: None,
                 },
