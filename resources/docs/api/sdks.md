@@ -53,7 +53,7 @@ Python 3.10+. Import as `hot`.
 #### **Go**
 
 ```bash
-go get github.com/hot-dev/hot-go@v1.4.0
+go get github.com/hot-dev/hot-go@v1.6.0
 ```
 
 Go 1.23+. Zero dependencies.
@@ -69,7 +69,7 @@ Async on tokio; TLS via rustls. Import as `hot_dev`.
 
 To pass your own HTTP client, build it with the re-exported
 `hot_dev::reqwest::Client::builder()`, so it matches the SDK's `reqwest`.
-After upgrading to 1.4.0, run
+After upgrading to 1.6.0, run
 `cargo update -p rustls -p rustls-webpki -p webpki-roots -p url` to pick up the
 TLS and URL security floors.
 
@@ -77,7 +77,7 @@ TLS and URL security floors.
 
 ```text
 // Gradle
-implementation("dev.hot:hot-sdk:1.4.0")
+implementation("dev.hot:hot-sdk:1.6.0")
 ```
 
 ```xml
@@ -85,7 +85,7 @@ implementation("dev.hot:hot-sdk:1.4.0")
 <dependency>
   <groupId>dev.hot</groupId>
   <artifactId>hot-sdk</artifactId>
-  <version>1.4.0</version>
+  <version>1.6.0</version>
 </dependency>
 ```
 
@@ -425,6 +425,29 @@ Use the stream subscription when you need live `stream:data` or several
 related runs. Use the run waiter when one run's durable terminal record is the
 only result you need.
 
+## Cancel a Run
+
+Ask for a run to stop, with an optional reason (at most 500 characters) that
+becomes part of its result. Needs SDK 1.6.0 or newer, and Hot 3.0.30 or newer
+on the server.
+
+| Language | Cancel method |
+|----------|---------------|
+| JavaScript / TypeScript | `await hot.runs.cancel(runId, { reason })` |
+| Python | `hot.runs.cancel(run_id, reason=reason)` or `await async_hot.runs.cancel(run_id, reason=reason)` |
+| Go | `client.Runs.Cancel(ctx, runID, map[string]any{"reason": reason})`, or `nil` for no reason |
+| Rust | `client.runs().cancel(run_id, Some(reason)).await`, or `None` for no reason |
+| Java | `client.runs().cancel(runId, Map.of("reason", reason))` or `client.runs().cancel(runId)` |
+
+The method returns the run as it is now, so its `status` is usually still
+`running`. A running run stops shortly after, and one that waits for its next
+retry is cancelled at once. To know when it has stopped, wait for the run: the
+waiter raises its run error once the status is `cancelled`. A run that has
+already ended gives an API error with status `409` and code `run_not_active`.
+
+See [Cancel Run](/docs/api#cancel-run) for the permission it needs, and for what
+cancelling leaves running.
+
 ## Wait for a Background Task
 
 When a Hot run starts a task for a client, return the task id immediately and
@@ -625,6 +648,15 @@ All five SDKs follow the same conventions:
   after `retry_after` seconds while an earlier publish of that `event_id` is
   still in flight; `409 event_id_conflict` means the `event_id` is already in
   use by a different event or environment and is not retried.
+- **Resending a subscribe-with-event.** When `subscribeWithEvent` loses its
+  connection before Hot confirms the event, the event may already be published.
+  By default the SDKs resend that request only after a 429, a 503 or a
+  connection that never opened. To resend it after any lost connection or 5xx,
+  give the event an `event_id` and set the `retryPublish` option
+  (`retry_publish` in Python and Rust, `RetryPublish` in Go): Hot returns the
+  first request's event and publishes nothing new. Needs SDK 1.5.0 and Hot
+  3.0.28 or newer. Older servers ignore `event_id` on this request, so a resend
+  could publish the event twice.
 - **Reconnects.** Durable waiters (`runs.wait`, `tasks.wait`,
   `subscribeWithEvent`, `callHot`, `waitForRunResult`) stop at once on
   permanent errors, meaning any 4xx except 408 and 429 (including
