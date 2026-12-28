@@ -36,6 +36,14 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.32 to 3.0.33 {#upgrading-from-3-0-32-to-3-0-33}
+
+**No database migrations.** 3.0.33 runs on a 3.0.32 database as is. Replace the binaries and restart.
+
+**Missed schedules now run after a short restart.** If the scheduler is back within 5 minutes of its last sync, it queues the times that passed, at most the latest 5 for each schedule. Until now they were skipped unless `scheduler.backfill` was on. A handler with a `schedule` in its metadata gets `is_backfill: true` in the event data, so it can skip work that must not run late. See [Missed Runs and Backfill](/docs/schedules#missed-runs-and-backfill).
+
+The [3.0.33 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.33) list every change. There is nothing to change in your configuration.
+
 ## Upgrading from Hot 3.0.31 to 3.0.32 {#upgrading-from-3-0-31-to-3-0-32}
 
 **No database migrations.** 3.0.32 runs on a 3.0.31 database as is. Replace the binaries and restart.

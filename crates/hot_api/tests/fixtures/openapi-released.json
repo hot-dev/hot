@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "3.0.32"
+    "version": "3.0.33"
   },
   "paths": {
     "/status": {
