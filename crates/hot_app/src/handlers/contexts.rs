@@ -6,6 +6,7 @@ use askama::Template;
 use axum::extract::{Form, Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect};
 use hot::context_encryption::ContextEncryption;
+use hot::db::context::ContextError;
 use hot::db::{Build, Context, DatabasePool, Project};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -190,6 +191,17 @@ pub async fn contexts_index_handler(
     Html(template.render().unwrap()).into_response()
 }
 
+/// What the New Context Variable page says when the variable can't be saved.
+fn create_error_message(error: &ContextError) -> &'static str {
+    match error {
+        ContextError::AlreadyExists => "A context variable with this key already exists",
+        ContextError::Database(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            "A context variable with this key already exists"
+        }
+        _ => "Failed to create the context variable",
+    }
+}
+
 /// Get required context variables from the deployed build for a project
 async fn get_required_ctx_vars_for_project(
     db: &DatabasePool,
@@ -301,7 +313,7 @@ pub async fn contexts_list_handler(
         Err(e) => {
             return super::plain_text_error(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Error loading project: {}", e),
+                super::logged_failure("Error loading project", e),
             );
         }
     };
@@ -312,7 +324,7 @@ pub async fn contexts_list_handler(
         Err(e) => {
             return super::plain_text_error(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Error loading context variables: {}", e),
+                super::logged_failure("Error loading context variables", e),
             );
         }
     };
@@ -469,7 +481,7 @@ pub async fn contexts_create_handler(
                 ),
                 scope,
                 scope_display,
-                error: Some(format!("Encryption error: {}", e)),
+                error: Some("Failed to encrypt the value".to_string()),
                 key: form.key.clone(),
                 value: form.value.clone(),
                 description: form.description.clone().unwrap_or_default(),
@@ -514,7 +526,7 @@ pub async fn contexts_create_handler(
                 ),
                 scope,
                 scope_display,
-                error: Some(format!("Encryption error: {}", e)),
+                error: Some("Failed to encrypt the value".to_string()),
                 key: form.key.clone(),
                 value: form.value.clone(),
                 description: form.description.clone().unwrap_or_default(),
@@ -564,7 +576,7 @@ pub async fn contexts_create_handler(
                 ),
                 scope,
                 scope_display,
-                error: Some(format!("Database error: {}", e)),
+                error: Some(create_error_message(&e).to_string()),
                 key: form.key.clone(),
                 value: form.value.clone(),
                 description: form.description.clone().unwrap_or_default(),

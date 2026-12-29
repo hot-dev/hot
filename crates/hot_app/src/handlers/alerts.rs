@@ -1955,9 +1955,15 @@ pub async fn verify_alert_destination_handler(
             "Invalid verification link",
             "This verification link is invalid or has already been used.",
         ),
-        Err(e) => {
-            render_destination_verification_result(false, "Verification failed", &e.to_string())
+        // An expired link: its message says what to do next.
+        Err(hot::db::alert::AlertError::Other(message)) => {
+            render_destination_verification_result(false, "Verification failed", &message)
         }
+        Err(e) => render_destination_verification_result(
+            false,
+            "Verification failed",
+            &super::logged_failure("Failed to verify this email address", e),
+        ),
     }
 }
 

@@ -10,6 +10,7 @@ mod http_api_keys;
 mod http_auth_redirects;
 mod http_blob_rehydration;
 mod http_call_retention;
+mod http_error_details;
 mod http_isolation_review;
 mod http_link_crawl;
 mod http_new_org;

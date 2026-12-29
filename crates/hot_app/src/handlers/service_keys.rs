@@ -151,12 +151,7 @@ pub async fn service_keys_create_handler(
     // Use the most recent active API key for this environment.
     let api_key = hot::db::api_key::ApiKey::get_active_api_key_by_env(&db, &env.env_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get API keys: {}", e),
-            )
-        })?
+        .map_err(|e| super::internal_error("Failed to get API keys", e))?
         .ok_or((
             StatusCode::BAD_REQUEST,
             "No active API key found for this environment. Create or enable an API key first."
@@ -195,12 +190,9 @@ pub async fn service_keys_create_handler(
                 format!("Invalid permissions: {}", e),
             )
         })?;
-    let parent_permissions = api_key.get_permissions().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Invalid parent API key permissions: {}", e),
-        )
-    })?;
+    let parent_permissions = api_key
+        .get_permissions()
+        .map_err(|e| super::internal_error("Invalid parent API key permissions", e))?;
     permissions
         .validate_subset_of(&parent_permissions)
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
@@ -236,12 +228,8 @@ pub async fn service_keys_create_handler(
         if let Ok(enc) = hot::context_encryption::ContextEncryption::from_env_or_existing_dev_key()
         {
             Some(
-                ServiceKey::encrypt_metadata(&meta_json, &enc, &env.org_id).map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to encrypt metadata: {}", e),
-                    )
-                })?,
+                ServiceKey::encrypt_metadata(&meta_json, &enc, &env.org_id)
+                    .map_err(|e| super::internal_error("Failed to encrypt metadata", e))?,
             )
         } else {
             // No encryption configured — store raw JSON string (local dev)
@@ -300,7 +288,7 @@ pub async fn service_keys_create_handler(
                     &session,
                     service_keys_new_breadcrumbs(&session),
                 ),
-                error_message: &format!("Failed to create service key: {}", e),
+                error_message: &super::logged_failure("Failed to create service key", e),
                 generated_key: None,
                 service_key_id: None,
                 mcp_tool_options: serde_json::Value::Array(Vec::new()),
@@ -401,12 +389,9 @@ pub async fn service_keys_revoke_handler(
         return Err((StatusCode::NOT_FOUND, "Service key not found".to_string()));
     }
 
-    ServiceKey::revoke(&db, &key_id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to revoke service key: {}", e),
-        )
-    })?;
+    ServiceKey::revoke(&db, &key_id)
+        .await
+        .map_err(|e| super::internal_error("Failed to revoke service key", e))?;
 
     Ok(Redirect::to(&format!(
         "/service-keys?org_id={}&env_id={}",

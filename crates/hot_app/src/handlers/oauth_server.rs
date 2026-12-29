@@ -722,7 +722,7 @@ pub async fn connected_apps_handler(
     }
     .render()
     .map(Html)
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+    .map_err(|error| super::internal_error("Failed to display this page", error))
 }
 
 /// `POST /account/apps/{grant_id}/disconnect`

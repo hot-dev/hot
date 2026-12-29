@@ -78,14 +78,18 @@ pub async fn stores_list_handler(
                     (display, None, storage_type)
                 }
                 Err(e) => {
-                    tracing::error!("list_maps failed: {e}");
-                    (Vec::new(), Some(e), storage_type)
+                    let message = super::logged_failure("Failed to load stores", e);
+                    (Vec::new(), Some(message), storage_type)
                 }
             }
         }
         Err(e) => {
             tracing::warn!("Store backend unavailable for stores_list_handler: {e}");
-            (Vec::new(), Some(e), "unavailable".to_string())
+            (
+                Vec::new(),
+                Some("Stores are unavailable".to_string()),
+                "unavailable".to_string(),
+            )
         }
     };
 
@@ -208,7 +212,11 @@ pub async fn store_detail_handler(
             ),
             Err(e) => {
                 tracing::error!("store search failed for {}: {e}", store_name);
-                (Vec::new(), 0, Some(e))
+                (
+                    Vec::new(),
+                    0,
+                    Some("Failed to search this store".to_string()),
+                )
             }
         }
     } else {
@@ -232,7 +240,11 @@ pub async fn store_detail_handler(
             ),
             Err(e) => {
                 tracing::error!("store list failed for {}: {e}", store_name);
-                (Vec::new(), info.entry_count, Some(e))
+                (
+                    Vec::new(),
+                    info.entry_count,
+                    Some("Failed to load this store's entries".to_string()),
+                )
             }
         }
     };

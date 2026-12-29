@@ -153,7 +153,7 @@ pub async fn google_callback_handler(
 
     let redirect_url = format!("{}/auth/google/callback", config.redirect_base_url);
     let client = create_google_client(&google_config, &redirect_url)
-        .map_err(|e| Html(format!("Failed to create OAuth client: {}", e)))?;
+        .map_err(|e| Html(super::logged_failure("Failed to create OAuth client", e)))?;
 
     // Exchange authorization code for access token
     let access_token = exchange_code_for_token(&client, AuthorizationCode::new(params.code))
@@ -231,8 +231,12 @@ async fn complete_oauth_signin(
     }
 
     // Generate JWT token
-    let token = generate_token(&user.user_id, conf)
-        .map_err(|e| Html(format!("Failed to generate authentication token: {}", e)))?;
+    let token = generate_token(&user.user_id, conf).map_err(|e| {
+        Html(super::logged_failure(
+            "Failed to generate authentication token",
+            e,
+        ))
+    })?;
 
     // Set JWT cookie
     let jwt_cookie = crate::auth::build_cookie(
@@ -390,7 +394,7 @@ pub async fn github_callback_handler(
 
     let redirect_url = format!("{}/auth/github/callback", config.redirect_base_url);
     let client = create_github_client(&github_config, &redirect_url)
-        .map_err(|e| Html(format!("Failed to create OAuth client: {}", e)))?;
+        .map_err(|e| Html(super::logged_failure("Failed to create OAuth client", e)))?;
 
     // Exchange authorization code for access token
     let access_token = exchange_code_for_token(&client, AuthorizationCode::new(params.code))
@@ -456,8 +460,12 @@ pub async fn github_callback_handler(
             emails: user_info.verified_emails.clone(),
             exp: (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp() as usize,
         };
-        let state = encode_pending_selection(&pending)
-            .map_err(|e| Html(format!("Failed to prepare email selection: {}", e)))?;
+        let state = encode_pending_selection(&pending).map_err(|e| {
+            Html(super::logged_failure(
+                "Failed to prepare email selection",
+                e,
+            ))
+        })?;
         let updated_cookies = cookies.add(crate::auth::build_cookie(
             OAUTH_PENDING_COOKIE_NAME,
             state,
@@ -625,7 +633,7 @@ pub async fn handle_oauth_user(
     if let Ok(auth) = UserAuth::get_by_provider_user_id(db, provider, provider_user_id).await {
         let user = User::get_user(db, &auth.user_id)
             .await
-            .map_err(|e| format!("Failed to load user for OAuth login: {}", e))?;
+            .map_err(|e| super::logged_failure("Failed to load user for OAuth login", e))?;
         if !user.active {
             return Err("Your account has been deactivated.".to_string());
         }
@@ -685,7 +693,7 @@ pub async fn handle_oauth_user(
                         &user.user_id,
                     )
                     .await
-                    .map_err(|e| format!("Failed to link OAuth provider: {}", e))?;
+                    .map_err(|e| super::logged_failure("Failed to link OAuth provider", e))?;
 
                     tracing::debug!("Linked {} OAuth to existing user {}", provider, email);
                     Ok(existing(user))
@@ -731,7 +739,7 @@ pub async fn handle_oauth_user(
             let user_name = name.unwrap_or("User");
             User::insert_user(db, &user_id, email, Some(user_name), Some(&user_id))
                 .await
-                .map_err(|e| format!("Failed to create user: {}", e))?;
+                .map_err(|e| super::logged_failure("Failed to create user", e))?;
 
             // Create OAuth authentication
             let auth_data = serde_json::json!({
@@ -748,12 +756,12 @@ pub async fn handle_oauth_user(
                 &user_id,
             )
             .await
-            .map_err(|e| format!("Failed to create OAuth authentication: {}", e))?;
+            .map_err(|e| super::logged_failure("Failed to create OAuth authentication", e))?;
 
             // Get the user record
             let user = User::get_user(db, &user_id)
                 .await
-                .map_err(|e| format!("Failed to get created user: {}", e))?;
+                .map_err(|e| super::logged_failure("Failed to get created user", e))?;
 
             tracing::debug!("Created new user {} via {} OAuth", email, provider);
             Ok(OAuthSignin {
@@ -910,6 +918,55 @@ mod tests {
         .await
         .unwrap();
         org_id
+    }
+
+    #[tokio::test]
+    async fn a_failed_sign_in_or_invite_shows_no_database_details() {
+        let db = hot::db::test_db().await;
+        let conf = hot::val!({"app": {"signup": "invite"}});
+        invited_org(&db, "acme", "bob@corp.com", "bob-code").await;
+        let admin_id = User::get_user_by_email(&db, "admin@acme.example.com")
+            .await
+            .unwrap()
+            .user_id;
+        let sign_in = || {
+            handle_oauth_user(
+                &db,
+                &conf,
+                "bob@corp.com",
+                "google",
+                "google-bob",
+                None,
+                Some("bob-code"),
+            )
+        };
+
+        // Reasons the person can act on stay.
+        let error = process_invite_code(&db, &admin_id, "bob-code").await;
+        assert_eq!(
+            error.unwrap_err(),
+            "Unable to accept invite: Invite is not authorized for this account or user"
+        );
+
+        let DatabasePool::Sqlite(pool) = &db else {
+            panic!("tests run on SQLite");
+        };
+        for (sql, failure) in [
+            (
+                "CREATE TRIGGER block_user BEFORE INSERT ON \"user\" \
+                 BEGIN SELECT RAISE(ABORT, 'raw database text'); END",
+                "Failed to create user",
+            ),
+            (
+                "ALTER TABLE invite RENAME TO invite_away",
+                "Failed to check invitations",
+            ),
+        ] {
+            sqlx::query(sql).execute(pool).await.unwrap();
+            assert_eq!(sign_in().await.err().as_deref(), Some(failure));
+        }
+        let error = process_invite_code(&db, &admin_id, "bob-code").await;
+        assert_eq!(error.unwrap_err(), "Unable to accept invite");
     }
 
     #[tokio::test]

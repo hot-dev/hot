@@ -216,17 +216,17 @@ async fn retrieve_build_data(
 ) -> Result<Vec<u8>, String> {
     let project = Project::get_project(db, &build.project_id)
         .await
-        .map_err(|e| format!("failed to load project: {e}"))?;
+        .map_err(|e| crate::handlers::logged_failure("failed to load project", e))?;
     let env = Env::get_env(db, &project.env_id)
         .await
-        .map_err(|e| format!("failed to load environment: {e}"))?;
+        .map_err(|e| crate::handlers::logged_failure("failed to load environment", e))?;
     let storage = hot::storage::build_storage_from_config(conf)
         .await
-        .map_err(|e| format!("failed to initialize build storage: {e}"))?;
+        .map_err(|e| crate::handlers::logged_failure("failed to initialize build storage", e))?;
     storage
         .retrieve_build(&build.build_id, &env.org_id, &project.env_id)
         .await
-        .map_err(|e| format!("failed to retrieve build: {e}"))
+        .map_err(|e| crate::handlers::logged_failure("failed to retrieve build", e))
 }
 
 struct SourceSearchMatcher {
