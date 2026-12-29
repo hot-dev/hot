@@ -1492,8 +1492,8 @@ where
 
 /// Serve the language server over stdin and stdout. Returns the process
 /// exit code.
-pub async fn run_stdio() -> anyhow::Result<i32> {
-    Ok(serve(tokio::io::stdin(), tokio::io::stdout()).await)
+pub async fn run_stdio() -> i32 {
+    serve(tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 #[cfg(test)]
