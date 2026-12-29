@@ -5,8 +5,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use std::error::Error;
-use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
 // =============================================================================
@@ -52,33 +51,18 @@ fn get_or_compile_regex(pattern: &str) -> Result<regex::Regex, String> {
 // Error Types
 // =============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum AlertError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Alert resource not found")]
     NotFound,
+    #[error("Invalid regex pattern: {0}")]
     InvalidPattern(String),
+    #[error("Unauthorized access")]
     Unauthorized,
+    #[error("{0}")]
     Other(String),
-}
-
-impl fmt::Display for AlertError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AlertError::Database(e) => write!(f, "Database error: {}", e),
-            AlertError::NotFound => write!(f, "Alert resource not found"),
-            AlertError::InvalidPattern(msg) => write!(f, "Invalid regex pattern: {}", msg),
-            AlertError::Unauthorized => write!(f, "Unauthorized access"),
-            AlertError::Other(msg) => write!(f, "{}", msg),
-        }
-    }
-}
-
-impl Error for AlertError {}
-
-impl From<sqlx::Error> for AlertError {
-    fn from(error: sqlx::Error) -> Self {
-        AlertError::Database(error)
-    }
 }
 
 // =============================================================================

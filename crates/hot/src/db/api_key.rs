@@ -1,46 +1,28 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Pool, Sqlite};
-use std::error::Error;
-use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ApiKeyError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("API key not found")]
     NotFound,
+    #[error("Invalid API key")]
     InvalidKey,
+    #[error("Failed to hash API key")]
     HashingError,
+    #[error("Failed to serialize API key data")]
     SerializationError,
     /// A rotation's overlap is running, and the previous secret works until
     /// this time. Only a rotation with no overlap may end it early.
+    #[error("The previous secret works until {0}")]
     OverlapRunning(DateTime<Utc>),
     /// The key is revoked, which is permanent.
+    #[error("API key is revoked")]
     Revoked,
-}
-
-impl fmt::Display for ApiKeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ApiKeyError::Database(e) => write!(f, "Database error: {}", e),
-            ApiKeyError::NotFound => write!(f, "API key not found"),
-            ApiKeyError::InvalidKey => write!(f, "Invalid API key"),
-            ApiKeyError::HashingError => write!(f, "Failed to hash API key"),
-            ApiKeyError::SerializationError => write!(f, "Failed to serialize API key data"),
-            ApiKeyError::OverlapRunning(until) => {
-                write!(f, "The previous secret works until {until}")
-            }
-            ApiKeyError::Revoked => write!(f, "API key is revoked"),
-        }
-    }
-}
-
-impl Error for ApiKeyError {}
-
-impl From<sqlx::Error> for ApiKeyError {
-    fn from(error: sqlx::Error) -> Self {
-        ApiKeyError::Database(error)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

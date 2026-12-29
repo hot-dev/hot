@@ -7,35 +7,19 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Pool, Sqlite};
-use std::error::Error;
-use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
 // ============================================================================
 // Error Type
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum AccessError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Access record not found")]
     NotFound,
-}
-
-impl fmt::Display for AccessError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AccessError::Database(e) => write!(f, "Database error: {}", e),
-            AccessError::NotFound => write!(f, "Access record not found"),
-        }
-    }
-}
-
-impl Error for AccessError {}
-
-impl From<sqlx::Error> for AccessError {
-    fn from(error: sqlx::Error) -> Self {
-        AccessError::Database(error)
-    }
 }
 
 // ============================================================================

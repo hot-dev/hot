@@ -21,6 +21,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::FromRow;
+use thiserror::Error;
 use uuid::Uuid;
 
 // =============================================================================
@@ -110,27 +111,12 @@ pub struct EmailQueueEntry {
 // Error Type
 // =============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum EmailQueueError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Email queue entry not found")]
     NotFound,
-}
-
-impl std::fmt::Display for EmailQueueError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EmailQueueError::Database(e) => write!(f, "Database error: {}", e),
-            EmailQueueError::NotFound => write!(f, "Email queue entry not found"),
-        }
-    }
-}
-
-impl std::error::Error for EmailQueueError {}
-
-impl From<sqlx::Error> for EmailQueueError {
-    fn from(e: sqlx::Error) -> Self {
-        EmailQueueError::Database(e)
-    }
 }
 
 // =============================================================================

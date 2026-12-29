@@ -9,49 +9,33 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Pool, Sqlite};
-use std::error::Error;
 use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
 // ============================================================================
 // Error Type
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum DomainError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Domain not found")]
     NotFound,
+    #[error("Domain already registered")]
     AlreadyExists,
     /// The domain was recently removed and is still being cleaned up.
+    #[error(
+        "This domain was recently removed and is still being cleaned up. Please wait a few minutes and try again."
+    )]
     PendingDeletion,
+    #[error("Domain ownership not verified")]
     NotVerified,
+    #[error("Invalid domain name")]
     InvalidDomain,
+    #[error("Account custom-domain limit reached")]
     QuotaExceeded,
-}
-
-impl fmt::Display for DomainError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DomainError::Database(e) => write!(f, "Database error: {}", e),
-            DomainError::NotFound => write!(f, "Domain not found"),
-            DomainError::AlreadyExists => write!(f, "Domain already registered"),
-            DomainError::PendingDeletion => write!(
-                f,
-                "This domain was recently removed and is still being cleaned up. Please wait a few minutes and try again."
-            ),
-            DomainError::NotVerified => write!(f, "Domain ownership not verified"),
-            DomainError::InvalidDomain => write!(f, "Invalid domain name"),
-            DomainError::QuotaExceeded => write!(f, "Account custom-domain limit reached"),
-        }
-    }
-}
-
-impl Error for DomainError {}
-
-impl From<sqlx::Error> for DomainError {
-    fn from(error: sqlx::Error) -> Self {
-        DomainError::Database(error)
-    }
 }
 
 /// A missing or RLS-hidden environment is `NotFound`; any other database

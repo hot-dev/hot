@@ -12,7 +12,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, types::Json};
-use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
 const CODE_PREFIX: &str = "oc_";
@@ -31,31 +31,16 @@ const REFRESH_GRACE: Duration = Duration::minutes(1);
 const UNUSED_CLIENT_RETENTION: Duration = Duration::days(30);
 const CLIENT_RETENTION: Duration = Duration::days(400);
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum GrantError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
     /// The code or token is not good, or not for this caller.
+    #[error("{0}")]
     Invalid(&'static str),
     /// The code or token is for another resource.
+    #[error("The grant is for another resource")]
     WrongResource,
-}
-
-impl fmt::Display for GrantError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Database(error) => write!(f, "Database error: {error}"),
-            Self::Invalid(message) => f.write_str(message),
-            Self::WrongResource => f.write_str("The grant is for another resource"),
-        }
-    }
-}
-
-impl std::error::Error for GrantError {}
-
-impl From<sqlx::Error> for GrantError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Database(error)
-    }
 }
 
 /// A client that registered itself.
