@@ -1070,6 +1070,7 @@ pub async fn org_users_invite_post_handler(
             if matches!(error, hot::db::invite::InviteError::SeatLimit) {
                 "Account team member limit reached"
             } else {
+                tracing::error!("Failed to create invite: {error}");
                 "Failed to create invite"
             },
             &form.email,

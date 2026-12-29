@@ -92,6 +92,17 @@ pub struct Invite {
     pub used_at: Option<DateTime<Utc>>,
 }
 
+/// A missing or RLS-hidden organization is `Unauthorized`; any other database
+/// failure is reported as one.
+fn access_lookup_error(error: crate::db::OrgError) -> InviteError {
+    use crate::db::OrgError;
+    match error {
+        OrgError::Database(sqlx::Error::RowNotFound) => InviteError::Unauthorized,
+        OrgError::Database(error) => InviteError::Database(error),
+        _ => InviteError::Unauthorized,
+    }
+}
+
 fn seat_limit(plan: Option<String>, overrides: Option<String>) -> Result<i32, InviteError> {
     if plan.is_none() && overrides.is_none() {
         return Ok(-1);
@@ -256,7 +267,7 @@ impl Invite {
         }
         let access = crate::db::Org::resolve_user_access(db, org_id, created_by_user_id)
             .await
-            .map_err(|_| InviteError::Unauthorized)?;
+            .map_err(access_lookup_error)?;
         if !access.is_some_and(|access| {
             access.root_org_id == *org_id && access.can_manage_account && access.runtime_allowed
         }) {
@@ -566,6 +577,38 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn inviting_reports_a_database_failure_as_one() {
+        let db = crate::db::test_db().await;
+        let crate::db::DatabasePool::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let (root, admin, _) = crate::db::insert_default_data(&db).await.unwrap();
+        let invite = async |inviter: Uuid| {
+            Invite::insert_invite(
+                &db,
+                &Uuid::now_v7(),
+                "code",
+                "bob@example.test",
+                &root,
+                1,
+                &inviter,
+                Utc::now() + chrono::Duration::days(1),
+            )
+            .await
+        };
+        assert!(matches!(
+            invite(Uuid::now_v7()).await,
+            Err(InviteError::Unauthorized)
+        ));
+        crate::db::hide_test_table(pool, "user").await;
+        let result = invite(admin).await;
+        assert!(
+            matches!(result, Err(InviteError::Database(_))),
+            "{result:?}"
         );
     }
 }

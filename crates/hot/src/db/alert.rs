@@ -2353,6 +2353,17 @@ pub struct DeliveryInfo {
     pub destination: AlertDestination,
 }
 
+/// A user who is no longer in the organization is `NotFound`; any other
+/// database failure is reported as one.
+fn recipient_lookup_error(error: crate::db::OrgError) -> AlertError {
+    use crate::db::OrgError;
+    match error {
+        OrgError::Database(sqlx::Error::RowNotFound) => AlertError::NotFound,
+        OrgError::Database(error) => AlertError::Database(error),
+        _ => AlertError::NotFound,
+    }
+}
+
 impl DeliveryInfo {
     /// Fetch all info needed to process a delivery
     pub async fn fetch(
@@ -2375,7 +2386,7 @@ impl DeliveryInfo {
         if let Some(user_id) = delivery.resolved_user_id {
             crate::db::org::OrgUser::get_org_user(db, &alert.org_id, &user_id)
                 .await
-                .map_err(|_| AlertError::NotFound)?;
+                .map_err(recipient_lookup_error)?;
         }
 
         Ok(Self {
@@ -3846,6 +3857,15 @@ mod tests {
             DeliveryInfo::fetch(&db, forged).await,
             Err(AlertError::NotFound)
         ));
+        let mut departed = delivery.clone();
+        departed.resolved_user_id = Some(Uuid::now_v7());
+        assert!(matches!(
+            DeliveryInfo::fetch(&db, departed.clone()).await,
+            Err(AlertError::NotFound)
+        ));
+        crate::db::hide_test_table(pool, "org_user").await;
+        let result = DeliveryInfo::fetch(&db, departed).await;
+        assert!(matches!(result, Err(AlertError::Database(_))), "{result:?}");
         AlertDelivery::mark_sent(&db, &delivery.alert_delivery_id)
             .await
             .unwrap();

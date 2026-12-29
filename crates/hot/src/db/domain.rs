@@ -54,6 +54,26 @@ impl From<sqlx::Error> for DomainError {
     }
 }
 
+/// A missing or RLS-hidden environment is `NotFound`; any other database
+/// failure is reported as one.
+fn env_lookup_error(error: crate::db::EnvError) -> DomainError {
+    use crate::db::EnvError;
+    match error {
+        EnvError::NotFound | EnvError::Database(sqlx::Error::RowNotFound) => DomainError::NotFound,
+        EnvError::Database(error) => DomainError::Database(error),
+    }
+}
+
+/// As [`env_lookup_error`], for the environment's organization.
+fn org_lookup_error(error: crate::db::OrgError) -> DomainError {
+    use crate::db::OrgError;
+    match error {
+        OrgError::Database(sqlx::Error::RowNotFound) => DomainError::NotFound,
+        OrgError::Database(error) => DomainError::Database(error),
+        _ => DomainError::NotFound,
+    }
+}
+
 // ============================================================================
 // Domain Status Enum
 // ============================================================================
@@ -321,7 +341,7 @@ impl Domain {
         use crate::db::{DatabasePool, DatabaseScope, MaintenanceOperation};
         let env = crate::db::Env::get_env_uncached(db, env_id)
             .await
-            .map_err(|_| DomainError::NotFound)?;
+            .map_err(env_lookup_error)?;
         if let DatabasePool::Postgres(pool) = db
             && !matches!(pool.scope()?, DatabaseScope::Environment { org_id, env_id: selected } if org_id == env.org_id && selected == *env_id)
         {
@@ -331,7 +351,7 @@ impl Domain {
         }
         let root = crate::db::Org::billing_owner_id_for(db, &env.org_id)
             .await
-            .map_err(|_| DomainError::NotFound)?;
+            .map_err(org_lookup_error)?;
         let billing = db.with_scope(DatabaseScope::Maintenance {
             operation: MaintenanceOperation::Billing,
             org_id: Some(root),
@@ -1087,6 +1107,27 @@ mod tests {
         Domain::create(&db, &envs[1], "replacement.example.test")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn creating_a_domain_reports_a_database_failure_as_one() {
+        for table in ["env", "org"] {
+            let db = crate::db::test_db().await;
+            let crate::db::DatabasePool::Sqlite(pool) = &db else {
+                unreachable!()
+            };
+            let env = crate::db::insert_test_data(&db).await.unwrap().env_id;
+            assert!(matches!(
+                Domain::create(&db, &Uuid::now_v7(), "a.example.test").await,
+                Err(DomainError::NotFound)
+            ));
+            crate::db::hide_test_table(pool, table).await;
+            let result = Domain::create(&db, &env, "a.example.test").await;
+            assert!(
+                matches!(result, Err(DomainError::Database(_))),
+                "{table}: {result:?}"
+            );
+        }
     }
 
     #[test]
