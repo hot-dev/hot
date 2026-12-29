@@ -368,8 +368,6 @@ mod cross_process_wakeup {
     static ACTIVE_LISTENER_SOCKETS: OnceLock<Mutex<Vec<(u32, PathBuf)>>> = OnceLock::new();
     static ATEXIT_REGISTERED: Once = Once::new();
     #[cfg(test)]
-    static PINNED_TEST_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-    #[cfg(test)]
     thread_local! {
         static PRIVATE_TEST_BASE: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
@@ -528,49 +526,9 @@ mod cross_process_wakeup {
         }
     }
 
-    #[cfg(test)]
-    pub(super) struct PinnedWakeupDirGuard {
-        dir: PathBuf,
-    }
-
-    #[cfg(test)]
-    impl Drop for PinnedWakeupDirGuard {
-        fn drop(&mut self) {
-            if let Some(pinned) = PINNED_TEST_DIRS.get() {
-                let mut guard = pinned
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(pos) = guard.iter().position(|path| path == &self.dir) {
-                    guard.swap_remove(pos);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn pin_wakeup_dir_for_test(dir: PathBuf) -> PinnedWakeupDirGuard {
-        let mut guard = PINNED_TEST_DIRS
-            .get_or_init(|| Mutex::new(Vec::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push(dir.clone());
-        PinnedWakeupDirGuard { dir }
-    }
-
-    #[cfg(test)]
-    fn is_wakeup_dir_pinned_for_test(dir: &Path) -> bool {
-        PINNED_TEST_DIRS.get().is_some_and(|pinned| {
-            pinned
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .any(|path| path == dir)
-        })
-    }
-
     /// A base directory for the wakeup directories of the current thread's
-    /// queues. A pin only holds in its own process; nothing outside the test
-    /// sweeps this one.
+    /// queues. Listeners in other tests and test processes sweep the shared one,
+    /// and could remove a socket that a test left there on purpose.
     #[cfg(test)]
     pub(super) struct PrivateWakeupBaseGuard {
         _dir: tempfile::TempDir,
@@ -689,10 +647,6 @@ mod cross_process_wakeup {
             }
             let dir = entry.path();
             if dir == skip_dir {
-                continue;
-            }
-            #[cfg(test)]
-            if is_wakeup_dir_pinned_for_test(&dir) {
                 continue;
             }
             let Ok(meta) = verify_wakeup_dir(&dir, uid) else {
@@ -4243,6 +4197,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cross_process_wakeup_handles_multiple_consumers_and_cleans_stale_sockets() {
+        let _base = cross_process_wakeup::private_wakeup_base_for_test();
         let temp = tempfile::tempdir().unwrap();
         let producer = isolated_queue::<String>(temp.path(), "cross-proc-multi");
         let mut consumer_a = isolated_queue::<String>(temp.path(), "cross-proc-multi");
@@ -4255,7 +4210,6 @@ mod tests {
         producer.shared.ensure_initialized().await.unwrap();
         let wakeup_dir = cross_process_wakeup::wakeup_dir_for_queue(producer.path())
             .expect("wakeup dir should resolve");
-        let _pin = cross_process_wakeup::pin_wakeup_dir_for_test(wakeup_dir.clone());
         std::fs::create_dir_all(&wakeup_dir).unwrap();
         #[allow(clippy::permissions_set_readonly_false)]
         {
@@ -4331,6 +4285,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stale_socket_with_reused_live_pid_is_unlinked_on_probe_and_notify() {
+        let _base = cross_process_wakeup::private_wakeup_base_for_test();
         let temp = tempfile::tempdir().unwrap();
         let producer = isolated_queue::<String>(temp.path(), "cross-proc-pid-reuse");
         let mut consumer = isolated_queue::<String>(temp.path(), "cross-proc-pid-reuse");
@@ -4338,7 +4293,6 @@ mod tests {
         producer.shared.ensure_initialized().await.unwrap();
         let wakeup_dir = cross_process_wakeup::wakeup_dir_for_queue(producer.path())
             .expect("wakeup dir should resolve");
-        let _pin = cross_process_wakeup::pin_wakeup_dir_for_test(wakeup_dir.clone());
         std::fs::create_dir_all(&wakeup_dir).unwrap();
         #[allow(clippy::permissions_set_readonly_false)]
         {
@@ -4592,8 +4546,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn sibling_listener_startup_sweeps_abandoned_wakeup_dir_from_forgotten_listener() {
-        // Listeners in other tests and test processes sweep the shared base too,
-        // and could remove the abandoned socket before this test looks at it.
         let _base = cross_process_wakeup::private_wakeup_base_for_test();
         let temp = tempfile::tempdir().unwrap();
         let abandoned = isolated_queue::<String>(temp.path(), "cross-proc-abandoned-a");
@@ -4662,6 +4614,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn atexit_registry_tracks_listeners_and_cleans_unreleased_sockets_and_dirs() {
+        let _base = cross_process_wakeup::private_wakeup_base_for_test();
         let temp = tempfile::tempdir().unwrap();
 
         // 1. Normal Drop unregisters the socket so rebinds/drops do not leak entries.
@@ -4695,7 +4648,6 @@ mod tests {
             .shared
             .own_cross_process_socket()
             .expect("listener should bind");
-        let _pin = cross_process_wakeup::pin_wakeup_dir_for_test(static_dir.clone());
 
         static_like
             .shared
