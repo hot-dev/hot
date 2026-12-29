@@ -216,6 +216,78 @@ pub(crate) fn describe_pull_failure(
     }
 }
 
+/// Waits between tries at an image Docker Hub failed to serve.
+const HUB_RETRY_WAITS: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
+
+/// Whether Docker Hub is likely to serve a failed pull a moment later: it
+/// answered with a server error, or the connection to it timed out or dropped.
+/// A rate limit is not that, since every further try counts against it.
+///
+/// Docker Hub only, for the reason [`describe_pull_failure`] gives: with
+/// another registry, the time the tries add would tell the calling code what
+/// answered at its address.
+fn is_brief_hub_failure(detail: &str, image: &str) -> bool {
+    use hot::lang::hot::r#box::registry_auth::{DOCKER_HUB, image_registry};
+    if image_registry(image) != DOCKER_HUB || !describe_pull_failure(detail, image, None).infra {
+        return false;
+    }
+    // No image name holds a space, so none can be taken for these.
+    let text = detail.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    !has(&["toomanyrequests", "too many requests", "rate limit"])
+        && has(&[
+            "500 internal server error",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway time",
+            "i/o timeout",
+            "tls handshake timeout",
+            "client.timeout exceeded",
+            "connection reset by peer",
+            "unexpected eof",
+            ": eof",
+        ])
+}
+
+/// When a task stops trying a pull again: halfway through its time limit,
+/// which the pull counts against. Later tries would leave the box little time,
+/// or end the task as timed out and hide that the pull is what failed.
+fn hub_retry_deadline(pull_started: Instant, timeout_secs: u64) -> Instant {
+    pull_started + std::time::Duration::from_secs(timeout_secs) / 2
+}
+
+/// Run `pull` for `image`, and again after a short wait if Docker Hub briefly
+/// failed to serve it. Any other failure, and the last one, is returned as is.
+async fn pull_with_hub_retry<F>(
+    image: &str,
+    retry_until: Instant,
+    mut pull: impl FnMut() -> F,
+) -> ExecutorResult<()>
+where
+    F: Future<Output = ExecutorResult<()>>,
+{
+    for wait in HUB_RETRY_WAITS {
+        match pull().await {
+            Err(ExecutorError::ImagePull(detail))
+                if is_brief_hub_failure(&detail, image) && Instant::now() + wait < retry_until =>
+            {
+                tracing::warn!(
+                    image = %image,
+                    wait_ms = wait.as_millis() as u64,
+                    error = %detail,
+                    "Docker Hub failed to serve a box image; pulling it again"
+                );
+                tokio::time::sleep(wait).await;
+            }
+            result => return result,
+        }
+    }
+    pull().await
+}
+
 /// Execution output from a container or microVM.
 #[derive(Debug)]
 pub struct ContainerOutput {
@@ -1193,7 +1265,13 @@ mod docker {
             // slot-wait timing fields stay unset by design.
             let pull_start = Instant::now();
             timings.image_pull_started_at = Some(pull_start);
-            let pull_result = self.pull_image(image, extras).await;
+            let timeout_secs = limits
+                .map_or(crate::box_limits::BoxLimits::DEFAULT_TIMEOUT_SECS, |l| {
+                    l.timeout_secs
+                });
+            let retry_until = hub_retry_deadline(pull_start, timeout_secs);
+            let pull_result =
+                pull_with_hub_retry(image, retry_until, || self.pull_image(image, extras)).await;
             // Stamp the phase end on success and mid-pull failure alike:
             // the time already spent pulling is platform-owned either way
             // and must be measurable for the billing deduction.
@@ -1723,7 +1801,9 @@ mod docker {
             let pull_start = Instant::now();
             timings.image_pull_started_at = Some(pull_start);
             tracing::debug!(trace_id = trace_id, image = %image, "box.image.pulling");
-            let pull_result = self.pull_image(image, extras).await;
+            let retry_until = hub_retry_deadline(pull_start, timeout_secs);
+            let pull_result =
+                pull_with_hub_retry(image, retry_until, || self.pull_image(image, extras)).await;
             // Stamp the phase end on success and mid-pull failure alike:
             // the time already spent pulling is platform-owned either way
             // and must be measurable for the billing deduction.
@@ -3050,6 +3130,7 @@ finally:
                     extras.and_then(|e| e.registry_auth.clone()),
                     // /data is not in the pool: see `pool_admission_mb`.
                     crate::resource_budget::pool_admission_mb(requested_disk_mb),
+                    hub_retry_deadline(pull_start, timeout_secs),
                 )
                 .await;
             // Stamp the phase end on success and mid-pull failure alike
@@ -3559,6 +3640,7 @@ finally:
             image: &str,
             registry_auth: Option<Arc<RegistryCredential>>,
             required_mb: u64,
+            retry_until: Instant,
         ) -> ExecutorResult<()> {
             // Serialize eviction decisions and deletes only. Pulls run concurrently;
             // ActiveImage protects them through container registration.
@@ -3566,8 +3648,8 @@ finally:
                 let _maintenance = self.image_maintenance.lock().await;
                 self.reclaim_image_space(client, image, required_mb).await?;
             }
-            let pull = async {
-                if let Some(auth) = registry_auth {
+            let pull = pull_with_hub_retry(image, retry_until, || async {
+                if let Some(auth) = registry_auth.clone() {
                     return pull_with_registry_auth(self.channel.clone(), image, auth, SNAPSHOTTER)
                         .await;
                 }
@@ -3598,7 +3680,7 @@ finally:
                     ));
                 }
                 Ok(())
-            };
+            });
             tokio::pin!(pull);
             let mut poll = tokio::time::interval(std::time::Duration::from_millis(250));
             loop {
@@ -5045,6 +5127,199 @@ mod tests {
             let failure = describe_pull_failure("resolve failed: x: not found", image, None);
             assert!(failure.message.contains("was not found"), "{image}");
         }
+    }
+
+    /// What Kata's `ctr` and Docker say when Docker Hub briefly fails, the
+    /// first two as logged in production.
+    const BRIEF_HUB_FAILURES: &[&str] = &[
+        "time=\"2026-12-28T11:00:15Z\" level=info msg=\"fetch failed after status: 502 Bad \
+         Gateway\" host=registry-1.docker.io method=HEAD \
+         url=\"https://registry-1.docker.io/v2/library/alpine/manifests/latest\"\nctr: failed to \
+         resolve reference \"docker.io/library/alpine:latest\": unexpected status from HEAD \
+         request to https://registry-1.docker.io/v2/library/alpine/manifests/latest: 502 Bad \
+         Gateway\n",
+        "ctr: failed to resolve reference \"docker.io/library/alpine:latest\": failed to \
+         authorize: failed to fetch anonymous token: unexpected status from GET request to \
+         https://auth.docker.io/token?scope=repository%3Alibrary%2Falpine%3Apull&\
+         service=registry.docker.io: 502 Bad Gateway\n",
+        "Failed to pull image 'alpine:latest': Docker responded with status code 500: received \
+         unexpected HTTP status: 503 Service Unavailable",
+        "Docker stream error: unexpected status code \
+         https://registry-1.docker.io/v2/library/alpine/blobs/sha256:0a: 504 Gateway Timeout",
+        "Docker responded with status code 500: Get \"https://registry-1.docker.io/v2/\": dial \
+         tcp: i/o timeout",
+        "Docker responded with status code 500: Get \"https://registry-1.docker.io/v2/\": EOF",
+        "Docker stream error: read tcp 10.0.0.2:51000->3.94.224.37:443: read: connection reset \
+         by peer",
+    ];
+
+    #[test]
+    fn only_brief_docker_hub_failures_are_pulled_again() {
+        for detail in BRIEF_HUB_FAILURES {
+            for image in ["alpine:latest", "docker.io/library/alpine:latest"] {
+                assert!(is_brief_hub_failure(detail, image), "{image}: {detail}");
+            }
+            // Tries at another registry would tell the task what answered.
+            for image in ["ghcr.io/acme/tool:1", "10.0.3.7:5432/x:y", "localhost/x"] {
+                assert!(!is_brief_hub_failure(detail, image), "{image}: {detail}");
+            }
+        }
+        for detail in [
+            // The user's to fix.
+            "ctr: failed to resolve reference \"docker.io/library/alpine:nope\": \
+             docker.io/library/alpine:nope: not found",
+            "Docker responded with status code 500: authentication required - incorrect username \
+             or password",
+            "pull access denied, repository does not exist or may require 'docker login'",
+            "no matching manifest for linux/amd64 in the manifest list entries",
+            // Each try counts against the limit.
+            "toomanyrequests: You have reached your pull rate limit",
+            "unexpected status from HEAD request to https://registry-1.docker.io/v2/: 429 Too \
+             Many Requests",
+            // The worker's own trouble, which a second pull doesn't cure. The
+            // daemon's status code is not Docker Hub's.
+            "Docker responded with status code 500: no space left on device",
+            "Content store is below its free-space reserve",
+            "Image cache is full of images still in use",
+            "",
+        ] {
+            assert!(!is_brief_hub_failure(detail, "alpine:nope"), "{detail}");
+        }
+    }
+
+    /// Pull `image` against `answers`, one per try, and return the result with
+    /// the number of tries and the time they took.
+    async fn pull_answered_with(
+        image: &str,
+        retry_until: Instant,
+        answers: &[Result<(), &str>],
+    ) -> (ExecutorResult<()>, usize, std::time::Duration) {
+        let started = tokio::time::Instant::now();
+        let mut tries = 0;
+        let result = pull_with_hub_retry(image, retry_until, || {
+            let answer = answers[tries].map_err(|e| ExecutorError::ImagePull(e.to_string()));
+            tries += 1;
+            async move { answer }
+        })
+        .await;
+        (result, tries, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_brief_hub_failure_is_tried_three_times_at_most() {
+        let far = Instant::now() + std::time::Duration::from_secs(3600);
+        let secs = std::time::Duration::from_secs;
+        let brief = Err(BRIEF_HUB_FAILURES[0]);
+
+        let (result, tries, took) = pull_answered_with("alpine", far, &[Ok(())]).await;
+        assert!(result.is_ok());
+        assert_eq!((tries, took), (1, secs(0)));
+
+        let (result, tries, took) = pull_answered_with("alpine", far, &[brief, Ok(())]).await;
+        assert!(result.is_ok());
+        assert_eq!(tries, 2);
+        assert!(took >= secs(1) && took < secs(2), "{took:?}");
+
+        // The last failure is the one reported.
+        let last = Err("unexpected status: 503 Service Unavailable");
+        let (result, tries, took) = pull_answered_with("alpine", far, &[brief, brief, last]).await;
+        assert!(result.unwrap_err().to_string().contains("503"));
+        assert_eq!(tries, 3);
+        assert!(took >= secs(4) && took < secs(5), "{took:?}");
+
+        // A failure that is not brief ends the tries, first or later.
+        let missing = Err("docker.io/library/alpine:latest: not found");
+        let (result, tries, took) = pull_answered_with("alpine", far, &[missing]).await;
+        assert!(result.unwrap_err().to_string().contains("not found"));
+        assert_eq!((tries, took), (1, secs(0)));
+        let (result, tries, _) = pull_answered_with("alpine", far, &[brief, missing]).await;
+        assert!(result.unwrap_err().to_string().contains("not found"));
+        assert_eq!(tries, 2);
+
+        let (result, tries, took) = pull_answered_with("ghcr.io/acme/tool:1", far, &[brief]).await;
+        assert!(result.is_err());
+        assert_eq!((tries, took), (1, secs(0)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pull_is_not_tried_again_past_half_the_tasks_time_limit() {
+        let secs = std::time::Duration::from_secs;
+        let started = Instant::now();
+        assert_eq!(hub_retry_deadline(started, 60), started + secs(30));
+
+        // The wait itself has to end before then.
+        let brief = Err(BRIEF_HUB_FAILURES[0]);
+        for (left, expected_tries) in [(0, 1), (1, 1), (3, 2), (60, 3)] {
+            let retry_until = Instant::now() + secs(left);
+            let (result, tries, _) =
+                pull_answered_with("alpine", retry_until, &[brief, brief, brief]).await;
+            assert!(result.unwrap_err().to_string().contains("502 Bad Gateway"));
+            assert_eq!(tries, expected_tries, "{left}s left");
+        }
+    }
+
+    /// The Docker path asks its daemon for the image again, and counts the
+    /// wait as pull time, which is never billed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_pulls_again_when_docker_hub_briefly_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory = std::path::PathBuf::from("/tmp").join(format!(
+            "hot-docker-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&pulls);
+        let daemon = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 16 * 1024];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let (status, body) = if !request.contains("/images/create") {
+                    // Past the pull: enough to see that the box went on.
+                    (
+                        "500 Internal Server Error",
+                        r#"{"message":"no boxes here"}"#,
+                    )
+                } else if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"message":"unexpected status from HEAD request to https://registry-1.docker.io/v2/library/alpine/manifests/latest: 502 Bad Gateway"}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"status":"Image is up to date"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = bollard::Docker::connect_with_socket(
+            socket.to_str().unwrap(),
+            120,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let mut timings = ContainerTimings::default();
+        let error = docker::DockerExecutor::with_client(client)
+            .create_and_start("alpine", None, None, None, None, None, &mut timings)
+            .await
+            .unwrap_err();
+        assert!(!matches!(error, ExecutorError::ImagePull(_)), "{error}");
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
+        assert!(timings.image_pull_ms >= 1000, "{}", timings.image_pull_ms);
+        assert!(timings.image_pull_ended_at.is_some());
+
+        daemon.abort();
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]
