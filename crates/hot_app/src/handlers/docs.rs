@@ -80,7 +80,7 @@ pub async fn docs_index_handler(
                 return render_docs_error(
                     &session,
                     "Error",
-                    &format!("Failed to load projects: {}", e),
+                    &super::logged_failure("Failed to load projects", e),
                 );
             }
         };
@@ -250,7 +250,7 @@ pub async fn docs_index_handler(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!("Template render error: {}", e);
-            render_docs_error(&session, "Render Error", &e.to_string())
+            render_docs_error(&session, "Render Error", "Failed to display this page")
         }
     }
 }
@@ -432,7 +432,7 @@ pub async fn project_docs_index_handler(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!("Template render error: {}", e);
-            render_docs_error(&session, "Render Error", &e.to_string())
+            render_docs_error(&session, "Render Error", "Failed to display this page")
         }
     }
 }
@@ -754,7 +754,7 @@ async fn pkg_index_handler_internal(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!("Template render error: {}", e);
-            render_docs_error(&session, "Render Error", &e.to_string())
+            render_docs_error(&session, "Render Error", "Failed to display this page")
         }
     }
 }
@@ -934,7 +934,7 @@ async fn dependency_file_handler_internal(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!("Template render error: {}", e);
-            render_docs_error(&session, "Render Error", &e.to_string())
+            render_docs_error(&session, "Render Error", "Failed to display this page")
         }
     }
 }
@@ -1162,7 +1162,7 @@ async fn namespace_detail_handler_internal(
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!("Template render error: {}", e);
-            render_docs_error(&session, "Render Error", &e.to_string())
+            render_docs_error(&session, "Render Error", "Failed to display this page")
         }
     }
 }

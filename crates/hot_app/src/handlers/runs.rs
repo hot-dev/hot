@@ -675,7 +675,7 @@ async fn run_action_handler(
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "Failed to create event", "details": e.to_string()})),
+                    Json(json!({"error": super::logged_failure("Failed to create event", e)})),
                 );
             }
         };
@@ -697,7 +697,7 @@ async fn run_action_handler(
     {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "Failed to create event", "details": e.to_string()})),
+            Json(json!({"error": super::logged_failure("Failed to create event", e)})),
         );
     }
 
@@ -707,7 +707,7 @@ async fn run_action_handler(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Failed to get environment", "details": e.to_string()})),
+                Json(json!({"error": super::logged_failure("Failed to get environment", e)})),
             );
         }
     };
@@ -815,7 +815,7 @@ async fn run_action_handler(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "Failed to create event queue", "details": e.to_string()})),
+                Json(json!({"error": super::logged_failure("Failed to create event queue", e)})),
             );
         }
     };
@@ -823,7 +823,7 @@ async fn run_action_handler(
     if let Err(e) = queue.enqueue(message).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "Failed to enqueue event", "details": e.to_string()})),
+            Json(json!({"error": super::logged_failure("Failed to enqueue event", e)})),
         );
     }
 

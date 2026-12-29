@@ -8,7 +8,7 @@ use crate::templates::{self, TaskDisplay};
 use ahash::AHashMap;
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse};
 use hot::db::{DatabasePool, Task};
 use std::sync::Arc;
@@ -123,7 +123,7 @@ pub async fn tasks_list_handler(
         Html(
             template
                 .render()
-                .unwrap_or_else(|e| format!("Template error: {}", e)),
+                .unwrap_or_else(|e| super::logged_failure("Failed to display this page", e)),
         )
         .into_response()
     }
@@ -186,6 +186,6 @@ pub async fn task_detail_handler(
     };
 
     Ok(Html(template.render().map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        super::internal_error("Failed to display this page", e).into_response()
     })?))
 }

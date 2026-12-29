@@ -47,6 +47,24 @@ pub fn is_htmx_request(headers: &axum::http::HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+/// Log an unexpected failure and return only `what` failed, which is safe to show. The error's own
+/// text can name tables, hosts or files, so it stays in the log.
+pub(crate) fn logged_failure(what: &str, error: impl std::fmt::Display) -> String {
+    tracing::error!("{what}: {error}");
+    what.to_string()
+}
+
+/// [`logged_failure`] as an internal server error.
+pub(crate) fn internal_error(
+    what: &str,
+    error: impl std::fmt::Display,
+) -> (axum::http::StatusCode, String) {
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        logged_failure(what, error),
+    )
+}
+
 /// Keep request values and diagnostic messages out of an HTML parsing context.
 pub(super) fn plain_text_error(
     status: axum::http::StatusCode,
@@ -777,7 +795,12 @@ pub async fn process_invite_code(
 ) -> Result<(), String> {
     hot::db::invite::Invite::accept_for_user(db, invite_code, *user_id)
         .await
-        .map_err(|error| format!("Unable to accept invite: {error}"))
+        .map_err(|error| match error {
+            hot::db::invite::InviteError::Database(error) => {
+                logged_failure("Unable to accept invite", error)
+            }
+            reason => format!("Unable to accept invite: {reason}"),
+        })
 }
 
 // Helper function to check if user is admin of an organization

@@ -645,7 +645,7 @@ pub async fn cancel_subscription_handler(
 
     OrgPlan::mark_cancel_at_period_end(&db, &subscription.org_plan_id, &session.user.user_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| super::internal_error("Failed to update the subscription", e))?;
 
     let plan_name = if let Ok(plan) = Plan::get_by_id(&db, &subscription.plan_uuid).await {
         plan.plan_name
@@ -728,7 +728,7 @@ pub async fn reactivate_subscription_handler(
 
     OrgPlan::reactivate(&db, &subscription.org_plan_id, &session.user.user_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| super::internal_error("Failed to update the subscription", e))?;
 
     let plan_name = if let Ok(plan) = Plan::get_by_id(&db, &subscription.plan_uuid).await {
         plan.plan_name

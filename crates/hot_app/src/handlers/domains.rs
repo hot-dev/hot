@@ -453,12 +453,9 @@ pub async fn domains_delete_handler(
         return Err((StatusCode::NOT_FOUND, "Domain not found".to_string()));
     }
 
-    Domain::soft_delete(&db, &domain_id).await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to delete domain: {}", e),
-        )
-    })?;
+    Domain::soft_delete(&db, &domain_id)
+        .await
+        .map_err(|e| super::internal_error("Failed to delete domain", e))?;
 
     enqueue_domain_task(&conf, "domain_cleanup");
 

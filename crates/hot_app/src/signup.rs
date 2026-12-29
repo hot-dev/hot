@@ -127,7 +127,7 @@ pub async fn admitting_invite(
     let lookup = db.with_scope(DatabaseScope::Bootstrap(BootstrapOperation::Membership));
     let invites = Invite::get_invites_by_email(&lookup, email)
         .await
-        .map_err(|e| format!("Failed to check invitations: {}", e))?;
+        .map_err(|e| crate::handlers::logged_failure("Failed to check invitations", e))?;
     for invite in invites {
         if invite_admits(db, &invite, email).await {
             return Ok(Some(invite));

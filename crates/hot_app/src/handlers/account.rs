@@ -58,12 +58,7 @@ pub async fn account_handler(
     // Get user from database
     let user = User::get_user(&db, &session.user.user_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get user: {}", e),
-            )
-        })?;
+        .map_err(|e| super::internal_error("Failed to get user", e))?;
 
     let billing_enabled = hot::product::billing_enabled(&conf);
 
@@ -89,7 +84,7 @@ pub async fn account_handler(
     template
         .render()
         .map(Html)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| super::internal_error("Failed to display this page", e))
 }
 
 /// POST /account - Update account profile
@@ -108,12 +103,7 @@ pub async fn account_update_handler(
 
         User::update_name(&db, &session.user.user_id, name_value)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to update name: {}", e),
-                )
-            })?;
+            .map_err(|e| super::internal_error("Failed to update name", e))?;
     }
 
     // Update timezone if provided
@@ -122,12 +112,7 @@ pub async fn account_update_handler(
         if crate::timezone::is_valid_timezone(timezone) {
             User::update_display_timezone(&db, &session.user.user_id, Some(timezone.as_str()))
                 .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to update timezone: {}", e),
-                    )
-                })?;
+                .map_err(|e| super::internal_error("Failed to update timezone", e))?;
         }
     }
 
@@ -142,12 +127,7 @@ pub async fn account_update_handler(
         if let Some(format) = valid_format {
             User::update_value_format(&db, &session.user.user_id, Some(format.as_str()))
                 .await
-                .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to update value format: {}", e),
-                    )
-                })?;
+                .map_err(|e| super::internal_error("Failed to update value format", e))?;
         }
     }
 
@@ -165,12 +145,7 @@ pub async fn notifications_handler(
     // Get user from database to get notification preferences
     let user = User::get_user(&db, &session.user.user_id)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get user: {}", e),
-            )
-        })?;
+        .map_err(|e| super::internal_error("Failed to get user", e))?;
 
     // Get notification preferences from settings JSON
     let prefs_json = user.get_notification_preferences();
@@ -191,7 +166,7 @@ pub async fn notifications_handler(
     template
         .render()
         .map(Html)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| super::internal_error("Failed to display this page", e))
 }
 
 /// POST /account/notifications - Update notification preferences
@@ -211,21 +186,12 @@ pub async fn notifications_update_handler(
         alerts,
     };
 
-    let prefs_json = serde_json::to_value(&notification_prefs).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to serialize preferences: {}", e),
-        )
-    })?;
+    let prefs_json = serde_json::to_value(&notification_prefs)
+        .map_err(|e| super::internal_error("Failed to serialize preferences", e))?;
 
     User::update_notification_preferences(&db, &session.user.user_id, &prefs_json)
         .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to update notification preferences: {}", e),
-            )
-        })?;
+        .map_err(|e| super::internal_error("Failed to update notification preferences", e))?;
 
     Ok(Redirect::to("/account/notifications?saved"))
 }

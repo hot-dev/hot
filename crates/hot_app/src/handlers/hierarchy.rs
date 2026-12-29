@@ -176,7 +176,7 @@ pub async fn get_hierarchy_handler(
             tracing::error!("Failed to build hierarchy for run {}: {}", run_id, e);
             Json(serde_json::json!({
                 "success": false,
-                "error": format!("Failed to build hierarchy: {}", e)
+                "error": "Failed to build hierarchy"
             }))
             .into_response()
         }
