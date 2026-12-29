@@ -76,8 +76,8 @@ serde_json = "1.0.157"
 serde = { version = "1.0", features = ["derive", "rc"] }
 postcard = { version = "1.2", default-features = false, features = ["alloc", "use-std"] }
 uuid = "1.30.0"
-async-trait = "0.1.92"
-redis = { version = "1.8.5", features = ["tokio-comp", "cluster-async", "tokio-rustls-comp", "token-based-authentication"] }
+async-trait = "0.1.95"
+redis = { version = "1.8.6", features = ["tokio-comp", "cluster-async", "tokio-rustls-comp", "token-based-authentication"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -106,7 +106,7 @@ once_cell = "1.21.4"
 async-channel = "2.5"
 zstd = "0.14.6"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "sqlite", "chrono", "uuid", "json", "migrate", "macros"] }
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 indexmap = "2.15.0"
 askama = "0.16.1"
 tower = "0.5"
@@ -135,7 +135,7 @@ zip = "9.10"
 aws-lc-rs = "1.20.0"
 axum-extra = "0.12.7"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
-jsonschema = { version = "0.67.0", default-features = false }
+jsonschema = { version = "0.68.0", default-features = false }
 time = "0.3.55"
 croner = "5.1"
 english-to-cron = "0.1.7"
@@ -156,7 +156,7 @@ siphasher = "1.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart", "stream"] }
 # SMTP delivery for self-hosted installs. Uses the workspace rustls/aws-lc
 # stack and the platform trust store, like reqwest.
-lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
+lettre = { version = "0.11.27", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier"] }
 bytes = "1.12"
 aws-config = { version = "1.15", default-features = false, features = ["behavior-version-latest", "credentials-process", "default-https-client", "rt-tokio", "sso"] }
 aws-runtime = "1.12"
@@ -167,7 +167,7 @@ aws-sdk-s3 = { version = "1.167", default-features = false, features = ["behavio
 google-cloud-storage = { version = "~1.23", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-gax = { version = "~1.16", default-features = false }
 google-cloud-auth = { version = "~1.20", default-features = false }
-oauth2 = { version = "5.0", default-features = false }
+oauth2 = { version = "5.1", default-features = false }
 md5 = "0.8"
 pulldown-cmark = "0.13"
 async-stream = "0.3"
@@ -181,7 +181,7 @@ urlencoding = "2.1.3"
 # Blocking HTTP client for package downloads (no async runtime)
 ureq = { version = "3.6", features = ["rustls"] }
 # Gzip decompression for tarballs
-flate2 = "1.1"
+flate2 = "1.2"
 # Tarball extraction
 tar = "0.4"
 fd-lock = "4.0"
@@ -215,7 +215,7 @@ parking_lot = "0.13"
 # Tokenizer for OpenAI BPE encodings (cl100k_base, o200k_base, etc.).
 # Used by `::hot::internal::tokenizer` and wrapped by `::ai::tokenizer`.
 tiktoken-rs = "0.12"
-ammonia = "4.2.7"
+ammonia = "4.2.8"
 ipnet = "2.12.3"
 libsqlite3-sys = "0.40"
 form_urlencoded = "1"
