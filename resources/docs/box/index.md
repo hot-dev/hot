@@ -39,6 +39,8 @@ takes a plain map with the same fields.
 
 A task's `timeout` covers the whole task on the worker, image pull included, so give a large image's first run some room. Pulls and other preparation are never billed; see [Container Billing](/docs/box/billing#what-counts-as-billable-time).
 
+When Docker Hub briefly fails to serve an image, with a server error or a dropped connection, the worker pulls it again after a short wait, up to three tries in all. It starts no new try once half the task's `timeout` has passed. Other failures, such as a missing image, a refused login or a rate limit, end the task at once, and so does any failure from another registry.
+
 ## BoxSize Presets
 
 | Size | Memory | CPU | Tmp | Disk | Timeout | CUS Multiplier |
