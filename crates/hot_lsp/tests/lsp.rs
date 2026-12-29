@@ -585,6 +585,9 @@ async fn a_project_session() {
     let since = client.mark();
     client.change(&diag, 2, "").await;
     client.diagnostics(&diag, since, |d| d.is_empty()).await;
+    // The check of the text it opened with may finish before this one, so
+    // only what follows must be free of that text's errors.
+    let cleared = client.mark();
     // With the type error gone, the check's validations run.
     let check_codes = codes(&client.diagnostics(&checks, since, |d| d.len() >= 2).await);
     assert!(
@@ -595,7 +598,10 @@ async fn a_project_session() {
         check_codes.contains(&"invalid-box-size".to_string()),
         "{check_codes:?}"
     );
+    let since = client.mark();
     client.save(&diag).await;
+    // The next change would replace the save's check: wait for its result.
+    client.diagnostics(&diag, since, |_| true).await;
     client
         .change(
             &diag,
@@ -611,7 +617,7 @@ async fn a_project_session() {
         .await;
     assert!(
         client
-            .publishes(&diag, since)
+            .publishes(&diag, cleared)
             .iter()
             .flatten()
             .all(|d| !d["message"].as_str().unwrap().contains("nope-fn"))

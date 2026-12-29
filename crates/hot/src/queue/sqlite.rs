@@ -369,6 +369,11 @@ mod cross_process_wakeup {
     static ATEXIT_REGISTERED: Once = Once::new();
     #[cfg(test)]
     static PINNED_TEST_DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    #[cfg(test)]
+    thread_local! {
+        static PRIVATE_TEST_BASE: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     fn current_euid() -> u32 {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
@@ -394,6 +399,10 @@ mod cross_process_wakeup {
     }
 
     fn wakeup_base_dir() -> PathBuf {
+        #[cfg(test)]
+        if let Some(base) = PRIVATE_TEST_BASE.with_borrow(Clone::clone) {
+            return base;
+        }
         if Path::new("/tmp").is_dir() {
             PathBuf::from("/tmp")
         } else {
@@ -557,6 +566,32 @@ mod cross_process_wakeup {
                 .iter()
                 .any(|path| path == dir)
         })
+    }
+
+    /// A base directory for the wakeup directories of the current thread's
+    /// queues. A pin only holds in its own process; nothing outside the test
+    /// sweeps this one.
+    #[cfg(test)]
+    pub(super) struct PrivateWakeupBaseGuard {
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(test)]
+    impl Drop for PrivateWakeupBaseGuard {
+        fn drop(&mut self) {
+            PRIVATE_TEST_BASE.set(None);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn private_wakeup_base_for_test() -> PrivateWakeupBaseGuard {
+        // Inside the usual base, so socket paths stay short enough to bind.
+        let dir = tempfile::Builder::new()
+            .prefix("hot-test-")
+            .tempdir_in(wakeup_base_dir())
+            .expect("private wakeup base should be created");
+        PRIVATE_TEST_BASE.set(Some(dir.path().to_path_buf()));
+        PrivateWakeupBaseGuard { _dir: dir }
     }
 
     #[cfg(test)]
@@ -4557,6 +4592,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn sibling_listener_startup_sweeps_abandoned_wakeup_dir_from_forgotten_listener() {
+        // Listeners in other tests and test processes sweep the shared base too,
+        // and could remove the abandoned socket before this test looks at it.
+        let _base = cross_process_wakeup::private_wakeup_base_for_test();
         let temp = tempfile::tempdir().unwrap();
         let abandoned = isolated_queue::<String>(temp.path(), "cross-proc-abandoned-a");
         let sweeper = isolated_queue::<String>(temp.path(), "cross-proc-sweeper-b");
@@ -4571,10 +4609,8 @@ mod tests {
             .expect("abandoned listener should bind");
         assert!(abandoned_dir.exists() && abandoned_sock.exists());
 
-        // Pin while simulating a SIGKILL/crash (task stops & closes FD, Drop
-        // and atexit do not run) so parallel tests cannot sweep before we
-        // explicitly invoke the sibling queue's startup sweep.
-        let pin = cross_process_wakeup::pin_wakeup_dir_for_test(abandoned_dir.clone());
+        // Simulate a SIGKILL/crash: the task stops and closes its FD, and Drop
+        // and atexit do not run.
         abandoned
             .shared
             .cross_process_listener
@@ -4601,8 +4637,7 @@ mod tests {
         }
         assert!(abandoned_sock.exists() && abandoned_dir.exists());
 
-        // Release the pin and start a listener for a DIFFERENT queue path.
-        drop(pin);
+        // Start a listener for a DIFFERENT queue path.
         sweeper.shared.ensure_initialized().await.unwrap();
         sweeper.shared.ensure_cross_process_listener();
         let sweeper_sock = sweeper
