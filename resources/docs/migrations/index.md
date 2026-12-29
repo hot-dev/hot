@@ -36,6 +36,23 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.33 to 3.0.34 {#upgrading-from-3-0-33-to-3-0-34}
+
+**Migrations 068 and 069.** Run `hot db migrate` with the 3.0.34 CLI, and let it finish, before you start the 3.0.34 binaries. On PostgreSQL they refuse to start on a database without these migrations.
+
+- **068** rewrites the read policies of `run` and `event` so that a statement looks up its environment once, not once for each row. Each policy allows the same rows as before. The two tables are changed one after the other. Each change makes reads and writes of its table wait for a moment, with a lock timeout of 5 seconds.
+- **069** has PostgreSQL vacuum `run` and `event` sooner after new rows arrive, which keeps counting them fast.
+
+If 068 can't get a lock within 5 seconds, it stops with an error. Run `hot db migrate` again.
+
+On SQLite both migrations do nothing.
+
+The [3.0.34 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.34) list every change. There is nothing to change in your configuration.
+
+**What to check in your code:**
+
+- **Schedules with a day-of-week step that starts from a number,** such as `0 0 * * 5/2` or `0 0 * * 1/2`. They no longer run on Sundays. `hot check` accepts both forms, so look for these yourself. To keep Sunday, list the days: `0 0 * * 0,5` or `0 0 * * 0,1,3,5`.
+
 ## Upgrading from Hot 3.0.32 to 3.0.33 {#upgrading-from-3-0-32-to-3-0-33}
 
 **No database migrations.** 3.0.33 runs on a 3.0.32 database as is. Replace the binaries and restart.
