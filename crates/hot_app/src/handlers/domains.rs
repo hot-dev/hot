@@ -9,12 +9,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{Html, Redirect};
 use hot::db::DatabasePool;
-use hot::db::domain::Domain;
+use hot::db::domain::{Domain, DomainError};
 use std::sync::Arc;
 use uuid::Uuid;
-
-#[allow(unused_imports)]
-use hot::db::domain::DomainError;
 
 fn require_current_org_admin(session: &Session) -> Result<(), (StatusCode, String)> {
     if session.is_current_org_admin {
@@ -52,6 +49,25 @@ fn domain_detail_breadcrumbs(
         domain_name.to_string(),
     ));
     bc
+}
+
+/// What the Add Custom Domain page says about `error`. The page can't help with
+/// an unexpected failure, so its details go to the log instead.
+fn add_domain_error_message(error: &DomainError) -> &'static str {
+    match error {
+        DomainError::InvalidDomain => "Invalid domain name. Use format: subdomain.example.com",
+        DomainError::AlreadyExists => "This domain is already registered.",
+        DomainError::PendingDeletion => {
+            "This domain was recently removed and is still being cleaned up. Please wait a few minutes and try again."
+        }
+        DomainError::QuotaExceeded => {
+            "Your account has reached its custom domain limit. Delete an existing domain or upgrade your plan."
+        }
+        DomainError::Database(_) | DomainError::NotFound | DomainError::NotVerified => {
+            tracing::error!("Failed to add domain: {error}");
+            "Failed to add domain. Please try again."
+        }
+    }
 }
 
 /// Enqueue a maintenance task (e.g. domain_provisioning, domain_cleanup) to the worker.
@@ -271,18 +287,7 @@ pub async fn domains_create_handler(
             Ok(Redirect::to(&format!("/domains/{}", domain.domain_id)))
         }
         Err(e) => {
-            let msg = match e {
-                hot::db::domain::DomainError::InvalidDomain => {
-                    "Invalid domain name. Use format: subdomain.example.com".to_string()
-                }
-                hot::db::domain::DomainError::AlreadyExists => {
-                    "This domain is already registered.".to_string()
-                }
-                hot::db::domain::DomainError::PendingDeletion => {
-                    "This domain was recently removed and is still being cleaned up. Please wait a few minutes and try again.".to_string()
-                }
-                _ => format!("Failed to add domain: {}", e),
-            };
+            let msg = add_domain_error_message(&e);
             let template = crate::templates::DomainsNew {
                 title: "Add Custom Domain",
                 page_context: crate::templates::PrivatePageContext::with_breadcrumbs(
@@ -290,7 +295,7 @@ pub async fn domains_create_handler(
                     &session,
                     domain_new_breadcrumbs(&session),
                 ),
-                error_message: &msg,
+                error_message: msg,
             };
             Err(Ok(Html(
                 template
@@ -463,4 +468,20 @@ pub async fn domains_delete_handler(
 #[derive(serde::Deserialize)]
 pub struct CreateDomainForm {
     pub domain: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_domain_shows_no_database_details() {
+        let error = DomainError::Database(sqlx::Error::Protocol("secret_table".to_string()));
+        assert!(error.to_string().contains("secret_table"));
+        assert_eq!(
+            add_domain_error_message(&error),
+            "Failed to add domain. Please try again."
+        );
+        assert!(add_domain_error_message(&DomainError::QuotaExceeded).contains("limit"));
+    }
 }
