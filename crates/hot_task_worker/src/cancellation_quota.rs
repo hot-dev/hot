@@ -1173,6 +1173,7 @@ mod tests {
                 Some(&id.to_string()),
                 None,
                 None,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 &mut timings,
             ),
         )

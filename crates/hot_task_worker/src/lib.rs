@@ -5647,7 +5647,9 @@ async fn process_container_task(
     // deliberately does NOT share this anchor — see `execution_start` below.
     let total_timeout =
         std::time::Duration::from_millis(timeout_ms.min(limits.timeout_secs.saturating_mul(1000)));
-    let task_deadline = tokio::time::Instant::now() + total_timeout;
+    let claimed_at = tokio::time::Instant::now();
+    let task_deadline = claimed_at + total_timeout;
+    let retry_pull_until = executor::hub_retry_deadline(claimed_at, total_timeout);
 
     // From here on a cancel stops the container (see `container_cancel`).
     let cancel = container_cancel::CancelWatch::start(
@@ -6282,6 +6284,7 @@ async fn process_container_task(
                     Some(&trace_id),
                     Some(&limits),
                     extras_ref,
+                    retry_pull_until,
                     &mut timings,
                 ),
             ) => Some(started),
@@ -6432,6 +6435,7 @@ async fn process_container_task(
                     cmd,
                     env,
                     limits.timeout_secs,
+                    retry_pull_until,
                     &mut timings,
                     Some(&trace_id),
                     Some(&limits),
@@ -17865,6 +17869,7 @@ flaky fn (args: Any): Map {
                         Some(&trace),
                         None,
                         None,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                         &mut timings,
                     )
                     .await

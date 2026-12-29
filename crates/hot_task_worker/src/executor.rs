@@ -253,17 +253,21 @@ fn is_brief_hub_failure(detail: &str, image: &str) -> bool {
 }
 
 /// When a task stops trying a pull again: halfway through its time limit,
-/// which the pull counts against. Later tries would leave the box little time,
-/// or end the task as timed out and hide that the pull is what failed.
-fn hub_retry_deadline(pull_started: Instant, timeout_secs: u64) -> Instant {
-    pull_started + std::time::Duration::from_secs(timeout_secs) / 2
+/// counted like the limit from when the worker claimed the task, so setup and
+/// waiting before the pull use it up too. Later tries would leave the box little
+/// time, or end the task as timed out and hide that the pull is what failed.
+pub(crate) fn hub_retry_deadline(
+    claimed_at: tokio::time::Instant,
+    time_limit: std::time::Duration,
+) -> tokio::time::Instant {
+    claimed_at + time_limit / 2
 }
 
 /// Run `pull` for `image`, and again after a short wait if Docker Hub briefly
 /// failed to serve it. Any other failure, and the last one, is returned as is.
 async fn pull_with_hub_retry<F>(
     image: &str,
-    retry_until: Instant,
+    retry_until: tokio::time::Instant,
     mut pull: impl FnMut() -> F,
 ) -> ExecutorResult<()>
 where
@@ -272,7 +276,8 @@ where
     for wait in HUB_RETRY_WAITS {
         match pull().await {
             Err(ExecutorError::ImagePull(detail))
-                if is_brief_hub_failure(&detail, image) && Instant::now() + wait < retry_until =>
+                if is_brief_hub_failure(&detail, image)
+                    && tokio::time::Instant::now() + wait < retry_until =>
             {
                 tracing::warn!(
                     image = %image,
@@ -831,6 +836,7 @@ impl BoxExecutor {
     /// caller's outer deadline drops this future mid-flight — the partial
     /// slot-wait/pull bounds are what let billing exclude those
     /// platform-owned phases even on the cancellation path.
+    /// `retry_pull_until` comes from [`hub_retry_deadline`].
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_extras(
         &self,
@@ -838,6 +844,7 @@ impl BoxExecutor {
         cmd: Option<Vec<String>>,
         env: Option<Vec<String>>,
         timeout_secs: u64,
+        retry_pull_until: tokio::time::Instant,
         timings: &mut ContainerTimings,
         trace_id: Option<&str>,
         limits: Option<&crate::box_limits::BoxLimits>,
@@ -851,6 +858,7 @@ impl BoxExecutor {
                     cmd,
                     env,
                     timeout_secs,
+                    retry_pull_until,
                     timings,
                     trace_id,
                     limits,
@@ -865,6 +873,7 @@ impl BoxExecutor {
                     cmd,
                     env,
                     timeout_secs,
+                    retry_pull_until,
                     timings,
                     trace_id,
                     limits,
@@ -888,12 +897,22 @@ impl BoxExecutor {
         trace_id: Option<&str>,
         limits: Option<&crate::box_limits::BoxLimits>,
         extras: Option<&ContainerExtras>,
+        retry_pull_until: tokio::time::Instant,
         timings: &mut ContainerTimings,
     ) -> ExecutorResult<String> {
         match self {
             Self::Docker(e) => {
-                e.create_and_start(image, cmd, env, trace_id, limits, extras, timings)
-                    .await
+                e.create_and_start(
+                    image,
+                    cmd,
+                    env,
+                    trace_id,
+                    limits,
+                    extras,
+                    retry_pull_until,
+                    timings,
+                )
+                .await
             }
             #[cfg(all(target_os = "linux", feature = "kata"))]
             Self::Kata(_) => Err(ExecutorError::Other(
@@ -1181,6 +1200,7 @@ mod docker {
             cmd: Option<Vec<String>>,
             env: Option<Vec<String>>,
             timeout_secs: u64,
+            retry_pull_until: tokio::time::Instant,
             timings: &mut ContainerTimings,
             trace_id: Option<&str>,
             limits: Option<&crate::box_limits::BoxLimits>,
@@ -1230,6 +1250,7 @@ mod docker {
                     cmd,
                     env,
                     timeout_secs,
+                    retry_pull_until,
                     timings,
                     trace_id,
                     limits,
@@ -1251,6 +1272,7 @@ mod docker {
             trace_id: Option<&str>,
             limits: Option<&crate::box_limits::BoxLimits>,
             extras: Option<&ContainerExtras>,
+            retry_pull_until: tokio::time::Instant,
             timings: &mut ContainerTimings,
         ) -> ExecutorResult<String> {
             if !is_image_allowed(image) {
@@ -1265,13 +1287,9 @@ mod docker {
             // slot-wait timing fields stay unset by design.
             let pull_start = Instant::now();
             timings.image_pull_started_at = Some(pull_start);
-            let timeout_secs = limits
-                .map_or(crate::box_limits::BoxLimits::DEFAULT_TIMEOUT_SECS, |l| {
-                    l.timeout_secs
-                });
-            let retry_until = hub_retry_deadline(pull_start, timeout_secs);
             let pull_result =
-                pull_with_hub_retry(image, retry_until, || self.pull_image(image, extras)).await;
+                pull_with_hub_retry(image, retry_pull_until, || self.pull_image(image, extras))
+                    .await;
             // Stamp the phase end on success and mid-pull failure alike:
             // the time already spent pulling is platform-owned either way
             // and must be measurable for the billing deduction.
@@ -1793,6 +1811,7 @@ mod docker {
             cmd: Option<Vec<String>>,
             env: Option<Vec<String>>,
             timeout_secs: u64,
+            retry_pull_until: tokio::time::Instant,
             timings: &mut ContainerTimings,
             trace_id: Option<&str>,
             limits: Option<&crate::box_limits::BoxLimits>,
@@ -1801,9 +1820,9 @@ mod docker {
             let pull_start = Instant::now();
             timings.image_pull_started_at = Some(pull_start);
             tracing::debug!(trace_id = trace_id, image = %image, "box.image.pulling");
-            let retry_until = hub_retry_deadline(pull_start, timeout_secs);
             let pull_result =
-                pull_with_hub_retry(image, retry_until, || self.pull_image(image, extras)).await;
+                pull_with_hub_retry(image, retry_pull_until, || self.pull_image(image, extras))
+                    .await;
             // Stamp the phase end on success and mid-pull failure alike:
             // the time already spent pulling is platform-owned either way
             // and must be measurable for the billing deduction.
@@ -3022,6 +3041,7 @@ finally:
             cmd: Option<Vec<String>>,
             env: Option<Vec<String>>,
             timeout_secs: u64,
+            retry_pull_until: tokio::time::Instant,
             timings: &mut ContainerTimings,
             trace_id: Option<&str>,
             limits: Option<&crate::box_limits::BoxLimits>,
@@ -3069,6 +3089,7 @@ finally:
                     cmd,
                     env,
                     timeout_secs,
+                    retry_pull_until,
                     timings,
                     trace_id,
                     limits,
@@ -3088,6 +3109,7 @@ finally:
             cmd: Option<Vec<String>>,
             env: Option<Vec<String>>,
             timeout_secs: u64,
+            retry_pull_until: tokio::time::Instant,
             timings: &mut ContainerTimings,
             trace_id: Option<&str>,
             limits: Option<&crate::box_limits::BoxLimits>,
@@ -3130,7 +3152,7 @@ finally:
                     extras.and_then(|e| e.registry_auth.clone()),
                     // /data is not in the pool: see `pool_admission_mb`.
                     crate::resource_budget::pool_admission_mb(requested_disk_mb),
-                    hub_retry_deadline(pull_start, timeout_secs),
+                    retry_pull_until,
                 )
                 .await;
             // Stamp the phase end on success and mid-pull failure alike
@@ -3640,7 +3662,7 @@ finally:
             image: &str,
             registry_auth: Option<Arc<RegistryCredential>>,
             required_mb: u64,
-            retry_until: Instant,
+            retry_until: tokio::time::Instant,
         ) -> ExecutorResult<()> {
             // Serialize eviction decisions and deletes only. Pulls run concurrently;
             // ActiveImage protects them through container registration.
@@ -5191,7 +5213,7 @@ mod tests {
     /// the number of tries and the time they took.
     async fn pull_answered_with(
         image: &str,
-        retry_until: Instant,
+        retry_until: tokio::time::Instant,
         answers: &[Result<(), &str>],
     ) -> (ExecutorResult<()>, usize, std::time::Duration) {
         let started = tokio::time::Instant::now();
@@ -5207,8 +5229,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_brief_hub_failure_is_tried_three_times_at_most() {
-        let far = Instant::now() + std::time::Duration::from_secs(3600);
         let secs = std::time::Duration::from_secs;
+        let far = tokio::time::Instant::now() + secs(3600);
         let brief = Err(BRIEF_HUB_FAILURES[0]);
 
         let (result, tries, took) = pull_answered_with("alpine", far, &[Ok(())]).await;
@@ -5244,13 +5266,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pull_is_not_tried_again_past_half_the_tasks_time_limit() {
         let secs = std::time::Duration::from_secs;
-        let started = Instant::now();
-        assert_eq!(hub_retry_deadline(started, 60), started + secs(30));
+        let claimed = tokio::time::Instant::now();
+        assert_eq!(hub_retry_deadline(claimed, secs(60)), claimed + secs(30));
 
-        // The wait itself has to end before then.
+        // The waits themselves have to end before then: 1 second, then 3 more.
         let brief = Err(BRIEF_HUB_FAILURES[0]);
-        for (left, expected_tries) in [(0, 1), (1, 1), (3, 2), (60, 3)] {
-            let retry_until = Instant::now() + secs(left);
+        for (left, expected_tries) in [(0, 1), (1, 1), (3, 2), (4, 2), (5, 3), (60, 3)] {
+            let retry_until = tokio::time::Instant::now() + secs(left);
             let (result, tries, _) =
                 pull_answered_with("alpine", retry_until, &[brief, brief, brief]).await;
             assert!(result.unwrap_err().to_string().contains("502 Bad Gateway"));
@@ -5310,7 +5332,16 @@ mod tests {
         .unwrap();
         let mut timings = ContainerTimings::default();
         let error = docker::DockerExecutor::with_client(client)
-            .create_and_start("alpine", None, None, None, None, None, &mut timings)
+            .create_and_start(
+                "alpine",
+                None,
+                None,
+                None,
+                None,
+                None,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                &mut timings,
+            )
             .await
             .unwrap_err();
         assert!(!matches!(error, ExecutorError::ImagePull(_)), "{error}");
@@ -5500,6 +5531,7 @@ mod tests {
                 Some(&task_id),
                 Some(&limits),
                 Some(&extras),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 &mut timings,
             )
             .await
@@ -5564,6 +5596,7 @@ mod tests {
                 Some(&task_id),
                 None,
                 None,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 &mut timings,
             ),
         )
