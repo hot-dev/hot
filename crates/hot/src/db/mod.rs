@@ -2044,6 +2044,18 @@ pub async fn test_db() -> DatabasePool {
     DatabasePool::Sqlite(pool)
 }
 
+/// Make every query on `table` in a [`test_db`] fail with a database error
+/// other than a missing row.
+#[cfg(test)]
+pub(crate) async fn hide_test_table(pool: &sqlx::SqlitePool, table: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE \"{table}\" RENAME TO hidden_{table}"
+    )))
+    .execute(pool)
+    .await
+    .expect("Failed to hide the table");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

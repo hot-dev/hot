@@ -145,7 +145,6 @@ ahash = { version = "0.8", features = ["serde"] }
 # Hot has one (crates/hot/src/lang/hot/time_zone.rs).
 temporal = { version = "1.0.0", default-features = false, features = ["tzdb"] }
 timezone_provider = { version = "1.0.0", features = ["tzif"] }
-anyhow = "1.0"
 clap_complete = "4.6"
 hot_lsp = { path = "crates/hot_lsp" }
 notify = "9"

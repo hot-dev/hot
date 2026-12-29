@@ -8,8 +8,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Pool, Sqlite};
-use std::error::Error;
-use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
 use crate::permission::Permissions;
@@ -18,51 +17,28 @@ use crate::permission::Permissions;
 // Error Type
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum SessionError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Session not found")]
     NotFound,
+    #[error("Invalid session token")]
     InvalidToken,
+    #[error("Session has expired")]
     Expired,
+    #[error("Session has been revoked")]
     Revoked,
+    #[error("Parent API key is no longer active")]
     ParentKeyInactive,
+    #[error("Failed to hash session secret")]
     HashingError,
+    #[error("Failed to serialize session data")]
     SerializationError,
-    PermissionError(crate::permission::PermissionError),
+    #[error("Permission error: {0}")]
+    PermissionError(#[from] crate::permission::PermissionError),
+    #[error("Maximum active sessions exceeded (limit: {max})")]
     LimitExceeded { max: i64 },
-}
-
-impl fmt::Display for SessionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SessionError::Database(e) => write!(f, "Database error: {}", e),
-            SessionError::NotFound => write!(f, "Session not found"),
-            SessionError::InvalidToken => write!(f, "Invalid session token"),
-            SessionError::Expired => write!(f, "Session has expired"),
-            SessionError::Revoked => write!(f, "Session has been revoked"),
-            SessionError::ParentKeyInactive => write!(f, "Parent API key is no longer active"),
-            SessionError::HashingError => write!(f, "Failed to hash session secret"),
-            SessionError::SerializationError => write!(f, "Failed to serialize session data"),
-            SessionError::PermissionError(e) => write!(f, "Permission error: {}", e),
-            SessionError::LimitExceeded { max } => {
-                write!(f, "Maximum active sessions exceeded (limit: {})", max)
-            }
-        }
-    }
-}
-
-impl Error for SessionError {}
-
-impl From<sqlx::Error> for SessionError {
-    fn from(error: sqlx::Error) -> Self {
-        SessionError::Database(error)
-    }
-}
-
-impl From<crate::permission::PermissionError> for SessionError {
-    fn from(error: crate::permission::PermissionError) -> Self {
-        SessionError::PermissionError(error)
-    }
 }
 
 // ============================================================================

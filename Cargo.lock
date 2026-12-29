@@ -3581,7 +3581,6 @@ name = "hot_lsp"
 version = "3.0.33"
 dependencies = [
  "ahash",
- "anyhow",
  "hot",
  "serde",
  "serde_json",

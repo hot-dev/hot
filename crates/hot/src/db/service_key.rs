@@ -9,8 +9,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Pool, Sqlite};
-use std::error::Error;
-use std::fmt;
+use thiserror::Error;
 use uuid::Uuid;
 
 use crate::context_encryption::ContextEncryption;
@@ -20,55 +19,28 @@ use crate::permission::Permissions;
 // Error Type
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ServiceKeyError {
-    Database(sqlx::Error),
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("Service key not found")]
     NotFound,
+    #[error("Invalid service key token")]
     InvalidToken,
+    #[error("Service key has expired")]
     Expired,
+    #[error("Service key has been revoked")]
     Revoked,
+    #[error("Parent API key is no longer active")]
     ParentKeyInactive,
+    #[error("Failed to hash service key secret")]
     HashingError,
+    #[error("Failed to serialize service key data")]
     SerializationError,
+    #[error("Failed to encrypt/decrypt service key metadata")]
     EncryptionError,
-    PermissionError(crate::permission::PermissionError),
-}
-
-impl fmt::Display for ServiceKeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ServiceKeyError::Database(e) => write!(f, "Database error: {}", e),
-            ServiceKeyError::NotFound => write!(f, "Service key not found"),
-            ServiceKeyError::InvalidToken => write!(f, "Invalid service key token"),
-            ServiceKeyError::Expired => write!(f, "Service key has expired"),
-            ServiceKeyError::Revoked => write!(f, "Service key has been revoked"),
-            ServiceKeyError::ParentKeyInactive => {
-                write!(f, "Parent API key is no longer active")
-            }
-            ServiceKeyError::HashingError => write!(f, "Failed to hash service key secret"),
-            ServiceKeyError::SerializationError => {
-                write!(f, "Failed to serialize service key data")
-            }
-            ServiceKeyError::EncryptionError => {
-                write!(f, "Failed to encrypt/decrypt service key metadata")
-            }
-            ServiceKeyError::PermissionError(e) => write!(f, "Permission error: {}", e),
-        }
-    }
-}
-
-impl Error for ServiceKeyError {}
-
-impl From<sqlx::Error> for ServiceKeyError {
-    fn from(error: sqlx::Error) -> Self {
-        ServiceKeyError::Database(error)
-    }
-}
-
-impl From<crate::permission::PermissionError> for ServiceKeyError {
-    fn from(error: crate::permission::PermissionError) -> Self {
-        ServiceKeyError::PermissionError(error)
-    }
+    #[error("Permission error: {0}")]
+    PermissionError(#[from] crate::permission::PermissionError),
 }
 
 // ============================================================================
