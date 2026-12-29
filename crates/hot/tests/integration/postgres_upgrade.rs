@@ -1544,11 +1544,13 @@ async fn runtime_refuses_missing_grants_and_a_schema_behind_its_release() -> Tes
     result
 }
 
-/// The tables whose read policies `scope_lists_once_per_statement` changes, and
-/// one that reads through a changed policy, with an id for each row.
-const LISTED_TABLES: [(&str, &str); 9] = [
+/// The tables whose read policies `scope_lists_once_per_statement` and
+/// `scope_env_once_per_statement` change, and one that reads through a changed
+/// policy, with an id for each row.
+const LISTED_TABLES: [(&str, &str); 10] = [
     ("env", "env_id"),
     ("run", "run_id"),
+    ("event", "event_id"),
     ("task", "task_id"),
     ("call", "call_id"),
     ("file", "file_id"),
@@ -1577,7 +1579,7 @@ impl Grant {
         let id = LISTED_TABLES.iter().find(|t| t.0 == table).unwrap().1;
         let granted = match table {
             "env" => "r.env_id=ANY($2) OR r.org_id=ANY($3) OR r.org_id=ANY($4)",
-            "run" | "task" | "call" => {
+            "run" | "event" | "task" | "call" => {
                 "r.env_id=ANY($2) OR EXISTS(SELECT 1 FROM env e WHERE e.env_id=r.env_id AND e.org_id=ANY($3))"
             }
             "file" | "blob_object" => {
@@ -1613,20 +1615,25 @@ async fn visible_rows(runtime: &mut sqlx::PgConnection, table: &str) -> TestResu
 }
 
 /// `scope_lists_once_per_statement` reads a scope's tenant lists once per
-/// statement instead of once per row. Under every kind of scope each table must
-/// show exactly the rows that it showed before the migration and that the scope
-/// names, and let no other row be written.
+/// statement instead of once per row, and `scope_env_once_per_statement` its one
+/// environment. Under every kind of scope each table must show exactly the rows
+/// that it showed before the migrations and that the scope names, and let no
+/// other row be written.
 #[tokio::test]
 async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
     let Ok(admin_uri) = std::env::var("HOT_TEST_POSTGRES_URI") else {
         return Ok(());
     };
-    let lists = migrations_through(i64::MAX)
-        .await?
-        .iter()
-        .find(|migration| migration.description == "scope lists once per statement")
-        .expect("the migration ships")
-        .version;
+    let shipped = migrations_through(i64::MAX).await?;
+    let version_of = |description: &str| {
+        shipped
+            .iter()
+            .find(|migration| migration.description == description)
+            .expect("the migration ships")
+            .version
+    };
+    let lists = version_of("scope lists once per statement");
+    let one_env = version_of("scope env once per statement");
     let fixture = UpgradeDatabase::new(&admin_uri, lists - 1).await?;
     let result: TestResult = async {
         fixture.provision_ok().await?;
@@ -1660,6 +1667,7 @@ async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
             .bind(large).bind(user).execute(&mut *seed).await?;
         for insert in [
             "INSERT INTO run(run_id,env_id,stream_id,build_id,run_type_id) SELECT gen_random_uuid(),env_id,gen_random_uuid(),gen_random_uuid(),1 FROM env",
+            "INSERT INTO event(event_id,env_id,stream_id,event_type,event_data,event_time,created_by_user_id) SELECT gen_random_uuid(),env_id,gen_random_uuid(),'e','{}',now(),created_by_user_id FROM env",
             "INSERT INTO task(task_id,env_id,stream_id,build_id,function_name) SELECT gen_random_uuid(),env_id,gen_random_uuid(),gen_random_uuid(),'f' FROM env",
             "INSERT INTO call(call_id,run_id,env_id,function_name,static_scope,runtime_path,call_depth,start_time) SELECT gen_random_uuid(),gen_random_uuid(),env_id,'f','root','root',0,now() FROM env",
             "INSERT INTO file(file_id,path,size,storage_backend,org_id,env_id,created_by_user_id) SELECT gen_random_uuid(),gen_random_uuid()::text,1,'local',o.org_id,e.env_id,o.created_by_user_id FROM org o CROSS JOIN (SELECT env_id FROM env UNION ALL SELECT NULL) e",
@@ -1714,15 +1722,15 @@ async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
             (billing(b), account(&[b, b_child])),
             (billing(large), account(&[large])),
             (billing(Uuid::new_v4()), nothing()),
-            (maintenance(MaintenanceOperation::Queue, None), whole(&["env", "run", "task", "call"])),
-            (maintenance(MaintenanceOperation::Scheduler, None), whole(&["env", "run", "task", "call"])),
+            (maintenance(MaintenanceOperation::Queue, None), whole(&["env", "run", "event", "task", "call"])),
+            (maintenance(MaintenanceOperation::Scheduler, None), whole(&["env", "run", "event", "task", "call"])),
             (
                 maintenance(MaintenanceOperation::Retention, None),
-                whole(&["env", "run", "task", "call", "file", "alert", "alert_delivery"]),
+                whole(&["env", "run", "event", "task", "call", "file", "alert", "alert_delivery"]),
             ),
             (
                 maintenance(MaintenanceOperation::Alerts, None),
-                whole(&["env", "run", "task", "call", "alert", "alert_delivery"]),
+                whole(&["env", "run", "event", "task", "call", "alert", "alert_delivery"]),
             ),
             (maintenance(MaintenanceOperation::BlobGc, None), whole(&["env", "blob_object"])),
             (maintenance(MaintenanceOperation::Email, None), nothing()),
@@ -1757,7 +1765,7 @@ async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
         // the policies and the scope change under it.
         let runtime = connect(&fixture.runtime_uri).await?;
         let mut session = runtime.acquire().await?;
-        for version in [lists - 1, lists] {
+        for version in [lists - 1, lists, one_env - 1, one_env] {
             let owner = connect(&fixture.owner_uri).await?;
             migrations_through(version).await?.run(&owner).await?;
             owner.close().await;
@@ -1808,14 +1816,27 @@ async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
             .execute(&mut *tx)
             .await?;
         assert!(visible_rows(&mut tx, "run").await?.is_empty());
+        assert!(visible_rows(&mut tx, "event").await?.is_empty());
         assert!(visible_rows(&mut tx, "store_map_entry").await?.is_empty());
+        tx.rollback().await?;
+
+        // Nor does one environment that hot.apply_scope didn't verify.
+        let mut tx = sqlx::Connection::begin(&mut *session).await?;
+        sqlx::query("SELECT set_config('hot.scope_mode','environment',true),set_config('hot.scope_org',$1,true),set_config('hot.scope_env',$2,true)")
+            .bind(a.to_string())
+            .bind(a1.to_string())
+            .execute(&mut *tx)
+            .await?;
+        assert!(visible_rows(&mut tx, "run").await?.is_empty());
+        assert!(visible_rows(&mut tx, "event").await?.is_empty());
         tx.rollback().await?;
 
         for (scope, _) in &scopes {
             let mut tx = sqlx::Connection::begin(&mut *session).await?;
             scope.apply_to_connection(&mut tx).await?;
             for (table, ..) in LISTED_TABLES {
-                // Reading a list per row is what made these policies slow.
+                // Reading a list, or the one environment of a scope, per row is
+                // what made these policies slow.
                 let plan: Vec<String> =
                     sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN SELECT * FROM {table}")))
                         .fetch_all(&mut *tx)
@@ -1823,6 +1844,9 @@ async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
                 // `env` still parses a read set's own lists: they are its size.
                 let per_row: &[&str] = match table {
                     "env" => &["scope_billing_org("],
+                    "run" | "event" => {
+                        &["scope_billing_org(", "::uuid[]", "::jsonb", "scope_env_verified"]
+                    }
                     _ => &["scope_billing_org(", "::uuid[]", "::jsonb"],
                 };
                 for filter in plan.iter().filter(|line| line.contains("Filter: ")) {
@@ -1842,7 +1866,11 @@ async fn scope_lists_read_once_grant_the_same_rows() -> TestResult {
             (environment(b, a1), 0),
             (environment(a, a1), 1),
         ] {
-            for (table, column) in [("task", "worker_id"), ("run", "agent_type")] {
+            for (table, column) in [
+                ("task", "worker_id"),
+                ("run", "agent_type"),
+                ("event", "event_type"),
+            ] {
                 let mut tx = sqlx::Connection::begin(&mut *session).await?;
                 scope.apply_to_connection(&mut tx).await?;
                 let update = format!("UPDATE {table} SET {column}='changed'");
