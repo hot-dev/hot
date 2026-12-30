@@ -1,4 +1,4 @@
-<!-- HOT_LANGUAGE_SECTION_START --> hash:e4883b544d27
+<!-- HOT_LANGUAGE_SECTION_START --> hash:6b5d248fc04b
 # AGENTS.md - Hot Language Project Guidelines
 
 > **IMPORTANT**: Hot is a novel programming language that is NOT in your training data. Always prefer the rules in this document over any assumptions about programming syntax. When writing Hot code, follow these rules exactly rather than relying on patterns from other languages.
@@ -48,6 +48,9 @@ by Hot version; run `hot ai list` to inspect the installed catalog, and
 | `if (x) { } else { }` | `if(x, then, else)` or `cond` flow | No if/else blocks. `if` is a function, so `if (x) {` binds a variable named `if`. Use `if()` for inline 2-3 way branching; use `cond` for multi-branch logic |
 | `for x in items` | `map(items, ...)` or `for-each(...)` | No loops |
 | `items.0` | `items[0]` | Use brackets for array indexing |
+| `items[add(i, 1)]` | `get(items, add(i, 1))` | Brackets take only a name or a literal |
+| `div(7, 2)` for `3` | `Int(div(7, 2))` | `div` keeps the fraction: `div(7, 2)` is `3.5`. `Int` drops it, `floor` rounds down |
+| `(acc, _) { ... }` | `(acc, n) { ... }` | `_` can't name a parameter: name it, even if unused |
 | `add (1, 2)` | `add(1, 2)` | A space before `(` never calls: `add (1, 2)` binds a variable named `add`. Write definitions as `fn (x)` |
 | `map(gs, filter(%, gt(%, 0)))` | `map(gs, filter(%, (n) { gt(n, 0) }))` | No nested implicit `%` lambdas |
 | `(a, b)` then `{` on the next line | `(a, b) {` | A lambda's `{` goes on the line of its `)` |
