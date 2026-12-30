@@ -736,9 +736,8 @@ pub struct LambdaHashCache(std::sync::atomic::AtomicU64);
 
 impl Clone for LambdaHashCache {
     fn clone(&self) -> Self {
-        // Structural fields are immutable after construction, so the cached
-        // hash stays valid across clones (closure capture clones only mutate
-        // `closure_env`, which is not part of the hash).
+        // The copy starts as the same code (`LambdaInfo::code_mut` forgets
+        // the hash of code it hands out to change).
         Self(std::sync::atomic::AtomicU64::new(
             self.0.load(std::sync::atomic::Ordering::Relaxed),
         ))
@@ -886,6 +885,10 @@ pub struct LambdaCode {
     /// on the first call so repeated calls neither hash the name nor compare
     /// type strings. Runtime-only: not part of equality, hashing or serde.
     pub direct_params: std::sync::OnceLock<Option<Box<[DirectParam]>>>,
+    /// The structural hash of this code, computed for the first copy that is
+    /// called. A closure made in a loop is a new copy each time round.
+    /// Runtime-only, as `direct_params` is.
+    structural_hash: LambdaHashCache,
 }
 
 /// What a lambda captured, by name. Copies of a lambda share it until one
@@ -989,9 +992,6 @@ pub struct LambdaInfo {
     code: std::sync::Arc<LambdaCode>,
     /// Closure environment (captured variable values)
     pub closure_env: ClosureEnv,
-    /// Lazily-computed structural hash (see `LambdaHashCache`). Not part of
-    /// equality/ordering/hashing; skipped in serialization.
-    pub structural_hash_cache: LambdaHashCache,
     /// The frames this lambda was created in, set when the VM creates it.
     /// Its calls look names up there rather than in their caller's frames.
     /// Runtime-only: not part of equality, hashing or serialization.
@@ -1025,9 +1025,9 @@ impl From<LambdaParts> for LambdaInfo {
                 result_params: parts.result_params,
                 overloads: parts.overloads,
                 direct_params: std::sync::OnceLock::new(),
+                structural_hash: parts.structural_hash_cache,
             }),
             closure_env: parts.closure_env.into(),
-            structural_hash_cache: parts.structural_hash_cache,
             defining_frame: parts.defining_frame,
             family: None,
         }
@@ -1046,7 +1046,7 @@ impl From<LambdaInfo> for LambdaParts {
             closure_env: lambda.closure_env.into(),
             defining_namespace: code.defining_namespace,
             is_lazy_param: code.is_lazy_param,
-            structural_hash_cache: lambda.structural_hash_cache,
+            structural_hash_cache: code.structural_hash,
             defining_frame: lambda.defining_frame,
             result_params: code.result_params,
             overloads: code.overloads,
@@ -1057,7 +1057,14 @@ impl From<LambdaInfo> for LambdaParts {
 impl LambdaInfo {
     /// The lambda's code, to change: this copy's own from then on.
     pub fn code_mut(&mut self) -> &mut LambdaCode {
-        std::sync::Arc::make_mut(&mut self.code)
+        let code = std::sync::Arc::make_mut(&mut self.code);
+        code.structural_hash = LambdaHashCache::default();
+        code
+    }
+
+    /// The code's structural hash: `compute`'s answer the first time.
+    pub fn structural_hash(&self, compute: impl FnOnce() -> u64) -> u64 {
+        self.code.structural_hash.get_or_compute(compute)
     }
 
     /// The lambda's code, to read while this copy's own fields change.
@@ -2243,6 +2250,42 @@ impl JitShareSlot {
     }
 }
 
+/// Where a program that was compiled without some of hot-std keeps itself with
+/// all of it, for the VMs that run it to share. A copy starts with none, as
+/// with [`JitShareSlot`]. `None` in it: it did not compile.
+#[derive(Default)]
+pub(crate) struct WholeSlot(
+    std::sync::OnceLock<Option<std::sync::Arc<crate::lang::compiler::reach::WholeProgram>>>,
+);
+
+impl WholeSlot {
+    pub(crate) fn is_compiled(&self) -> bool {
+        matches!(self.0.get(), Some(Some(_)))
+    }
+
+    pub(crate) fn get_or_init(
+        &self,
+        init: impl FnOnce() -> Option<std::sync::Arc<crate::lang::compiler::reach::WholeProgram>>,
+    ) -> Option<std::sync::Arc<crate::lang::compiler::reach::WholeProgram>> {
+        self.0.get_or_init(init).clone()
+    }
+}
+
+impl Clone for WholeSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for WholeSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0.get() {
+            Some(_) => "WholeSlot(compiled)",
+            None => "WholeSlot(empty)",
+        })
+    }
+}
+
 impl Clone for JitShareSlot {
     fn clone(&self) -> Self {
         Self::default()
@@ -2299,6 +2342,12 @@ pub struct BytecodeProgram {
     /// Each declared type's kind, by qualified name: records, enums and
     /// their variants, newtypes, aliases and unions.
     pub type_meta: AHashMap<String, TypeMeta>,
+    /// The hot-std functions this program was compiled without, by the last
+    /// segments of their names (see `compiler::reach`).
+    pub left_out: AHashSet<String>,
+    /// The program with them, once a VM that runs this one needed it.
+    #[serde(skip)]
+    pub(crate) whole: WholeSlot,
     /// Content-hash index over `constants` so `add_constant` dedup is O(1)
     /// instead of a linear scan (which made pool construction quadratic on
     /// large programs). Values are candidate ids sharing a hash; equality is
@@ -2776,6 +2825,8 @@ impl BytecodeProgram {
             result_params: AHashMap::new(),
             direct_locals: AHashMap::new(),
             type_meta: AHashMap::new(),
+            left_out: AHashSet::new(),
+            whole: WholeSlot::default(),
             constant_index: AHashMap::new(),
             jit_shared: JitShareSlot::default(),
         }

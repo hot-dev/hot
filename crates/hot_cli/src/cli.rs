@@ -108,7 +108,7 @@ pub(crate) struct GlobalOptions {
     #[arg(
         long = "jit.threshold",
         value_name = "COUNT",
-        help = "JIT compilation threshold — calls before compiling (default: 100)",
+        help = "JIT compilation threshold — calls before compiling, more for a large function (default: 100)",
         global = true
     )]
     pub(crate) jit_threshold: Option<u32>,

@@ -8471,7 +8471,7 @@ async fn execute_single_event_handler_inner(
                         project_name
                     );
                     arm_run_budget(
-                        &cached.ast_program,
+                        &cached,
                         &timeout_function,
                         &worker_conf,
                         run_started_at,
@@ -8694,7 +8694,7 @@ async fn execute_single_event_handler_inner(
                     match cached_result {
                         Ok(cached) => {
                             arm_run_budget(
-                                &cached.ast_program,
+                                &cached,
                                 &timeout_function,
                                 &worker_conf,
                                 run_started_at,
@@ -9438,15 +9438,15 @@ impl RunBudget {
     /// Resolve the budget of a run of `function` (`::ns/var`) from that
     /// function's meta in the program the run executes. A value `hot check`
     /// rejects leaves the default in place.
-    fn for_function(program: &hot::lang::ast::Program, function: &str, worker_conf: &Val) -> Self {
-        let meta_timeout = function
-            .rsplit_once('/')
-            .and_then(|(ns, var)| {
-                hot::lang::compiler::artifact_extraction::effective_function_meta(program, ns, var)
-            })
-            .and_then(|meta| hot::lang::compiler::artifact_extraction::run_timeout_from_meta(&meta))
+    fn for_function(
+        program: &hot::lang::cache::bytecode_cache::CachedBytecode,
+        function: &str,
+        worker_conf: &Val,
+    ) -> Self {
+        let meta_timeout = program
+            .run_timeout(function)
             .and_then(|timeout| match timeout {
-                Ok(secs) => Some(secs),
+                Ok(secs) => Some(*secs),
                 Err(message) => {
                     warn!(function, "Ignoring invalid timeout meta: {}", message);
                     None
@@ -10017,7 +10017,7 @@ impl CrashQuarantine {
 /// `run_budget_reached` and `stopped`. A program that took longer than the default
 /// budget to load has already been timed out by then.
 fn arm_run_budget(
-    program: &hot::lang::ast::Program,
+    program: &hot::lang::cache::bytecode_cache::CachedBytecode,
     function: &str,
     worker_conf: &Val,
     run_started_at: chrono::DateTime<chrono::Utc>,

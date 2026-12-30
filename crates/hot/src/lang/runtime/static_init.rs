@@ -942,7 +942,7 @@ mod tests {
                 core_functions: artifacts.core_functions,
                 type_implementations: artifacts.type_implementations,
                 hot_ast: artifacts.hot_ast,
-                tool_specs,
+                tool_specs: tool_specs.into(),
                 skill_specs,
             },
         );

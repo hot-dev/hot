@@ -28,6 +28,7 @@ pub mod local_names;
 mod named_args;
 mod namespace_order;
 pub mod placeholder_lowering;
+pub(crate) mod reach;
 mod reads;
 pub mod refinements;
 pub mod resolver;
@@ -2166,6 +2167,12 @@ impl Compiler {
             type_implementations: std::sync::Arc::new(self.type_implementations),
             core_variables: std::sync::Arc::new(self.core_variables),
         }
+    }
+
+    /// The program was compiled without the hot-std functions of these names
+    /// (see [`reach`]).
+    pub(crate) fn set_left_out(&mut self, names: AHashSet<String>) {
+        self.program.left_out = names;
     }
 
     /// Move compiled bytecode and lookup tables out of the compiler without

@@ -155,6 +155,7 @@ pub fn get(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -> H
 
     // If a function or variable name/reference was provided, look up metadata from the Hot AST.
     if let Some(function_name) = function_name_opt {
+        vm.ready_to_look_up(&function_name);
         // A short name written in a lazy argument (`get(te-01)`) names the
         // top-level definition in the namespace it was written in, not the
         // first one of that name in any namespace.
@@ -384,6 +385,7 @@ pub fn source(vm: &mut crate::lang::runtime::vm::VirtualMachine, args: &[Val]) -
         return HotResult::Ok(Val::Null);
     };
 
+    vm.ready_to_look_up(&name);
     let function = function_named(&vm.program, &namespace, &name);
     let location = function.and_then(|function| function.source.as_ref());
     let file = location.and_then(|l| l.file.clone()).or_else(|| {

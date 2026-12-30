@@ -19,7 +19,7 @@
 // that only requirements reachable from user code are enforced.
 
 /// Box resource requirement for a single function.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BoxRequirement {
     /// Minimum container size preset (e.g. "nano", "small", "medium").
     /// None means the function doesn't declare a specific minimum.
@@ -36,7 +36,7 @@ impl BoxRequirement {
 }
 
 /// A single function's box requirement with source tracking.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FnBoxRequirement {
     /// Fully-qualified function name (e.g. "::ffmpeg/probe")
     pub fqn: String,
@@ -47,7 +47,7 @@ pub struct FnBoxRequirement {
 }
 
 /// Collected box requirements from a program, resolved via call graph.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramBoxRequirements {
     /// Per-function box requirements (only those reachable from user code)
     pub requirements: Vec<FnBoxRequirement>,

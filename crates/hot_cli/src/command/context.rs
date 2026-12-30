@@ -460,6 +460,31 @@ pub(crate) async fn drop_warnings_for_keys_in_database(
     }
 }
 
+fn context_not_read(error: impl std::fmt::Display) -> String {
+    format!("Cannot read context variables from the database: {error}")
+}
+
+/// The database of a command that runs code here, for every step that reads
+/// or writes it. `None` for a run that has none. `opened` is a pool the
+/// command opened already ([`super::init::prepare_local_database`]).
+pub(crate) async fn database_for_local_run(
+    conf: &Val,
+    opened: Option<hot::db::DatabasePool>,
+) -> Result<Option<crate::profile::CliDatabase>, String> {
+    use crate::profile::CliDatabase;
+
+    if crate::command::deploy::runs_without_database(conf) {
+        return Ok(None);
+    }
+    // Reading the saved context variables is the first thing a run does.
+    match opened {
+        Some(pool) => CliDatabase::over(pool, conf).await,
+        None => CliDatabase::open(conf).await,
+    }
+    .map(Some)
+    .map_err(context_not_read)
+}
+
 /// The context variables code run from the command line sees, with the
 /// precedence `hot dev` gives them: those from context files, overridden by
 /// those set in the configured database (`hot ctx set --local`, Hot App), where
@@ -467,35 +492,33 @@ pub(crate) async fn drop_warnings_for_keys_in_database(
 ///
 /// A saved value that can't be decrypted is left out, with a warning on
 /// standard error: most code doesn't need it, and what does need it says so.
+///
+/// `database` is what [`database_for_local_run`] opened.
 pub(crate) async fn context_for_local_run(
     conf: &Val,
     project_name: &str,
     from_files: Option<ahash::AHashMap<String, Val>>,
+    database: Option<&crate::profile::CliDatabase>,
 ) -> Result<Option<ahash::AHashMap<String, Val>>, String> {
     use hot::context_encryption::ContextEncryption;
-    use hot::db::{Context, DatabaseScope, Project};
+    use hot::db::{Context, Project};
 
-    if crate::command::deploy::runs_without_database(conf) {
+    let Some(database) = database else {
         return Ok(from_files);
-    }
-    let failed = |e: String| format!("Cannot read context variables from the database: {e}");
-    let db = crate::profile::create_cli_db_pool(conf)
-        .await
-        .map_err(failed)?;
-    let (_, env_id, org_id) = crate::profile::resolve_cli_identity(&db, conf).await?;
-    let db = db.with_scope(DatabaseScope::Environment { org_id, env_id });
+    };
+    let (db, env_id, org_id) = (&database.pool, database.env_id, database.org_id);
     // The project has no record before its first run, only variables shared
     // by its environment.
-    let project = Project::get_project_by_env_and_name(&db, &env_id, project_name)
+    let project = Project::get_project_by_env_and_name(db, &env_id, project_name)
         .await
-        .map_err(|e| failed(e.to_string()))?;
+        .map_err(context_not_read)?;
     let (env_vars, project_vars) = match project {
-        Some(project) => Context::get_by_env_and_project(&db, &env_id, &project.project_id).await,
-        None => Context::get_by_env(&db, &env_id)
+        Some(project) => Context::get_by_env_and_project(db, &env_id, &project.project_id).await,
+        None => Context::get_by_env(db, &env_id)
             .await
             .map(|env_vars| (env_vars, Vec::new())),
     }
-    .map_err(|e| failed(e.to_string()))?;
+    .map_err(context_not_read)?;
 
     let mut saved = env_vars
         .into_iter()

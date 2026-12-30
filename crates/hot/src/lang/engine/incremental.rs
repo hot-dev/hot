@@ -118,9 +118,9 @@ impl Engine {
             .compile_extension(&mut merged_ast, &extension_ast)
             .map_err(|errors| format!("Compilation errors:\n{}", errors.format_error(color)))?;
 
-        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::new(
+        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(
             compiler.build_tool_specs(&merged_ast),
-        ));
+        );
         let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
             Arc::new(compiler.build_skill_specs(&merged_ast)),
         );
@@ -244,9 +244,9 @@ impl Engine {
             .compile_program(&mut combined_program)
             .map_err(|errors| format!("Compilation errors:\n{}", errors.format_error(color)))?;
 
-        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::new(
+        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(
             compiler.build_tool_specs(&combined_program),
-        ));
+        );
         let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
             Arc::new(compiler.build_skill_specs(&combined_program)),
         );
@@ -470,7 +470,7 @@ impl Engine {
         match compiler.compile_program(&mut combined_program) {
             Ok(()) => {
                 let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(
-                    Arc::new(compiler.build_tool_specs(&combined_program)),
+                    compiler.build_tool_specs(&combined_program),
                 );
                 let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
                     Arc::new(compiler.build_skill_specs(&combined_program)),

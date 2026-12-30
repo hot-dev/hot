@@ -250,6 +250,86 @@ pub fn extract_core_variables_from_ast(
     registry
 }
 
+/// What a run reads of a core variable, as a cache entry stores it: the
+/// compiler alone reads the definitions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeCoreVariable {
+    name: String,
+    namespace: String,
+    value: RuntimeCoreValue,
+}
+
+/// Variants are part of the bytecode cache's wire format: append only.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+enum RuntimeCoreValue {
+    Function,
+    Type,
+    Constant(#[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")] Val),
+    Other,
+}
+
+/// The core variables of `program`, as its runs read them.
+pub fn runtime_core_variables(program: &crate::lang::ast::Program) -> Vec<RuntimeCoreVariable> {
+    let mut found = Vec::new();
+    for (ns_path, namespace) in &program.namespaces {
+        for (var, value) in &namespace.scope.vars {
+            if has_core_metadata_on_var(var) || is_core_type_def(var, value) {
+                found.push(RuntimeCoreVariable {
+                    name: var.sym.name().to_string(),
+                    namespace: ns_path.to_string(),
+                    value: match value {
+                        Value::Fn(_) => RuntimeCoreValue::Function,
+                        Value::TypeDef(_) => RuntimeCoreValue::Type,
+                        Value::Val(val, _) => RuntimeCoreValue::Constant(val.clone()),
+                        _ => RuntimeCoreValue::Other,
+                    },
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The registry a VM looks core names up in. Functions and types are there
+/// without their definitions, so it must not seed a compiler.
+pub fn runtime_registry(variables: &[RuntimeCoreVariable]) -> CoreVariableRegistry {
+    let mut registry = CoreVariableRegistry::new();
+    for variable in variables {
+        let (value, variable_type) = match &variable.value {
+            RuntimeCoreValue::Function => (Value::Fn(Vec::new()), CoreVariableType::Function),
+            RuntimeCoreValue::Type => (
+                Value::TypeDef(crate::lang::ast::TypeDef {
+                    name: crate::lang::ast::Sym::String(variable.name.clone()),
+                    fields: None,
+                    type_alias: None,
+                    variants: None,
+                    constructor_functions: None,
+                    implementations: None,
+                    is_open: false,
+                    refinement: None,
+                }),
+                CoreVariableType::TypeConstructor,
+            ),
+            RuntimeCoreValue::Constant(val) => {
+                (Value::Val(val.clone(), None), CoreVariableType::Constant)
+            }
+            RuntimeCoreValue::Other => (
+                Value::Unbound(crate::lang::ast::Unbound {
+                    name: variable.name.clone(),
+                }),
+                CoreVariableType::Constant,
+            ),
+        };
+        registry.add_core_variable(
+            variable.name.clone(),
+            value,
+            variable.namespace.clone(),
+            variable_type,
+        );
+    }
+    registry
+}
+
 /// Check if a Var has core metadata (helper for extract_core_variables_from_ast)
 fn has_core_metadata_on_var(var: &crate::lang::ast::Var) -> bool {
     CoreVariableRegistry::has_core_metadata(var)

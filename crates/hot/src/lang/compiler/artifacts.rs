@@ -15,9 +15,10 @@ use crate::val::ValIndexMap;
 use indexmap::IndexMap;
 
 /// Represents an event handler found during compilation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EventHandler {
     pub event_type: String,
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")]
     pub event_handler: Val,
 }
 
@@ -98,11 +99,12 @@ impl EventHandler {
 pub type EventHandlers = IndexMap<String, Vec<EventHandler>>;
 
 /// Represents an MCP tool found during compilation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct McpTool {
     pub service: String,
     pub name: String,
     pub auth_mode: String,
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")]
     pub mcp_tool: Val,
 }
 
@@ -270,12 +272,13 @@ pub(crate) fn harvest_tool_meta(var: &Var) -> (Option<String>, Option<String>) {
 pub type McpTools = IndexMap<String, Vec<McpTool>>;
 
 /// Represents a webhook found during compilation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Webhook {
     pub service: String,
     pub path: String,
     pub method: String,
     pub name: String,
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")]
     pub webhook: Val,
 }
 
@@ -371,9 +374,10 @@ pub(super) fn auto_generate_webhook_name(namespace: &str, var_name: &str) -> Str
 pub type Webhooks = IndexMap<String, Vec<Webhook>>;
 
 /// Represents a scheduled function found during compilation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ScheduledFunction {
     pub cron_expression: String,
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")]
     pub scheduled_function: Val,
 }
 
@@ -421,10 +425,11 @@ impl ScheduledFunction {
 pub type ScheduledFunctions = IndexMap<String, Vec<ScheduledFunction>>;
 
 /// Represents an agent type definition found during compilation
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentDef {
     pub type_name: String,
     pub namespace: String,
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")]
     pub agent_val: Val,
 }
 
@@ -660,10 +665,11 @@ impl AgentDef {
 pub type AgentDefs = Vec<AgentDef>;
 
 /// Represents a named workflow type definition found during compilation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowDef {
     pub type_name: String,
     pub namespace: String,
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_serde")]
     pub workflow_val: Val,
 }
 
@@ -748,7 +754,7 @@ impl WorkflowDef {
 pub type WorkflowDefs = Vec<WorkflowDef>;
 
 /// Represents a statically-detected `send()` call in a handler function body.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SendTarget {
     pub event_name: String,
     pub namespace: String,
@@ -756,7 +762,7 @@ pub struct SendTarget {
     pub source: SendTargetSource,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SendTargetSource {
     Static,
 }

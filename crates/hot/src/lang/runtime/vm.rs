@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 mod built;
 mod constraints;
+mod library;
 pub(crate) mod native_wrapper;
 pub(crate) use constraints::ParamCheck;
 
@@ -733,11 +734,55 @@ static NEXT_FRAME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// The keys come from the program's own source, not from outside input.
 pub(crate) type NameMap<K, V> = IndexMap<K, V, std::hash::BuildHasherDefault<ahash::AHasher>>;
 
+/// What a compiled call binds, kept as the call has it. Its code keeps its
+/// locals in registers, so most such calls end without a lookup, and
+/// naming every parameter and capture in a map took longer than running a
+/// small closure.
+#[derive(Debug, Clone)]
+struct CompiledBindings {
+    params: ParamNames,
+    /// The parameters' values. One without a value is Null.
+    args: Vec<Val>,
+    /// What a closure captured. A parameter of the same name comes first.
+    captured: crate::lang::bytecode::ClosureEnv,
+}
+
+/// Where the parameter names of a compiled call are.
+#[derive(Debug, Clone)]
+enum ParamNames {
+    Function(Arc<BytecodeProgram>, FunctionId),
+    Lambda(Arc<crate::lang::bytecode::LambdaCode>),
+}
+
+impl CompiledBindings {
+    fn param_names(&self) -> &[String] {
+        match &self.params {
+            ParamNames::Function(program, id) => program
+                .functions
+                .get(*id as usize)
+                .map_or(&[], |function| &function.param_names),
+            ParamNames::Lambda(code) => &code.parameters,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Val> {
+        static MISSING: Val = Val::Null;
+        // Of two parameters with one name, the last is bound.
+        match self.param_names().iter().rposition(|param| param == name) {
+            Some(position) => Some(self.args.get(position).unwrap_or(&MISSING)),
+            None => self.captured.get(name),
+        }
+    }
+}
+
 /// Lexical scope for proper variable resolution
 #[derive(Debug, Clone)]
 pub struct LexicalScope {
     /// Variables in this scope (ordered by insertion)
     variables: NameMap<String, Val>,
+    /// For a compiled call's frame, what it binds, until something writes
+    /// to the frame (see `LexicalScope::variables_mut`).
+    compiled: Option<Box<CompiledBindings>>,
     /// The variables a part was taken out of, as a bit for each of the first
     /// 64 (see `VirtualMachine::take_field`). Only the loads the plan marked
     /// for it may read one.
@@ -858,6 +903,7 @@ impl LexicalScope {
     pub fn root_namespace() -> Self {
         Self {
             variables: NameMap::default(),
+            compiled: None,
             holed: 0,
             local_implementations: NameMap::default(),
             is_boundary: false,
@@ -874,6 +920,7 @@ impl LexicalScope {
     pub fn new(scope_type: ScopeType, _parent_depth: Option<usize>) -> Self {
         Self {
             variables: NameMap::default(),
+            compiled: None,
             holed: 0,
             local_implementations: NameMap::default(),
             is_boundary: false,
@@ -887,24 +934,56 @@ impl LexicalScope {
         }
     }
 
-    /// The frame of a call: its parameters bound to `args`, missing ones to
-    /// Null. Compiled code keeps its locals in registers, so this frame only
-    /// gives its name lookups their parameters and boundary.
-    fn call_frame(param_names: &[String], args: &[Val], is_boundary: bool) -> Self {
+    /// The frame of a compiled call. Its code keeps its locals in registers,
+    /// so this frame only gives its name lookups their parameters, their
+    /// captures and their boundary.
+    fn compiled_frame(bindings: CompiledBindings, is_boundary: bool) -> Self {
         let mut frame = Self::new(ScopeType::Function, None);
         frame.is_boundary = is_boundary;
-        frame.variables.reserve(param_names.len());
-        for (idx, name) in param_names.iter().enumerate() {
-            frame
-                .variables
-                .insert(name.clone(), args.get(idx).cloned().unwrap_or(Val::Null));
-        }
+        frame.compiled = Some(Box::new(bindings));
         frame
+    }
+
+    /// The frame of code that sees none of its caller's variables.
+    fn boundary() -> Self {
+        let mut frame = Self::new(ScopeType::Function, None);
+        frame.is_boundary = true;
+        frame
+    }
+
+    /// This scope's variables, to write to.
+    fn variables_mut(&mut self) -> &mut NameMap<String, Val> {
+        if let Some(bindings) = self.compiled.take() {
+            let mut args = bindings.args.iter();
+            for name in bindings.param_names() {
+                let value = args.next().cloned().unwrap_or(Val::Null);
+                self.variables.insert(name.clone(), value);
+            }
+            for (name, value) in &bindings.captured {
+                self.variables
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        &mut self.variables
+    }
+
+    /// What `name` is bound to here, moved out or not.
+    fn binding(&self, name: &str) -> Option<&Val> {
+        match &self.compiled {
+            Some(bindings) => bindings.get(name),
+            None => self.variables.get(name),
+        }
     }
 
     /// The value of `name` here, for a lookup no plan knows of. `Err` when
     /// it, or a part of it, was moved out.
     fn held(&self, name: &str) -> Option<Result<&Val, ()>> {
+        if let Some(bindings) = &self.compiled {
+            return bindings
+                .get(name)
+                .map(|value| (!is_moved_binding(value)).then_some(value).ok_or(()));
+        }
         let (position, _, value) = self.variables.get_full(name)?;
         let whole = !is_moved_binding(value) && !is_holed(self.holed, position);
         Some(whole.then_some(value).ok_or(()))
@@ -912,7 +991,7 @@ impl LexicalScope {
 
     /// Bind `name`, in place of what it was bound to here.
     fn bind(&mut self, name: String, value: Val) {
-        let (position, _) = self.variables.insert_full(name, value);
+        let (position, _) = self.variables_mut().insert_full(name, value);
         if position < 64 {
             self.holed &= !(1 << position);
         }
@@ -1621,6 +1700,9 @@ fn insert_into_namespaces(
 /// High-performance virtual machine for Hot bytecode
 pub struct VirtualMachine {
     pub program: Arc<BytecodeProgram>,
+    /// The program this VM ran before it went on with all of hot-std (see
+    /// `library`).
+    started_with: Option<Arc<BytecodeProgram>>,
     registers: Vec<Val>,
     /// Base offset in `registers` for the currently executing frame (0 for
     /// top-level `entry_point`; pushed to `registers.len()` per function/lambda call).
@@ -1785,19 +1867,21 @@ pub struct VirtualMachine {
     /// Per-function cache of detected HOF fusion pipelines. The plans depend
     /// only on the function's (immutable) instruction list and the program, so
     /// they are computed once on first invocation instead of rescanning the
-    /// body on every call. Keyed by `FunctionId`; `self.program` is never
-    /// replaced after construction, so entries stay valid for the VM lifetime.
+    /// body on every call. Keyed by `FunctionId`; a function keeps its id and
+    /// its body when `self.program` is replaced (see `library`), so entries
+    /// stay valid for the VM lifetime.
     hof_plan_cache:
         AHashMap<FunctionId, std::rc::Rc<[crate::lang::runtime::jit_hof::PipelinePlan]>>,
     /// Where bare calls to the core functions every tier runs natively reach
     /// another function. Computed on first use, and shared with worker VMs.
     native_core_shadows: std::cell::OnceCell<Arc<NativeCoreShadows>>,
     /// What [`core_function_name`] made of a name, `None` included: it reads
-    /// every core function, and `core_functions` is never replaced.
+    /// every core function, and `core_functions` is replaced only where this
+    /// is cleared (see `library`).
     core_name_memo: std::cell::RefCell<AHashMap<String, Option<String>>>,
     /// The variadic function a call takes that no signature or arity key
     /// names, `None` included, by `name/arity` (see
-    /// `variadic_overload`). `function_mapping` is never replaced either.
+    /// `variadic_overload`). Cleared with `function_mapping` too.
     variadic_memo: std::cell::RefCell<AHashMap<String, Option<FunctionId>>>,
     /// Whether this run has read a meta value that still holds a call (see
     /// `note_meta_read`). Shared with worker VMs, which can hand one back.
@@ -2095,6 +2179,7 @@ impl VirtualMachine {
 
         Self {
             program,
+            started_with: None,
             registers,
             register_base: 0,
             initial_register_capacity: initial_len,
@@ -7680,7 +7765,7 @@ impl VirtualMachine {
         while idx > 0 {
             idx -= 1;
             let scope = &self.scope_stack[idx];
-            if let Some(declared) = scope.variables.get(own) {
+            if let Some(declared) = scope.binding(own) {
                 let Val::Box(boxed) = declared else {
                     return None;
                 };
@@ -7740,7 +7825,7 @@ impl VirtualMachine {
             .registers
             .get_mut(self.register_base + object as usize)?;
         let scope = self.scope_stack.get_mut(scope)?;
-        let (_, binding) = scope.variables.get_index_mut(position)?;
+        let (_, binding) = scope.variables_mut().get_index_mut(position)?;
         // The register holds the object too, and is read by nothing else.
         *slot = Val::Null;
         match take_field_of(binding, key) {
@@ -7771,9 +7856,10 @@ impl VirtualMachine {
         let field = moves & flag::FIELD != 0;
         self.field_source = None;
         for (index, scope) in self.scope_stack.iter_mut().enumerate().skip(1).rev() {
-            if let Some((position, _, value)) = scope.variables.get_full_mut(name) {
+            let holed = scope.holed;
+            if let Some((position, _, value)) = scope.variables_mut().get_full_mut(name) {
                 // What was moved goes to the lookup, which reports it.
-                if is_moved_binding(value) || !field && is_holed(scope.holed, position) {
+                if is_moved_binding(value) || !field && is_holed(holed, position) {
                     break;
                 }
                 if last && !stays && is_takeable(value) {
@@ -8197,6 +8283,7 @@ impl VirtualMachine {
 
     /// Look up a qualified variable reference (::namespace/var)
     fn lookup_qualified_variable(&mut self, qualified_name: &str) -> VmResult<Val> {
+        self.ready_to_look_up(qualified_name);
         // Expect format ::namespace::path/var
         let stripped = qualified_name.trim_start_matches("::");
         if stripped.contains('/')
@@ -8238,8 +8325,7 @@ impl VirtualMachine {
                                 std::mem::replace(&mut self.current_namespace, full_namespace);
                             self.ast_initializers_in_progress.push(qualified);
                             let depth = self.scope_stack.len();
-                            self.scope_stack
-                                .push(LexicalScope::call_frame(&[], &[], true));
+                            self.scope_stack.push(LexicalScope::boundary());
                             let result = self.convert_ast_value_to_runtime_val(&value_clone);
                             self.scope_stack.truncate(depth);
                             self.ast_initializers_in_progress.pop();
@@ -9052,6 +9138,7 @@ impl VirtualMachine {
     /// Uses the same resolution logic as unified_function_lookup but returns the resolved name
     pub fn resolve_function_name(&mut self, function_name: &str) -> Option<String> {
         tracing::trace!("VM: Resolving function name '{}'", function_name);
+        self.ready_to_look_up(function_name);
 
         // call-lib is always available
         if function_name == "call-lib" {
@@ -9860,6 +9947,7 @@ impl VirtualMachine {
             }
         };
         let function_name: &str = &function_name;
+        self.ready_to_look_up(function_name);
 
         tracing::trace!(
             "VM: Calling function '{}' with {} args",
@@ -10026,6 +10114,18 @@ impl VirtualMachine {
     /// up: a lambda, or a compiled function the value names, binds them by
     /// moving. Any other value is called as that function calls it.
     fn call_function_value_given(&mut self, function_val: &Val, args: Vec<Val>) -> VmResult<Val> {
+        match function_val {
+            Val::Str(name) => self.ready_to_look_up(name),
+            Val::Box(boxed) => {
+                if let Some(function_ref) = boxed
+                    .as_any()
+                    .downcast_ref::<crate::lang::runtime::function_ref::FunctionRef>(
+                ) {
+                    self.ready_to_look_up(function_ref.name());
+                }
+            }
+            _ => {}
+        }
         // A core function's name is bound to its qualified name, which is
         // called as `execute_function_call_by_qualified_name` calls it.
         if let Val::Str(name) = function_val
@@ -10417,6 +10517,7 @@ impl VirtualMachine {
             "VM: execute_function_call_by_name called with: '{}'",
             function_name
         );
+        self.ready_to_look_up(function_name);
 
         // Fast paths for common Int operations, where the name reaches
         // hot-std's function (see `execute_function_call`).
@@ -10526,6 +10627,7 @@ impl VirtualMachine {
         function_name: &str,
         args: &[Val],
     ) -> VmResult<Option<u32>> {
+        self.ready_to_look_up(function_name);
         let Some(function_id) = self.find_best_function_overload(function_name, args) else {
             return Ok(None);
         };
@@ -10570,6 +10672,7 @@ impl VirtualMachine {
             function_name,
             args.len()
         );
+        self.ready_to_look_up(function_name);
 
         // 1. Try user-defined functions first (compiled Hot functions)
         if let Some(function_id) = self.find_best_function_overload(function_name, args) {
@@ -10647,6 +10750,7 @@ impl VirtualMachine {
                 ) {
                     let function_name = function_ref.name();
                     tracing::trace!("VM: Calling boxed function reference: {}", function_name);
+                    self.ready_to_look_up(function_name);
 
                     // Prefer compiled Hot function overloads if available (e.g., type constructors)
                     if let Some(function_id) = self.find_best_function_overload(function_name, args)
@@ -10742,13 +10846,18 @@ impl VirtualMachine {
 
     /// Whether a compiled function named `name` takes a call with as many
     /// arguments as `args`.
-    pub(crate) fn takes_args(&self, name: &str, args: &[Val]) -> bool {
+    pub(crate) fn takes_args(&mut self, name: &str, args: &[Val]) -> bool {
+        self.ready_to_look_up(name);
         self.find_best_function_overload(name, args).is_some()
     }
 
     /// Find the best matching function overload based on arity and type compatibility
     /// This implements Hot's function overload resolution algorithm
     fn find_best_function_overload(&self, function_name: &str, args: &[Val]) -> Option<FunctionId> {
+        debug_assert!(
+            !self.is_left_out(function_name),
+            "{function_name} is looked up without `ready_to_look_up`"
+        );
         let arity = args.len();
 
         // Check if the function name already includes an arity suffix (e.g., "func/0")
@@ -12294,6 +12403,7 @@ impl VirtualMachine {
             qualified_name,
             args.len()
         );
+        self.ready_to_look_up(qualified_name);
 
         // Try as compiled user function with signature-based resolution.
         // (Implicit coercion happens at the `CallUserFunction` opcode boundary
@@ -13246,6 +13356,7 @@ impl VirtualMachine {
         mut args: CallArgs<'_>,
     ) -> VmResult<Val> {
         self.poll_execution_cancelled()?;
+        self.ready_to_run_closure();
         // Lambda self-recursion (CallLambda -> execute_lambda -> ...) never
         // passes through execute_user_function's depth guard, so the stack
         // backstop must be checked here as well.
@@ -13880,6 +13991,32 @@ impl VirtualMachine {
         );
     }
 
+    /// Enter a compiled call of `function_id`: its namespace, and its frame,
+    /// as an interpreted call has.
+    fn push_compiled_frame(&mut self, function_id: u32, args: Vec<Val>) -> VmResult<()> {
+        let program = Arc::clone(&self.program);
+        let Some(function) = program.functions.get(function_id as usize) else {
+            return Ok(());
+        };
+        self.ensure_namespace_has_ns_variable(&function.namespace)?;
+        self.current_namespace.clone_from(&function.namespace);
+        let is_boundary = !program.local_functions.contains(&function_id);
+        let mut frame = LexicalScope::compiled_frame(
+            CompiledBindings {
+                params: ParamNames::Function(program, function_id),
+                args,
+                captured: Default::default(),
+            },
+            is_boundary,
+        );
+        frame.function = Some(function_id);
+        if !is_boundary {
+            frame.link = self.closure_scope_link(function_id);
+        }
+        self.scope_stack.push(frame);
+        Ok(())
+    }
+
     /// Run `compiled`, the code for calling `function_id` with `args`.
     fn run_compiled_call(
         &mut self,
@@ -13894,33 +14031,10 @@ impl VirtualMachine {
                 crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
             return compiled.call(args);
         }
-        let function_info = self
-            .program
-            .functions
-            .get(function_id as usize)
-            .map(|function_info| {
-                (
-                    function_info.namespace.clone(),
-                    function_info.param_names.clone(),
-                )
-            });
         let saved_namespace = self.current_namespace.clone();
         let saved_scope_depth = self.scope_stack.len();
-        if let Some((namespace, param_names)) = &function_info {
-            self.current_namespace = namespace.clone();
-            if let Err(err) = self.ensure_namespace_has_ns_variable(namespace) {
-                self.current_namespace = saved_namespace;
-                return Err(err.to_string());
-            }
-            // The compiled call's frame, as an interpreted call has.
-            let is_boundary = !self.program.local_functions.contains(&function_id);
-            let mut frame = LexicalScope::call_frame(param_names, args, is_boundary);
-            frame.function = Some(function_id);
-            if !is_boundary {
-                frame.link = self.closure_scope_link(function_id);
-            }
-            self.scope_stack.push(frame);
-        }
+        self.push_compiled_frame(function_id, args.to_vec())
+            .map_err(|err| err.to_string())?;
 
         let result = {
             let _jit_guard =
@@ -13947,43 +14061,10 @@ impl VirtualMachine {
                 crate::lang::runtime::jit::enter_jit_vm_ptr(self as *mut VirtualMachine);
             return compiled.call_owned(args);
         }
-        let function_info = self
-            .program
-            .functions
-            .get(function_id as usize)
-            .map(|function_info| {
-                (
-                    function_info.namespace.clone(),
-                    function_info.param_names.clone(),
-                )
-            });
         let saved_namespace = self.current_namespace.clone();
         let saved_scope_depth = self.scope_stack.len();
-        if let Some((namespace, param_names)) = &function_info {
-            self.current_namespace = namespace.clone();
-            if let Err(err) = self.ensure_namespace_has_ns_variable(namespace) {
-                self.current_namespace = saved_namespace;
-                return Err(err.to_string());
-            }
-            let is_boundary = !self.program.local_functions.contains(&function_id);
-            let frame_args: Vec<Val> = args
-                .iter()
-                .enumerate()
-                .map(|(idx, value)| {
-                    if compiled.takes_param(idx) {
-                        Val::Null
-                    } else {
-                        value.clone()
-                    }
-                })
-                .collect();
-            let mut frame = LexicalScope::call_frame(param_names, &frame_args, is_boundary);
-            frame.function = Some(function_id);
-            if !is_boundary {
-                frame.link = self.closure_scope_link(function_id);
-            }
-            self.scope_stack.push(frame);
-        }
+        self.push_compiled_frame(function_id, compiled.frame_args(&args, 0))
+            .map_err(|err| err.to_string())?;
 
         let result = {
             let _jit_guard =
@@ -14018,6 +14099,7 @@ impl VirtualMachine {
         cache: Option<&LambdaCallCache>,
     ) -> VmResult<Result<Val, Vec<Val>>> {
         self.poll_execution_cancelled()?;
+        self.ready_to_run_closure();
         // A `where` predicate stays on the interpreter, where every
         // instruction and native call is checked.
         if self.in_constraint_predicate() {
@@ -14168,32 +14250,18 @@ impl VirtualMachine {
                 lambda_info.defining_namespace.clone(),
             );
             // The compiled lambda's frame, as an interpreted lambda call has:
-            // what it captured, then its parameters. A parameter the code
-            // gives up at its last read stays out of it: nothing that looks
-            // names up reads it (see `moves::taken_parameters`), and the
-            // frame would hold the value the code means to write in place.
+            // its parameters, then what it captured.
             let saved_scope_depth = self.scope_stack.len();
-            let frame_args: Vec<Val> = effective_args[captures_len..]
-                .iter()
-                .enumerate()
-                .map(|(idx, value)| {
-                    if compiled.takes_param(captures_len + idx) {
-                        Val::Null
-                    } else {
-                        value.clone()
-                    }
-                })
-                .collect();
-            let mut frame = LexicalScope::call_frame(&lambda_info.parameters, &frame_args, false);
-            drop(frame_args);
+            let mut frame = LexicalScope::compiled_frame(
+                CompiledBindings {
+                    params: ParamNames::Lambda(lambda_info.code()),
+                    args: compiled.frame_args(&effective_args, captures_len),
+                    captured: lambda_info.closure_env.clone(),
+                },
+                false,
+            );
             frame.link = lambda_info.defining_frame;
             frame.family = lambda_info.family.clone();
-            for (name, value) in &lambda_info.closure_env {
-                frame
-                    .variables
-                    .entry(name.clone())
-                    .or_insert_with(|| value.clone());
-            }
             self.scope_stack.push(frame);
             // Install JIT_VM_PTR only after all `&mut self` mutations finish
             // so the raw pointer stays valid under Stacked Borrows, and restore
@@ -14577,6 +14645,38 @@ impl VirtualMachine {
             .map(|function| function.name.as_str())
     }
 
+    /// How many instructions a function holds.
+    fn function_size(&self, function_id: u32) -> usize {
+        let function = self.program.functions.get(function_id as usize);
+        function.map_or(0, |function| function.instructions.len())
+    }
+
+    /// Log how compiling a function went, and stop trying one that can't be
+    /// compiled. Whether there is compiled code now.
+    fn note_jit_compile(
+        &mut self,
+        function_name: &str,
+        function_id: FunctionId,
+        result: Result<(), String>,
+    ) -> bool {
+        let Err(err) = result else {
+            tracing::debug!("[JIT] compiled '{}' (id={})", function_name, function_id);
+            return true;
+        };
+        tracing::debug!(
+            "[JIT] compilation skipped for '{}' (id={}, reason={}): {}",
+            function_name,
+            function_id,
+            super::jit::jit_bailout_reason(&err),
+            err
+        );
+        super::jit::increment_jit_bailout_count();
+        if !super::jit::is_retryable_jit_bailout(&err) {
+            self.jit.mark_do_not_jit(function_id);
+        }
+        false
+    }
+
     fn execute_user_function_impl(
         &mut self,
         function_id: u32,
@@ -14586,7 +14686,9 @@ impl VirtualMachine {
             return Err(VmError::runtime(message));
         }
         if self.jit.config.is_enabled() && !self.in_constraint_predicate() {
-            self.jit.record_call(function_id, args.as_slice());
+            let instructions = self.function_size(function_id);
+            self.jit
+                .record_call(function_id, instructions, args.as_slice());
 
             let was_halted = self.has_failed() || self.has_cancelled();
             if let Some(result) = self.try_jit_call(function_id, &mut args).map_err(|msg| {
@@ -14620,35 +14722,17 @@ impl VirtualMachine {
                         .param_arrows(&param_arrows),
                 );
 
-                match compile_result {
-                    Ok(()) => {
-                        tracing::debug!("[JIT] compiled '{}' (id={})", function_name, function_id);
-                        if let Some(result) =
-                            self.try_jit_call(function_id, &mut args).map_err(|msg| {
-                                VmError::RuntimeError(
-                                    RuntimeError::new(msg)
-                                        .with_instruction_pointer(self.instruction_pointer),
-                                )
-                            })?
-                        {
-                            self.propagate_jit_halt(was_halted)?;
-                            return Ok(result);
-                        }
-                    }
-                    Err(err) => {
-                        let reason = super::jit::jit_bailout_reason(&err);
-                        tracing::debug!(
-                            "[JIT] compilation skipped for '{}' (id={}, reason={}): {}",
-                            function_name,
-                            function_id,
-                            reason,
-                            err
-                        );
-                        super::jit::increment_jit_bailout_count();
-                        if !super::jit::is_retryable_jit_bailout(&err) {
-                            self.jit.mark_do_not_jit(function_id);
-                        }
-                    }
+                if self.note_jit_compile(function_name, function_id, compile_result)
+                    && let Some(result) =
+                        self.try_jit_call(function_id, &mut args).map_err(|msg| {
+                            VmError::RuntimeError(
+                                RuntimeError::new(msg)
+                                    .with_instruction_pointer(self.instruction_pointer),
+                            )
+                        })?
+                {
+                    self.propagate_jit_halt(was_halted)?;
+                    return Ok(result);
                 }
             }
         }
@@ -14922,14 +15006,18 @@ impl VirtualMachine {
                                 let compiles =
                                     self.jit.config.is_enabled() && !self.in_constraint_predicate();
                                 if compiles {
-                                    self.jit.record_call(function_id, &new_args);
+                                    self.jit.record_call(
+                                        function_id,
+                                        function_info.instructions.len(),
+                                        &new_args,
+                                    );
                                     if self.jit.should_compile_now(function_id, &new_args)
                                         && !self.jit_blocked_by_overload_dispatch(function_id)
                                     {
                                         let shadows = self.native_core_shadows();
                                         let param_arrows = self.param_arrows(function_id);
                                         let tracing = self.call_tracing();
-                                        match self.jit.compile_function(
+                                        let compile_result = self.jit.compile_function(
                                             &program,
                                             function_id,
                                             function_info,
@@ -14941,15 +15029,12 @@ impl VirtualMachine {
                                             )
                                             .tracing(tracing)
                                             .param_arrows(&param_arrows),
-                                        ) {
-                                            Ok(()) => {}
-                                            Err(err) => {
-                                                super::jit::increment_jit_bailout_count();
-                                                if !super::jit::is_retryable_jit_bailout(&err) {
-                                                    self.jit.mark_do_not_jit(function_id);
-                                                }
-                                            }
-                                        }
+                                        );
+                                        self.note_jit_compile(
+                                            function_name,
+                                            function_id,
+                                            compile_result,
+                                        );
                                     }
                                     // Compiled code calls helpers that resolve the VM
                                     // through the thread-local pointer; bracket the
@@ -14958,9 +15043,15 @@ impl VirtualMachine {
                                     let was_halted = self.has_failed() || self.has_cancelled();
                                     // The compiled iteration's frame, as in `try_jit_call`.
                                     self.scope_stack.truncate(saved_scope_depth);
-                                    let mut frame = LexicalScope::call_frame(
-                                        function_param_names,
-                                        &new_args,
+                                    let mut frame = LexicalScope::compiled_frame(
+                                        CompiledBindings {
+                                            params: ParamNames::Function(
+                                                Arc::clone(&self.program),
+                                                function_id,
+                                            ),
+                                            args: new_args.clone(),
+                                            captured: Default::default(),
+                                        },
                                         is_boundary,
                                     );
                                     frame.link = closure_link;
@@ -15307,6 +15398,7 @@ impl VirtualMachine {
                         ns_ref.ns,
                         ns_ref.function_name.as_deref().unwrap_or_default()
                     );
+                    self.ready_to_look_up(&qualified);
                     // A unit enum variant (`::ns/Enum.Variant` with no
                     // payload) reads as its value, as it does in code.
                     let variant = ns_ref

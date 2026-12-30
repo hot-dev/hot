@@ -36,6 +36,9 @@ pub struct CallGraph {
     fn_box_requirements: AHashMap<String, BoxRequirement>,
     /// Maps fully-qualified function name -> source file path
     fn_source_files: AHashMap<String, String>,
+    /// The files of `fn_source_files` that are packages'. Told apart once
+    /// per file: finding the package caches reads the environment and disk.
+    package_files: AHashSet<String>,
 }
 
 impl CallGraph {
@@ -49,6 +52,7 @@ impl CallGraph {
             fn_ctx_requirements: AHashMap::new(),
             fn_box_requirements: AHashMap::new(),
             fn_source_files: AHashMap::new(),
+            package_files: AHashSet::new(),
         };
 
         for (ns_path, namespace) in &program.namespaces {
@@ -107,6 +111,12 @@ impl CallGraph {
             }
         }
 
+        let files: AHashSet<&String> = graph.fn_source_files.values().collect();
+        graph.package_files = files
+            .into_iter()
+            .filter(|file| is_package_path(file))
+            .cloned()
+            .collect();
         graph
     }
 
@@ -268,7 +278,10 @@ impl CallGraph {
     }
 
     fn is_user_code(&self, fqn: &str) -> bool {
-        !is_package_path(self.fn_source_files.get(fqn).map_or("", String::as_str))
+        !self
+            .fn_source_files
+            .get(fqn)
+            .is_some_and(|file| self.package_files.contains(file))
     }
 
     /// The ctx requirements of one run (`hot run`, `hot eval`), as opposed to

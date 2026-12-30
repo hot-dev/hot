@@ -4,8 +4,13 @@
 // Cache is generated on first worker run and reused for subsequent executions.
 
 use crate::hasher::{CacheKeyBuilder, CacheType, HotHasher};
+use crate::lang::ast::SharedProgram;
 use crate::lang::bytecode::BytecodeProgram;
-use crate::lang::compiler::core_registry::CoreVariableRegistry;
+use crate::lang::compiler::artifact_extraction::declared_run_timeouts;
+use crate::lang::compiler::core_registry::{
+    CoreVariableRegistry, RuntimeCoreVariable, runtime_core_variables, runtime_registry,
+};
+use crate::lang::hot::internal_mcp::{SharedToolSpecs, encode_registry};
 use crate::lang::runtime::native_core::NativeCoreShadows;
 use crate::lang::runtime::static_init::StaticInitPlan;
 use ahash::{AHashMap, AHashSet};
@@ -103,23 +108,28 @@ pub struct CachedBytecode {
     pub core_functions: Arc<indexmap::IndexMap<String, u32>>,
     /// Type implementations mapping (for type dispatch and VM creation)
     pub type_implementations: Arc<indexmap::IndexMap<(String, String), String>>,
-    /// Parsed AST program (for metadata enrichment; shares the same
-    /// `Arc<Program>` as `hot_ast.program`).
-    pub ast_program: Arc<crate::lang::ast::Program>,
-    /// Pre-built HotAst with variable index (skips expensive indexing on load!)
+    /// The syntax tree, shared with `hot_ast.program`. From disk it stays
+    /// encoded until something reads it: running a function must not.
+    pub ast_program: SharedProgram,
+    /// The same tree as a VM takes it.
     pub hot_ast: Arc<crate::lang::ast::HotAst>,
     /// Tool/MCP schemas captured at compile time, keyed by FQ function
     /// name. Installed into the thread-local tool-schema registry whenever
     /// this cached bytecode is loaded for execution. Persisted with
     /// the cache so packaged builds and cross-process live-build cache hits
     /// both restore the registry without recompilation.
-    pub tool_specs: Arc<crate::lang::hot::internal_mcp::ToolSchemaRegistry>,
+    pub tool_specs: SharedToolSpecs,
     /// Skill metadata captured at compile time from `meta {skill: ...}`
     /// annotations. Installed into the thread-local skill-spec registry
     /// whenever this cached bytecode is loaded for execution.
     pub skill_specs: Arc<crate::lang::hot::internal_skill::SkillSpecRegistry>,
-    /// Shared core variable registry extracted once from the cached AST.
+    /// The core names a VM looks up, without their definitions: a compiler
+    /// needs `extract_core_variables_from_ast`.
     pub runtime_core_variables: Arc<CoreVariableRegistry>,
+    /// What `runtime_core_variables` is built from.
+    core_variables: Arc<Vec<RuntimeCoreVariable>>,
+    /// The functions with a `timeout` meta, by `::ns/name`.
+    run_timeouts: Arc<RunTimeouts>,
     /// Context default values extracted once from the cached AST call graph.
     pub runtime_ctx_defaults: Arc<AHashMap<String, crate::val::Val>>,
     /// Secret context keys extracted once from the cached AST call graph.
@@ -141,31 +151,56 @@ pub struct CachedBytecodeArtifacts {
     pub core_functions: indexmap::IndexMap<String, u32>,
     pub type_implementations: indexmap::IndexMap<(String, String), String>,
     pub hot_ast: crate::lang::ast::HotAst,
-    pub tool_specs: crate::lang::hot::internal_mcp::ToolSchemaRegistry,
+    pub tool_specs: SharedToolSpecs,
     pub skill_specs: crate::lang::hot::internal_skill::SkillSpecRegistry,
+}
+
+/// A function's `timeout` in seconds, or why its meta is not one.
+type RunTimeouts = AHashMap<String, Result<u64, String>>;
+
+/// What a run needs to know from the syntax tree, read from it once so that
+/// a loaded entry can leave the tree encoded.
+struct FromAst {
+    ctx_defaults: AHashMap<String, crate::val::Val>,
+    secret_keys: AHashSet<String>,
+    core_variables: Vec<RuntimeCoreVariable>,
+    run_timeouts: RunTimeouts,
+}
+
+impl FromAst {
+    fn read(program: &crate::lang::ast::Program) -> Self {
+        let ctx_requirements =
+            crate::lang::compiler::ctx_checker::extract_ctx_requirements_via_call_graph(program);
+        Self {
+            ctx_defaults: ctx_requirements.all_defaults(),
+            secret_keys: ctx_requirements.all_secret_keys(),
+            core_variables: runtime_core_variables(program),
+            run_timeouts: declared_run_timeouts(program),
+        }
+    }
 }
 
 impl CachedBytecode {
     /// Build cached bytecode plus runtime-ready shared artifacts, deriving
     /// ctx defaults and secret keys from the AST call graph.
     pub fn new(metadata: CacheMetadata, artifacts: CachedBytecodeArtifacts) -> Self {
-        let ctx_requirements =
-            crate::lang::compiler::ctx_checker::extract_ctx_requirements_via_call_graph(
-                &artifacts.hot_ast.program,
-            );
-        let ctx_defaults = ctx_requirements.all_defaults();
-        let secret_keys = ctx_requirements.all_secret_keys();
-        Self::with_derived(metadata, artifacts, ctx_defaults, secret_keys)
+        let from_ast = FromAst::read(&artifacts.hot_ast.program);
+        Self::with_derived(metadata, artifacts, from_ast)
     }
 
-    /// Like [`Self::new`] but with the call-graph-derived ctx data supplied
-    /// (from the cache payload), skipping the call-graph rebuild on load.
-    pub fn with_derived(
+    /// Like [`Self::new`] but with what it reads from the AST supplied (from
+    /// the cache payload), so that a load neither decodes nor walks it.
+    fn with_derived(
         metadata: CacheMetadata,
         artifacts: CachedBytecodeArtifacts,
-        ctx_defaults: AHashMap<String, crate::val::Val>,
-        secret_keys: AHashSet<String>,
+        from_ast: FromAst,
     ) -> Self {
+        let FromAst {
+            ctx_defaults,
+            secret_keys,
+            core_variables,
+            run_timeouts,
+        } = from_ast;
         let CachedBytecodeArtifacts {
             program,
             function_mapping,
@@ -176,10 +211,8 @@ impl CachedBytecode {
             skill_specs,
         } = artifacts;
 
-        let ast_program = Arc::clone(&hot_ast.program);
-        let runtime_core_variables = Arc::new(
-            crate::lang::compiler::core_registry::extract_core_variables_from_ast(&ast_program),
-        );
+        let ast_program = hot_ast.program.clone();
+        let runtime_core_variables = Arc::new(runtime_registry(&core_variables));
         let runtime_ctx_defaults = Arc::new(ctx_defaults);
         let runtime_secret_keys = Arc::new(secret_keys);
 
@@ -191,15 +224,25 @@ impl CachedBytecode {
             type_implementations: Arc::new(type_implementations),
             ast_program,
             hot_ast: Arc::new(hot_ast),
-            tool_specs: Arc::new(tool_specs),
+            tool_specs,
             skill_specs: Arc::new(skill_specs),
             runtime_core_variables,
+            core_variables: Arc::new(core_variables),
+            run_timeouts: Arc::new(run_timeouts),
             runtime_ctx_defaults,
             runtime_secret_keys,
             static_init_plan: Arc::new(OnceLock::new()),
             sorted_function_key_indices: Arc::new(OnceLock::new()),
             native_core_shadows: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// The `timeout` that `function` (`::ns/name`) asks for in its meta, in
+    /// seconds, or why the value is not one.
+    pub fn run_timeout(&self, function: &str) -> Option<&Result<u64, String>> {
+        let (ns, name) = function.rsplit_once('/')?;
+        let ns = crate::lang::ast::NsPath::from_string(ns);
+        self.run_timeouts.get(&format!("{ns}/{name}"))
     }
 
     /// Precomputed static initialization plan for `self.program.entry_point`.
@@ -248,14 +291,13 @@ struct CacheFilePayload {
     metadata: CacheMetadata,
     /// BytecodeProgram via `BytecodeProgram::serialize` (postcard)
     program_data: Vec<u8>,
-    /// AST program namespaces via `ast_cache::serialize_namespaces`
-    ast_program_namespaces: Vec<u8>,
-    /// AstVarIndex via `ast_cache::serialize_var_index`
-    var_index: Vec<u8>,
+    /// The syntax tree via `ast_cache::encode_program`
+    ast_program: Vec<u8>,
     function_mapping: Vec<(String, u32)>,
     core_functions: Vec<(String, u32)>,
     type_implementations: Vec<((String, String), String)>,
-    tool_specs: crate::lang::hot::internal_mcp::ToolSchemaRegistry,
+    /// The tool registry via `internal_mcp::encode_registry`
+    tool_specs: Vec<u8>,
     skill_specs: crate::lang::hot::internal_skill::SkillSpecRegistry,
     /// Ctx default values resolved from the call graph at save time, so a
     /// load skips rebuilding the call graph (~5ms for hot-std).
@@ -263,6 +305,9 @@ struct CacheFilePayload {
     ctx_defaults: AHashMap<String, crate::val::Val>,
     /// Secret ctx keys resolved at save time (sorted for deterministic bytes).
     secret_keys: Vec<String>,
+    core_variables: Vec<RuntimeCoreVariable>,
+    /// Sorted for deterministic bytes.
+    run_timeouts: Vec<(String, Result<u64, String>)>,
 }
 
 /// Borrowed encoding view of [`CacheFilePayload`] so saving an already-built
@@ -274,16 +319,17 @@ struct CacheFilePayload {
 struct CacheFilePayloadEncode<'a> {
     metadata: &'a CacheMetadata,
     program_data: &'a [u8],
-    ast_program_namespaces: &'a [u8],
-    var_index: &'a [u8],
+    ast_program: &'a [u8],
     function_mapping: Vec<(&'a str, u32)>,
     core_functions: Vec<(&'a str, u32)>,
     type_implementations: Vec<((&'a str, &'a str), &'a str)>,
-    tool_specs: &'a crate::lang::hot::internal_mcp::ToolSchemaRegistry,
+    tool_specs: &'a [u8],
     skill_specs: &'a crate::lang::hot::internal_skill::SkillSpecRegistry,
     #[serde(serialize_with = "crate::lang::cache::ast_cache::tagged_val_map_serde::serialize_ref")]
     ctx_defaults: &'a AHashMap<String, crate::val::Val>,
     secret_keys: Vec<&'a str>,
+    core_variables: &'a [RuntimeCoreVariable],
+    run_timeouts: Vec<(&'a str, &'a Result<u64, String>)>,
 }
 
 /// Decode a decompressed cache payload into a runtime-ready
@@ -292,16 +338,16 @@ struct CacheFilePayloadEncode<'a> {
 pub(crate) fn decode_cache_payload(decompressed: &[u8]) -> Result<Arc<CachedBytecode>, String> {
     // Borrowed view: the byte sections alias `decompressed` directly instead
     // of being copied out (postcard encodes Vec<u8> and &[u8] identically on
-    // the wire), and the sections then decode in parallel — they are
-    // independent and each costs ~10ms for a hot-std-sized payload.
+    // the wire). The syntax tree and the tool registry are kept encoded:
+    // decoding them takes longer than everything else here, and running a
+    // function seldom reads either.
     let payload: CacheFilePayloadRef = postcard::from_bytes(decompressed)
         .map_err(|e| format!("Failed to decode cache payload: {}", e))?;
 
     let CacheFilePayloadRef {
         metadata,
         program_data,
-        ast_program_namespaces,
-        var_index,
+        ast_program,
         function_mapping,
         core_functions,
         type_implementations,
@@ -309,33 +355,13 @@ pub(crate) fn decode_cache_payload(decompressed: &[u8]) -> Result<Arc<CachedByte
         skill_specs,
         ctx_defaults,
         secret_keys,
+        core_variables,
+        run_timeouts,
     } = payload;
 
-    let (program_res, (ast_res, var_res)) = rayon::join(
-        || BytecodeProgram::deserialize(program_data),
-        || {
-            rayon::join(
-                || crate::lang::cache::ast_cache::deserialize_namespaces(ast_program_namespaces),
-                || crate::lang::cache::ast_cache::deserialize_var_index(var_index),
-            )
-        },
-    );
-
-    let program = program_res?;
-    let ast_program_namespaces =
-        ast_res.map_err(|e| format!("Failed to deserialize AST program namespaces: {}", e))?;
-    let var_index = var_res?;
-
-    let ast_program = Arc::new(crate::lang::ast::Program {
-        namespaces: ast_program_namespaces,
-        current_namespace: crate::lang::ast::NsPath::new(),
-    });
-    let namespace_count = ast_program.namespaces.len();
-
-    let hot_ast = crate::lang::ast::HotAst {
-        program: ast_program,
-        var_index,
-    };
+    let program = BytecodeProgram::deserialize(program_data)?;
+    let hot_ast =
+        crate::lang::ast::HotAst::from_shared(SharedProgram::encoded(ast_program.to_vec()));
 
     let function_mapping: indexmap::IndexMap<String, u32> = function_mapping.into_iter().collect();
     let core_functions: indexmap::IndexMap<String, u32> = core_functions.into_iter().collect();
@@ -343,12 +369,11 @@ pub(crate) fn decode_cache_payload(decompressed: &[u8]) -> Result<Arc<CachedByte
         type_implementations.into_iter().collect();
 
     tracing::debug!(
-        "✓ Cache loaded from disk (project: {}, created: {}, {} functions, {} core, {} namespaces)",
+        "✓ Cache loaded from disk (project: {}, created: {}, {} functions, {} core)",
         metadata.project_name,
         metadata.created_at,
         function_mapping.len(),
-        core_functions.len(),
-        namespace_count
+        core_functions.len()
     );
 
     let cached_bytecode = Arc::new(CachedBytecode::with_derived(
@@ -359,14 +384,30 @@ pub(crate) fn decode_cache_payload(decompressed: &[u8]) -> Result<Arc<CachedByte
             core_functions,
             type_implementations,
             hot_ast,
-            tool_specs,
+            tool_specs: SharedToolSpecs::encoded(tool_specs.to_vec()),
             skill_specs,
         },
-        ctx_defaults,
-        secret_keys.into_iter().collect(),
+        FromAst {
+            ctx_defaults,
+            secret_keys: secret_keys.into_iter().collect(),
+            core_variables,
+            run_timeouts: run_timeouts.into_iter().collect(),
+        },
     ));
 
     Ok(cached_bytecode)
+}
+
+/// Decode what [`encode_cached_bytecode`] wrote for `key`.
+pub(crate) fn decode_saved_program(
+    compressed: &[u8],
+    key: &str,
+) -> Result<Arc<CachedBytecode>, String> {
+    let payload =
+        zstd::decode_all(compressed).map_err(|e| format!("Failed to decompress cache: {}", e))?;
+    let cached = decode_cache_payload(&payload)?;
+    validate_cache_metadata(&cached.metadata, key)?;
+    Ok(cached)
 }
 
 /// Encode an already-built [`CachedBytecode`] into the compressed on-disk
@@ -379,18 +420,21 @@ pub(crate) fn encode_cached_bytecode(cached_bytecode: &CachedBytecode) -> Result
         .collect();
     secret_keys.sort_unstable();
 
+    let mut run_timeouts: Vec<_> = cached_bytecode
+        .run_timeouts
+        .iter()
+        .map(|(function, timeout)| (function.as_str(), timeout))
+        .collect();
+    run_timeouts.sort_unstable();
+
     let program_data = BytecodeProgram::serialize(&cached_bytecode.program)?;
-    let ast_program_namespaces = crate::lang::cache::ast_cache::serialize_namespaces(
-        &cached_bytecode.ast_program.namespaces,
-    )?;
-    let var_index =
-        crate::lang::cache::ast_cache::serialize_var_index(&cached_bytecode.hot_ast.var_index)?;
+    let ast_program = crate::lang::cache::ast_cache::encode_program(&cached_bytecode.ast_program)?;
+    let tool_specs = encode_registry(&cached_bytecode.tool_specs)?;
 
     let payload = CacheFilePayloadEncode {
         metadata: &cached_bytecode.metadata,
         program_data: &program_data,
-        ast_program_namespaces: &ast_program_namespaces,
-        var_index: &var_index,
+        ast_program: &ast_program,
         function_mapping: cached_bytecode
             .function_mapping
             .iter()
@@ -406,18 +450,28 @@ pub(crate) fn encode_cached_bytecode(cached_bytecode: &CachedBytecode) -> Result
             .iter()
             .map(|((k1, k2), v)| ((k1.as_str(), k2.as_str()), v.as_str()))
             .collect(),
-        tool_specs: &cached_bytecode.tool_specs,
+        tool_specs: &tool_specs,
         skill_specs: &cached_bytecode.skill_specs,
         ctx_defaults: &cached_bytecode.runtime_ctx_defaults,
         secret_keys,
+        core_variables: &cached_bytecode.core_variables,
+        run_timeouts,
     };
 
     let encoded = postcard::to_allocvec(&payload)
         .map_err(|e| format!("Failed to encode cache payload: {}", e))?;
 
-    // Compress with zstd (level 1: the payload is already compact binary,
-    // favor speed)
-    zstd::encode_all(encoded.as_slice(), 1).map_err(|e| format!("Failed to compress cache: {}", e))
+    compress_payload(&encoded).map_err(|e| format!("Failed to compress cache: {}", e))
+}
+
+/// Compress with zstd (level 1: the payload is already compact binary, favor
+/// speed). The checksum makes a load notice damage to the whole entry, the
+/// parts that it leaves encoded included.
+fn compress_payload(encoded: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1)?;
+    encoder.include_checksum(true)?;
+    std::io::Write::write_all(&mut encoder, encoded)?;
+    encoder.finish()
 }
 
 /// Encode compilation artifacts into the compressed on-disk payload plus the
@@ -431,15 +485,10 @@ pub(crate) fn encode_cache_payload(
     core_functions: &indexmap::IndexMap<String, u32>,
     type_implementations: &indexmap::IndexMap<(String, String), String>,
     ast_program: &crate::lang::ast::Program,
-    hot_ast: &crate::lang::ast::HotAst,
     tool_specs: &crate::lang::hot::internal_mcp::ToolSchemaRegistry,
     skill_specs: &crate::lang::hot::internal_skill::SkillSpecRegistry,
 ) -> Result<(Vec<u8>, Arc<CachedBytecode>), String> {
-    let shared_program = Arc::new(ast_program.clone());
-    let shared_hot_ast = crate::lang::ast::HotAst {
-        program: shared_program,
-        var_index: hot_ast.var_index.clone(),
-    };
+    let shared_hot_ast = crate::lang::ast::HotAst::from_program(ast_program.clone());
     let cached_bytecode = Arc::new(CachedBytecode::new(
         metadata,
         CachedBytecodeArtifacts {
@@ -448,7 +497,7 @@ pub(crate) fn encode_cache_payload(
             core_functions: core_functions.clone(),
             type_implementations: type_implementations.clone(),
             hot_ast: shared_hot_ast,
-            tool_specs: tool_specs.clone(),
+            tool_specs: tool_specs.clone().into(),
             skill_specs: skill_specs.clone(),
         },
     ));
@@ -467,17 +516,18 @@ struct CacheFilePayloadRef<'a> {
     #[serde(borrow)]
     program_data: &'a [u8],
     #[serde(borrow)]
-    ast_program_namespaces: &'a [u8],
-    #[serde(borrow)]
-    var_index: &'a [u8],
+    ast_program: &'a [u8],
     function_mapping: Vec<(String, u32)>,
     core_functions: Vec<(String, u32)>,
     type_implementations: Vec<((String, String), String)>,
-    tool_specs: crate::lang::hot::internal_mcp::ToolSchemaRegistry,
+    #[serde(borrow)]
+    tool_specs: &'a [u8],
     skill_specs: crate::lang::hot::internal_skill::SkillSpecRegistry,
     #[serde(with = "crate::lang::cache::ast_cache::tagged_val_map_serde")]
     ctx_defaults: AHashMap<String, crate::val::Val>,
     secret_keys: Vec<String>,
+    core_variables: Vec<RuntimeCoreVariable>,
+    run_timeouts: Vec<(String, Result<u64, String>)>,
 }
 
 /// In-memory cache entry with access tracking for LRU
@@ -721,11 +771,10 @@ impl BytecodeCache {
             if validate_cache_metadata(&entry.bytecode.metadata, cache_key).is_ok() {
                 entry.last_accessed = std::time::Instant::now();
                 tracing::debug!(
-                    "✓ Cache loaded from MEMORY (project: {}, {} functions, {} core, {} namespaces)",
+                    "✓ Cache loaded from MEMORY (project: {}, {} functions, {} core)",
                     entry.bytecode.metadata.project_name,
                     entry.bytecode.function_mapping.len(),
-                    entry.bytecode.core_functions.len(),
-                    entry.bytecode.ast_program.namespaces.len()
+                    entry.bytecode.core_functions.len()
                 );
                 return Some(Arc::clone(&entry.bytecode));
             }
@@ -776,14 +825,7 @@ impl BytecodeCache {
 
         tracing::debug!("Loading bytecode cache from: {}", cache_path.display());
 
-        let decoded = (|| {
-            let decompressed = zstd::decode_all(compressed_data.as_slice())
-                .map_err(|e| format!("Failed to decompress cache: {}", e))?;
-            let cached_bytecode = decode_cache_payload(&decompressed)?;
-            validate_cache_metadata(&cached_bytecode.metadata, cache_key)?;
-            Ok(cached_bytecode)
-        })();
-        let cached_bytecode = match decoded {
+        let cached_bytecode = match decode_saved_program(&compressed_data, cache_key) {
             Ok(cached) => cached,
             Err(error) => {
                 crate::lang::cache::remove_invalid_cache_entry(&cache_path);
@@ -947,15 +989,10 @@ impl BytecodeCache {
         core_functions: &indexmap::IndexMap<String, u32>,
         type_implementations: &indexmap::IndexMap<(String, String), String>,
         ast_program: &crate::lang::ast::Program,
-        hot_ast: &crate::lang::ast::HotAst,
         tool_specs: &crate::lang::hot::internal_mcp::ToolSchemaRegistry,
         skill_specs: &crate::lang::hot::internal_skill::SkillSpecRegistry,
     ) -> Result<(), String> {
-        let shared_program = Arc::new(ast_program.clone());
-        let shared_hot_ast = crate::lang::ast::HotAst {
-            program: shared_program,
-            var_index: hot_ast.var_index.clone(),
-        };
+        let shared_hot_ast = crate::lang::ast::HotAst::from_program(ast_program.clone());
         let cached_bytecode = Arc::new(CachedBytecode::new(
             metadata,
             CachedBytecodeArtifacts {
@@ -964,7 +1001,7 @@ impl BytecodeCache {
                 core_functions: core_functions.clone(),
                 type_implementations: type_implementations.clone(),
                 hot_ast: shared_hot_ast,
-                tool_specs: tool_specs.clone(),
+                tool_specs: tool_specs.clone().into(),
                 skill_specs: skill_specs.clone(),
             },
         ));
@@ -1219,6 +1256,7 @@ pub fn create_cache_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::ast::HotAst;
     use crate::lang::bytecode::{
         BytecodeProgram, Constant, FlowResultModifier, FlowType, FunctionInfo, Instruction,
         LambdaInfo, SourceLocation,
@@ -1377,7 +1415,6 @@ mod tests {
             namespaces: indexmap::IndexMap::new(),
             current_namespace: crate::lang::ast::NsPath::new(),
         };
-        let hot_ast = crate::lang::ast::HotAst::new();
         let metadata = create_cache_metadata("test", Vec::new(), embedded_key.to_string());
         let (compressed, _) = encode_cache_payload(
             metadata,
@@ -1386,7 +1423,6 @@ mod tests {
             &indexmap::IndexMap::new(),
             &indexmap::IndexMap::new(),
             &ast_program,
-            &hot_ast,
             &Default::default(),
             &Default::default(),
         )
@@ -1411,15 +1447,10 @@ mod tests {
             std::fs::create_dir_all(cache.cache_dir()).unwrap();
             let mut program = BytecodeProgram::new();
             program.add_constant(Constant::Val(Val::from(marker)));
-            let hot_ast = crate::lang::ast::HotAst::new();
             let payload = CacheFilePayload {
                 metadata: create_cache_metadata("same-project", Vec::new(), key.to_string()),
                 program_data: program.serialize().unwrap(),
-                ast_program_namespaces: crate::lang::cache::ast_cache::serialize_namespaces(
-                    &indexmap::IndexMap::new(),
-                )
-                .unwrap(),
-                var_index: crate::lang::cache::ast_cache::serialize_var_index(&hot_ast.var_index)
+                ast_program: crate::lang::cache::ast_cache::encode_program(&HotAst::new().program)
                     .unwrap(),
                 function_mapping: Vec::new(),
                 core_functions: Vec::new(),
@@ -1430,6 +1461,8 @@ mod tests {
                     .into_iter()
                     .collect(),
                 secret_keys: Vec::new(),
+                core_variables: Vec::new(),
+                run_timeouts: Vec::new(),
             };
             let bytes = postcard::to_allocvec(&payload).unwrap();
             let compressed = zstd::encode_all(bytes.as_slice(), 1).unwrap();
@@ -1581,20 +1614,11 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let ast_program = crate::lang::ast::Program {
-            namespaces: indexmap::IndexMap::new(),
-            current_namespace: crate::lang::ast::NsPath::new(),
-        };
-        let hot_ast = crate::lang::ast::HotAst::new();
         let key = "ctx-default-payload";
         let payload = CacheFilePayload {
             metadata: create_cache_metadata("test", Vec::new(), key.to_string()),
             program_data: BytecodeProgram::new().serialize().unwrap(),
-            ast_program_namespaces: crate::lang::cache::ast_cache::serialize_namespaces(
-                &ast_program.namespaces,
-            )
-            .unwrap(),
-            var_index: crate::lang::cache::ast_cache::serialize_var_index(&hot_ast.var_index)
+            ast_program: crate::lang::cache::ast_cache::encode_program(&HotAst::new().program)
                 .unwrap(),
             function_mapping: Vec::new(),
             core_functions: Vec::new(),
@@ -1603,6 +1627,8 @@ mod tests {
             skill_specs: Default::default(),
             ctx_defaults,
             secret_keys: Vec::new(),
+            core_variables: Vec::new(),
+            run_timeouts: Vec::new(),
         };
         let encoded = postcard::to_allocvec(&payload).expect("encode full payload");
         let compressed = zstd::encode_all(encoded.as_slice(), 1).expect("compress payload");
@@ -1621,6 +1647,100 @@ mod tests {
             restored.as_any().downcast_ref::<LambdaInfo>(),
             Some(&lambda)
         );
+    }
+
+    /// Running a function from a loaded entry must not decode the tree, and
+    /// what a run reads instead must match what the tree says.
+    #[test]
+    fn a_loaded_entry_leaves_the_syntax_tree_encoded_until_it_is_read() {
+        let source = r#"
+::test::saved ns
+
+LIMIT meta ["core"] 7
+double meta ["core"] fn (n: Int): Int { mul(n, 2) }
+slow meta {timeout: 30} fn (event: Map): Map { event }
+wrong meta {timeout: "soon"} fn (event: Map): Map { event }
+alias slow
+"#;
+        let program = crate::lang::parser::parse_hot(source).expect("parse");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = BytecodeCache::new(dir.path().to_path_buf());
+        let key = "lazy-syntax-tree-key";
+        let hot_ast = HotAst::from_program(program);
+        let built = Arc::new(CachedBytecode::new(
+            create_cache_metadata("saved", Vec::new(), key.to_string()),
+            CachedBytecodeArtifacts {
+                program: BytecodeProgram::new(),
+                function_mapping: Default::default(),
+                core_functions: Default::default(),
+                type_implementations: Default::default(),
+                hot_ast: hot_ast.clone(),
+                tool_specs: Default::default(),
+                skill_specs: Default::default(),
+            },
+        ));
+        cache.save_cached(key, Arc::clone(&built)).expect("save");
+        cache.clear_memory();
+        let loaded = cache.try_load(key).expect("load").expect("on disk");
+
+        let core = |cached: &CachedBytecode, name: &str| {
+            let info = cached.runtime_core_variables.get(name)?;
+            Some((
+                info.namespace_path.clone(),
+                info.variable_type.clone(),
+                match &info.value {
+                    crate::lang::ast::Value::Val(val, _) => Some(val.clone()),
+                    _ => None,
+                },
+            ))
+        };
+        for name in ["LIMIT", "double", "slow"] {
+            assert_eq!(core(&loaded, name), core(&built, name), "{name}");
+        }
+        assert_eq!(core(&loaded, "LIMIT").unwrap().2, Some(Val::Int(7)));
+        assert!(core(&loaded, "double").is_some());
+        assert!(core(&loaded, "slow").is_none());
+
+        for function in [
+            "::test::saved/slow",
+            "test::saved/slow",
+            "::test::saved/alias",
+        ] {
+            assert_eq!(loaded.run_timeout(function), Some(&Ok(30)), "{function}");
+        }
+        assert!(matches!(
+            loaded.run_timeout("::test::saved/wrong"),
+            Some(Err(_))
+        ));
+        assert_eq!(loaded.run_timeout("::test::saved/double"), None);
+        assert_eq!(loaded.run_timeout("slow"), None);
+
+        assert!(!loaded.ast_program.is_ready() && !loaded.tool_specs.is_ready());
+        // Saving it again must not need the tree or the schemas either.
+        let encoded = encode_cached_bytecode(&loaded).expect("encode");
+        assert!(!loaded.ast_program.is_ready() && !loaded.tool_specs.is_ready());
+        assert_eq!(encoded, encode_cached_bytecode(&built).expect("encode"));
+
+        assert_eq!(loaded.ast_program.namespaces, hot_ast.program.namespaces);
+        assert!(loaded.hot_ast.program.is_ready());
+        cache.clear_memory();
+    }
+
+    #[test]
+    fn a_damaged_syntax_tree_is_found_when_the_entry_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = BytecodeCache::new(dir.path().to_path_buf());
+        let path = write_test_payload(&cache, "damaged", "damaged");
+        assert!(cache.try_load("damaged").expect("intact").is_some());
+        cache.clear_memory();
+
+        // The last bytes are the checksum of everything before them.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(cache.try_load("damaged").is_err());
+        assert!(!path.exists(), "a damaged entry must be removed");
     }
 
     #[test]
@@ -1751,7 +1871,7 @@ mod tests {
         let bytes = program.serialize().expect("program must serialize");
         let hash = crate::hasher::HotHasher::hash_content(&bytes);
 
-        let expected = "f626fb89107d581dd8acb7c3c27e990ec59ceca38c5dd15e71efb68b51c1a4ea";
+        let expected = "2112f2340bdb7beee94f23a6a893c2d8251050d92c094fc5a6f5e7fbee3852d2";
         assert_eq!(
             hash, expected,
             "postcard bytecode wire layout changed (got hash {hash}). If \
@@ -1804,7 +1924,6 @@ mod tests {
                 &artifacts.core_functions,
                 &artifacts.type_implementations,
                 &artifacts.hot_ast.program,
-                &artifacts.hot_ast,
                 &Default::default(),
                 &Default::default(),
             )
@@ -1880,8 +1999,6 @@ mod tests {
             ]),
         };
 
-        let hot_ast = crate::lang::ast::HotAst::new();
-
         // Save to cache
         let tool_specs = crate::lang::hot::internal_mcp::ToolSchemaRegistry::default();
         let skill_specs = crate::lang::hot::internal_skill::SkillSpecRegistry::default();
@@ -1894,7 +2011,6 @@ mod tests {
                 &core_functions,
                 &type_implementations,
                 &ast_program,
-                &hot_ast,
                 &tool_specs,
                 &skill_specs,
             )
@@ -1955,7 +2071,7 @@ mod tests {
             },
         ));
         assert!(
-            Arc::ptr_eq(&cached.ast_program, &cached.hot_ast.program),
+            cached.ast_program.ptr_eq(&cached.hot_ast.program),
             "ast_program and hot_ast.program must share one Arc"
         );
 
@@ -1977,10 +2093,7 @@ mod tests {
             .try_load(key)
             .expect("disk hit")
             .expect("entry present on disk");
-        assert!(Arc::ptr_eq(
-            &disk_hit.ast_program,
-            &disk_hit.hot_ast.program
-        ));
+        assert!(disk_hit.ast_program.ptr_eq(&disk_hit.hot_ast.program));
         cache.clear_memory();
     }
 
@@ -2015,10 +2128,6 @@ mod tests {
                         namespaces: indexmap::IndexMap::new(),
                         current_namespace: crate::lang::ast::NsPath::new(),
                     },
-                    &crate::lang::ast::HotAst::from_program(crate::lang::ast::Program {
-                        namespaces: indexmap::IndexMap::new(),
-                        current_namespace: crate::lang::ast::NsPath::new(),
-                    }),
                     &Default::default(),
                     &Default::default(),
                 )
@@ -2150,7 +2259,6 @@ mod tests {
                     &indexmap::IndexMap::new(),
                     &indexmap::IndexMap::new(),
                     &empty_program(),
-                    &crate::lang::ast::HotAst::from_program(empty_program()),
                     &Default::default(),
                     &Default::default(),
                 )
@@ -2195,7 +2303,6 @@ mod tests {
                 &indexmap::IndexMap::new(),
                 &indexmap::IndexMap::new(),
                 &empty_program(),
-                &crate::lang::ast::HotAst::from_program(empty_program()),
                 &Default::default(),
                 &Default::default(),
             )

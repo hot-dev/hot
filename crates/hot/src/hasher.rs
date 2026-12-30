@@ -34,7 +34,7 @@ impl CacheType {
     /// These are separate because the formats evolve independently
     pub fn format_version(&self) -> u32 {
         match self {
-            CacheType::Bytecode => 32, // Bumped for spreads merged after the entries that replace parts of them
+            CacheType::Bytecode => 33, // Bumped for sections that decode on their own
             CacheType::Ast => 8, // Bumped for unsigned zero literals and calls of a call's result
             CacheType::SqliteTemplate => 1,
         }

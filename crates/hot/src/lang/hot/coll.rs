@@ -506,11 +506,11 @@ impl EntryArgs {
     /// What `function` takes. A function that takes one argument as well as
     /// two gets the pair. `entry` is any entry of the Map.
     fn of(
-        vm: &crate::lang::runtime::vm::VirtualMachine,
+        vm: &mut crate::lang::runtime::vm::VirtualMachine,
         function: &PreparedFunction<'_>,
         entry: (&Val, &Val),
     ) -> Self {
-        let named = |name: &str| {
+        let mut named = |name: &str| {
             let pair = [Val::vec_empty()];
             let both = [entry.0.clone(), entry.1.clone()];
             if !vm.takes_args(name, &pair) && vm.takes_args(name, &both) {

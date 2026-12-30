@@ -270,7 +270,25 @@ impl Default for JitConfig {
     }
 }
 
+/// Instructions a function can hold and still compile at `jit.threshold`.
+const INSTRUCTIONS_PER_THRESHOLD: usize = 128;
+
 impl JitConfig {
+    /// How many calls a function of this many instructions takes to compile.
+    ///
+    /// What compiling costs grows with the function; what a call gains doesn't:
+    /// a call of a `match` with a hundred arms runs one of them. Compiled at a
+    /// fixed count, such a function cost ten milliseconds that the program's
+    /// remaining calls never earned back. A threshold of 1 asks for compiled
+    /// code from the first call, whatever the size.
+    fn calls_before_compiling(&self, instructions: usize) -> u32 {
+        if self.threshold == 1 {
+            return 1;
+        }
+        let times = (instructions / INSTRUCTIONS_PER_THRESHOLD).max(1);
+        self.threshold.saturating_mul(times as u32)
+    }
+
     pub fn from_conf(conf: &Val) -> Self {
         let mut cfg = Self::default();
 
@@ -534,6 +552,8 @@ pub struct JitFunctionProfile {
     /// Calls with `stable_signature` not yet added to its count in
     /// `observed_signatures` (see [`Self::record_call`]).
     stable_hits: u32,
+    /// The call it compiles at (see [`JitConfig::calls_before_compiling`]).
+    compile_at: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -550,7 +570,7 @@ pub struct LambdaJitKey {
 fn lambda_structural_hash(lambda: &LambdaInfo) -> u64 {
     // Hashing the full instruction list on every lambda call is O(body);
     // the structural fields are immutable, so compute once and cache.
-    lambda.structural_hash_cache.get_or_compute(|| {
+    lambda.structural_hash(|| {
         let mut hasher = DefaultHasher::new();
         lambda.parameters.hash(&mut hasher);
         lambda.instructions.hash(&mut hasher);
@@ -756,7 +776,7 @@ impl JitHelperRefs {
     /// The helpers that never look up a name in the calling frame or run
     /// Hot code that could. A call to a top-level function runs in its own
     /// frame.
-    fn scope_free(&self) -> [FuncRef; 51] {
+    fn scope_free(&self) -> [FuncRef; 52] {
         [
             self.poll_cancel,
             self.call_vm,
@@ -765,6 +785,7 @@ impl JitHelperRefs {
             self.template_interpolate,
             self.dot_access,
             self.dot_access_or_default,
+            self.dynamic_dot_access,
             self.copy_dec,
             self.add_numeric,
             self.sub_numeric,
@@ -1027,8 +1048,27 @@ impl JitCompiledFunction {
 
     /// Whether the code gives up its parameter at `position` at the
     /// parameter's last read, so the VM's frame for the call need not hold it.
-    pub fn takes_param(&self, position: usize) -> bool {
+    fn takes_param(&self, position: usize) -> bool {
         position < 64 && self.taken_params & (1 << position) != 0
+    }
+
+    /// What the VM's frame for a call holds of its parameters, which follow
+    /// `captures` captured values in `args`. One the code gives up at its
+    /// last read stays out: nothing that looks names up reads it (see
+    /// `moves::taken_parameters`), and the frame would hold the value the
+    /// code means to write in place.
+    pub fn frame_args(&self, args: &[Val], captures: usize) -> Vec<Val> {
+        args.iter()
+            .enumerate()
+            .skip(captures)
+            .map(|(position, value)| {
+                if self.takes_param(position) {
+                    Val::Null
+                } else {
+                    value.clone()
+                }
+            })
+            .collect()
     }
 
     /// Whether the thread has the stack to start the code (see `try_call`).
@@ -1224,6 +1264,7 @@ impl Default for JitFunctionProfile {
             do_not_jit: false,
             failed_signatures: AHashSet::new(),
             stable_hits: 0,
+            compile_at: 0,
         }
     }
 }
@@ -1463,6 +1504,11 @@ impl JitRuntimeState {
         }
     }
 
+    /// The program has this many functions from now on.
+    pub(crate) fn cover_functions(&mut self, function_count: usize) {
+        self.function_count = function_count;
+    }
+
     /// How many functions and lambdas this VM runs on code another VM
     /// compiled.
     pub fn shared_taken(&self) -> usize {
@@ -1657,7 +1703,8 @@ impl JitRuntimeState {
         }
     }
 
-    pub fn record_call(&mut self, function_id: u32, args: &[Val]) {
+    /// Count a call of a function that holds this many `instructions`.
+    pub fn record_call(&mut self, function_id: u32, instructions: usize, args: &[Val]) {
         if (function_id as usize) >= self.function_count {
             return;
         }
@@ -1672,9 +1719,12 @@ impl JitRuntimeState {
             return;
         }
         let profile = self.function_profiles.entry(function_id).or_default();
+        if profile.compile_at == 0 {
+            profile.compile_at = self.config.calls_before_compiling(instructions);
+        }
         if profile.do_not_jit
             || profile.observed_signatures.len() >= MAX_OBSERVED_SIGNATURES
-            || profile.call_count > self.config.threshold.saturating_mul(8)
+            || profile.call_count > profile.compile_at.saturating_mul(8)
         {
             return;
         }
@@ -1773,7 +1823,7 @@ impl JitRuntimeState {
             return false;
         }
 
-        if profile.call_count < self.config.threshold {
+        if profile.call_count < profile.compile_at {
             return false;
         }
         let current_sig = TypeSig::from_args(args);
@@ -10482,24 +10532,33 @@ impl<'a> EmitCtx<'a> {
                         raw = clone_owned_raw(builder, &self.helper_refs, raw);
                     }
                 }
-                match self.locals.get(&name).copied() {
+                let rebound = self
+                    .locals
+                    .get(&name)
+                    .copied()
+                    .filter(|&(var, _)| !self.binding_from_enclosing_scope(&name, var));
+                if let Some((var, RawKind::OwnedVal)) = rebound {
+                    drop_owned_var(builder, &self.helper_refs, var);
+                }
+                match rebound {
                     // Rebinding a name of this scope replaces its value.
-                    Some((var, existing_kind))
-                        if !self.binding_from_enclosing_scope(&name, var) =>
-                    {
-                        if existing_kind != kind {
-                            return Err(kind_bailout(format!("local '{name}' changes type")));
-                        }
-                        if existing_kind == RawKind::OwnedVal {
-                            drop_owned_var(builder, &self.helper_refs, var);
-                        }
+                    Some((var, existing_kind)) if existing_kind == kind => {
                         var.set(builder, raw);
                     }
                     // A new name, or one an enclosing scope binds: a binding
                     // in a branch, an arm or a block gets a variable of its
                     // own, as the interpreter binds it in the inner scope,
-                    // so the outer value is back once the scope ends.
+                    // so the outer value is back once the scope ends. So does
+                    // a value of another kind, such as a call's owned result
+                    // bound over an Int: only reads after this one see it, and
+                    // they run after it.
                     _ => {
+                        // Null, since a self tail call releases a parameter's
+                        // own variable whatever its name is bound to.
+                        if let Some((var, RawKind::OwnedVal)) = rebound {
+                            let null = builder.ins().iconst(types::I64, 0);
+                            var.set(builder, null);
+                        }
                         let var = self.frame.place(builder);
                         var.set(builder, raw);
                         if kind == RawKind::OwnedVal {
@@ -15693,6 +15752,26 @@ mod tests {
     }
 
     #[test]
+    fn a_large_function_takes_more_calls_to_compile() {
+        let config = JitConfig::default();
+        assert_eq!(config.calls_before_compiling(10), 100);
+        assert_eq!(config.calls_before_compiling(128), 100);
+        assert_eq!(config.calls_before_compiling(1280), 1000);
+        let at_once = JitConfig {
+            threshold: 1,
+            ..JitConfig::default()
+        };
+        assert_eq!(at_once.calls_before_compiling(1280), 1);
+
+        let mut jit = JitRuntimeState::new(1, &Val::map_empty());
+        let args = [Val::Int(1)];
+        for call in 1..=300 {
+            jit.record_call(0, 384, &args);
+            assert_eq!(jit.should_compile_now(0, &args), call >= 300, "{call}");
+        }
+    }
+
+    #[test]
     fn jit_config_respects_threshold_from_conf() {
         let conf = val!({"jit": {"mode": "enabled", "threshold": 50}});
         let cfg = JitConfig::from_conf(&conf);
@@ -16003,7 +16082,7 @@ mod tests {
         let conf = val!({"jit": {"mode": "enabled", "threshold": 1}});
         let mut jit = JitRuntimeState::new(program.functions.len(), &conf);
         let args = [val!(10)];
-        jit.record_call(0, &args);
+        jit.record_call(0, 1, &args);
         assert!(jit.should_compile_now(0, &args));
         jit.compile_function(
             &program,
