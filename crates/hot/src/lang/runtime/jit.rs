@@ -270,7 +270,9 @@ impl Default for JitConfig {
     }
 }
 
-/// Instructions a function can hold and still compile at `jit.threshold`.
+/// The size a function's calls before compiling go up by: one
+/// `jit.threshold` for each time a function has this many instructions, and
+/// one for a smaller function.
 const INSTRUCTIONS_PER_THRESHOLD: usize = 128;
 
 impl JitConfig {

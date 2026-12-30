@@ -467,7 +467,7 @@ pub(crate) fn encode_cached_bytecode(cached_bytecode: &CachedBytecode) -> Result
 /// Compress with zstd (level 1: the payload is already compact binary, favor
 /// speed). The checksum makes a load notice damage to the whole entry, the
 /// parts that it leaves encoded included.
-fn compress_payload(encoded: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn compress_payload(encoded: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1)?;
     encoder.include_checksum(true)?;
     std::io::Write::write_all(&mut encoder, encoded)?;

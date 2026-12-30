@@ -24,6 +24,13 @@ impl VirtualMachine {
         self.program.left_out.contains(reach::last_segment(name))
     }
 
+    /// Whether what the program was compiled without can still be compiled.
+    /// It can't without a syntax tree, or once that has failed: a function
+    /// that was left out is then one that isn't found.
+    pub(super) fn can_run_whole_program(&self) -> bool {
+        self.hot_ast.is_some() && !self.program.whole.has_failed()
+    }
+
     /// Make sure this VM's program has what a closure it is about to run was
     /// compiled with: another VM of the run may have made the closure, with
     /// all of hot-std.

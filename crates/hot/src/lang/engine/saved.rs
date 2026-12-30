@@ -6,8 +6,8 @@ use super::ExtractedHandlers;
 use super::discover::{DiscoveredUnit, SourceText, SourceTexts};
 use crate::hasher::{CacheKeyBuilder, CacheType};
 use crate::lang::cache::bytecode_cache::{
-    CachedBytecode, CachedBytecodeArtifacts, create_cache_metadata, decode_saved_program,
-    encode_cached_bytecode,
+    CachedBytecode, CachedBytecodeArtifacts, compress_payload, create_cache_metadata,
+    decode_saved_program, encode_cached_bytecode,
 };
 use crate::lang::cache::latest::{Latest, LatestFile};
 use ahash::AHashMap;
@@ -86,6 +86,7 @@ impl SavedRun {
         let project_name = project_name.unwrap_or_default();
         let mut key = sources_key(units, texts)?;
         key = with_part(key, project_name);
+        // As it was given: errors and `::meta/source` say it.
         key = with_part(key, target);
         key = with_part(key, &texts.get(target)?.as_ref().ok()?.hash);
         key = with_part(key, &min_schedule_interval_secs.to_string());
@@ -95,7 +96,7 @@ impl SavedRun {
             key = with_part(key, name);
         }
         Some(Self {
-            file: LatestFile::new(dir, &[project_name, &place.to_string_lossy()]),
+            file: LatestFile::new(dir, &[project_name, &place.to_string_lossy(), target]),
             key: key.finalize(),
             repeated: false,
             needs_all: false,
@@ -204,6 +205,7 @@ impl SavedExtraction {
         // Meta can hold any value. What doesn't come back as it was is read
         // from the sources each time instead.
         if let Ok(bytes) = postcard::to_allocvec(extracted)
+            && let Ok(bytes) = compress_payload(&bytes)
             && decode_extraction(&bytes).as_ref() == Some(extracted)
         {
             self.file.save(&self.key, &bytes);
@@ -212,5 +214,5 @@ impl SavedExtraction {
 }
 
 fn decode_extraction(bytes: &[u8]) -> Option<ExtractedHandlers> {
-    postcard::from_bytes(bytes).ok()
+    postcard::from_bytes(&zstd::decode_all(bytes).ok()?).ok()
 }

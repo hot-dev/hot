@@ -8298,12 +8298,15 @@ impl VirtualMachine {
                 return Ok(val.clone());
             }
 
-            // 2) Fall back to Hot AST, if available
+            // 2) Fall back to Hot AST, if available. A function is looked up
+            // below: its definition is no value.
             if let Some(hot_ast) = &self.hot_ast {
                 let ns_path = crate::lang::ast::NsPath::from_string(&full_namespace);
                 if let Some(namespace) = hot_ast.program.namespaces.get(&ns_path) {
                     for (var, value) in namespace.scope.vars.iter() {
-                        if var.sym.name() == var_name {
+                        if var.sym.name() == var_name
+                            && !matches!(value, crate::lang::ast::Value::Fn(_))
+                        {
                             let qualified = format!("{}/{}", full_namespace, var_name);
                             if let Some(start) = self
                                 .ast_initializers_in_progress
@@ -9772,7 +9775,8 @@ impl VirtualMachine {
                     .iter()
                     .rev()
                     .map(|scope| {
-                        format!("Scope: {:?}", scope.variables.keys().collect::<Vec<_>>())
+                        let mut scope = scope.clone();
+                        format!("Scope: {:?}", scope.variables_mut().keys())
                     })
                     .collect::<Vec<_>>()
             );
@@ -10855,7 +10859,7 @@ impl VirtualMachine {
     /// This implements Hot's function overload resolution algorithm
     fn find_best_function_overload(&self, function_name: &str, args: &[Val]) -> Option<FunctionId> {
         debug_assert!(
-            !self.is_left_out(function_name),
+            !self.is_left_out(function_name) || !self.can_run_whole_program(),
             "{function_name} is looked up without `ready_to_look_up`"
         );
         let arity = args.len();
@@ -13026,6 +13030,7 @@ impl VirtualMachine {
         {
             return Ok(args);
         }
+        self.ready_to_look_up(name);
         let target = self
             .find_best_function_overload(name, &args)
             .map_or(CallTarget::Native(name), CallTarget::Function);

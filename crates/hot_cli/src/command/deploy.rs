@@ -174,19 +174,25 @@ async fn handle_auto_deploy(
     Ok(())
 }
 
-// Helper function to create or update live build for development commands
+/// Create or update the live build of a development command.
+///
+/// `database` is what the command has open; without one it is opened here.
 pub(crate) async fn setup_live_build_for_dev(
     conf: &Val,
     global_options: &GlobalOptions,
     src_paths: &[String],
     test_paths: &[String],
+    database: Option<&crate::profile::CliDatabase>,
 ) -> Result<(), String> {
-    setup_live_build_for_dev_with_color(
+    setup_live_build_for_dev_with_validation(
         conf,
         global_options,
         src_paths,
         test_paths,
+        build_secret_scan_opts(conf, false),
+        DevLiveBuildValidation::Structural,
         super::should_use_color(),
+        database,
     )
     .await
 }

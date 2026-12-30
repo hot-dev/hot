@@ -4415,6 +4415,46 @@ results [
     }
 
     #[test]
+    fn a_function_that_was_left_out_is_the_value_it_is_in_the_whole_program() {
+        let conf = crate::val::Val::map_empty();
+        let units = discover_compilation_units(Some(&conf), None, &[], &[]).unwrap();
+        let vm = |leave_out: bool, with_syntax_tree: bool| {
+            let code = Some("made null\n");
+            let texts = SourceTexts::default();
+            let id = Some(uuid::Uuid::nil());
+            let CompiledUnits {
+                program, compiler, ..
+            } = Engine::compile_units(&units, &texts, None, code, id, leave_out, false).unwrap();
+            assert_eq!(compiler.get_program().left_out.is_empty(), !leave_out);
+            let parts = compiler.into_runtime_parts();
+            let hot_ast = crate::lang::ast::HotAst::from_program(program);
+            crate::lang::runtime::vm::VirtualMachine::new(
+                parts.program,
+                with_syntax_tree.then(|| Arc::new(hot_ast)),
+                parts.function_mapping,
+                parts.core_functions,
+                parts.type_implementations,
+                parts.core_variables,
+                None,
+            )
+        };
+        let name = "::hot::str/uppercase";
+        let args = [crate::val::Val::from("a")];
+        let mut whole = vm(false, true);
+        let expected = whole.unified_variable_lookup(name).unwrap().to_string();
+        assert!(expected.contains("uppercase"), "{expected}");
+        let mut without = vm(true, true);
+        let found = without.unified_variable_lookup(name).unwrap();
+        assert_eq!(found.to_string(), expected);
+        assert!(without.takes_args(name, &args));
+
+        // Nothing to compile it from: it isn't found.
+        let mut alone = vm(true, false);
+        assert!(!alone.takes_args(name, &args));
+        assert!(alone.unified_variable_lookup(name).is_err());
+    }
+
+    #[test]
     fn what_was_left_out_does_not_change_an_error() {
         let conf = crate::val::Val::map_empty();
         let dir = tempfile::tempdir().unwrap();
@@ -4516,6 +4556,13 @@ results [
             }
             let files: Vec<_> = std::fs::read_dir(saved.path()).unwrap().collect();
             assert_eq!(files.len(), 1, "one file, whatever changed");
+            // One bit of a saved name is wrong: the files are read again.
+            let file = files[0].as_ref().unwrap().path();
+            let mut damaged = std::fs::read(&file).unwrap();
+            let middle = damaged.len() / 2;
+            damaged[middle] ^= 1;
+            std::fs::write(&file, damaged).unwrap();
+            assert!(from_caches().unwrap() == expected);
             assert!(before.replace(expected.clone()) != Some(expected));
         }
 

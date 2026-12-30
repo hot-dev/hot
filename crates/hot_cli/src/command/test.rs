@@ -68,7 +68,7 @@ pub(crate) async fn run_test(
     if !hot::db::get_db_uri_from_conf(conf).is_empty() {
         // A fresh checkout's local SQLite database is created on first use.
         crate::command::init::prepare_local_database(conf, providers).await?;
-        setup_live_build_for_dev(conf, global_options, &src_paths, &test_paths).await?;
+        setup_live_build_for_dev(conf, global_options, &src_paths, &test_paths, None).await?;
     }
 
     // Use the enhanced pipeline with dependency loading and context storage
@@ -322,7 +322,7 @@ async fn run_integration_test(
 
     // 4. Setup live build (needed for task worker to compile and execute code)
     info!("hot.test: Setting up live build...");
-    setup_live_build_for_dev(&merged_conf, global_options, src_paths, test_paths).await?;
+    setup_live_build_for_dev(&merged_conf, global_options, src_paths, test_paths, None).await?;
     let integration_execution = prepare_integration_execution(&merged_conf, project_name).await?;
 
     // 5. Generate a unique queue name per test run to avoid stale shared-memory data

@@ -62,6 +62,11 @@ impl CacheKeyBuilder {
         hasher.update(crate::build_info::BUILD_FINGERPRINT.as_bytes());
         // Include cache-type-specific format version
         hasher.update(&cache_type.format_version().to_le_bytes());
+        // A compiled program is saved with its syntax tree, which is decoded
+        // only when something reads it.
+        if matches!(cache_type, CacheType::Bytecode) {
+            hasher.update(&CacheType::Ast.format_version().to_le_bytes());
+        }
         Self { hasher }
     }
 

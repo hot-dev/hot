@@ -203,6 +203,24 @@ fn a_program_that_needs_what_it_left_out_is_saved_with_it() {
 }
 
 #[test]
+fn what_a_native_calls_is_not_left_out() {
+    // `update` stands for a call of `assoc`, and `in` calls `in-results`
+    // where it meets a Result. Neither program names what is called.
+    for (source, expected) in [
+        (
+            "println(update({a: 1}, \"a\", (v) { ok(add(v, 1)) }))\n",
+            "{a: 2}",
+        ),
+        ("println(in(1, [ok(1), 2]))\n", "true"),
+    ] {
+        let folder = Folder::new(&[("native.hot", &format!("::native ns\n\n{source}"))]);
+        let first = folder.run(&["native.hot"]);
+        assert!(first.succeeded && !first.completed, "{first:?}");
+        assert_eq!(first.first_line(), expected, "{first:?}");
+    }
+}
+
+#[test]
 fn a_program_that_fails_as_it_runs_fails_the_same_when_saved() {
     let source = "::failing ns\n\n\
          check fn (n: Int): Int { if(gt(n, 1), fail(\"too many\", {n: n}), n) }\n\
@@ -249,7 +267,10 @@ fn each_script_of_a_folder_runs_its_own_program() {
     let two = folder.run_until_saved(&["two.hot"]);
     assert_eq!((one.first_line(), two.first_line()), ("\"one\"", "\"two\""));
     assert_eq!(folder.run(&["one.hot"]), one);
-    assert_eq!(folder.run(&["./one.hot"]).stdout, one.stdout);
+    // A script's name is in its errors, so each way to write it has its own.
+    assert_eq!(folder.run_until_saved(&["./one.hot"]), one);
+    assert_eq!(folder.run(&["one.hot"]), one);
+    assert_eq!(folder.run(&["./one.hot"]), one);
 }
 
 #[test]

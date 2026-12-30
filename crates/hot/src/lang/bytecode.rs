@@ -2263,6 +2263,10 @@ impl WholeSlot {
         matches!(self.0.get(), Some(Some(_)))
     }
 
+    pub(crate) fn has_failed(&self) -> bool {
+        matches!(self.0.get(), Some(None))
+    }
+
     pub(crate) fn get_or_init(
         &self,
         init: impl FnOnce() -> Option<std::sync::Arc<crate::lang::compiler::reach::WholeProgram>>,

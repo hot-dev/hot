@@ -12,7 +12,8 @@
 
 use super::core_registry::CoreVariableRegistry;
 use crate::lang::ast::{
-    AstNode, DeepPath, FnDef, HotAst, NsPath, Program, Ref, Refinement, SharedProgram, Value, Var,
+    AstNode, DeepPath, FnCall, FnDef, HotAst, NsPath, Program, Ref, Refinement, SharedProgram,
+    Value, Var,
 };
 use crate::lang::bytecode::{BytecodeProgram, FunctionId};
 use crate::val::Val;
@@ -22,6 +23,10 @@ use std::sync::Arc;
 
 /// Functions compiled code or the engine calls that no program has to name.
 const CALLED_UNNAMED: &[&str] = &["get", "not", "is-truthy", "eq", "Str", "to-str", "concat"];
+
+/// Natives that call a hot-std function which the one they stand for doesn't
+/// name, by the last segments of both.
+const CALLED_BY_NATIVES: &[(&str, &str)] = &[("update", "assoc"), ("in", "in-results")];
 
 /// The last segment of a function's name, without its namespace, the variant
 /// of an enum or an arity: what names are compared by.
@@ -72,6 +77,11 @@ pub(crate) fn leave_out_unnamed(program: &mut Program, library: &AHashSet<NsPath
         }
     }
     while let Some(name) = names.0.pop() {
+        for &(native, called) in CALLED_BY_NATIVES {
+            if native == name && left.contains_key(called) {
+                names.name(called);
+            }
+        }
         for (namespace, index) in left.remove(name).unwrap_or_default() {
             let vars = &program.namespaces[namespace].scope.vars;
             if let Some((var, value)) = vars.get_index(index) {
@@ -168,6 +178,10 @@ impl<'a> Names<'a> {
             Val::Box(boxed) => {
                 if let Some(node) = boxed.as_any().downcast_ref::<AstNode>() {
                     self.value(&node.0);
+                } else if let Some(call) = boxed.as_any().downcast_ref::<FnCall>() {
+                    self.path(&call.result_path);
+                    self.value(&call.function);
+                    call.args.iter().for_each(|arg| self.value(&arg.value));
                 }
             }
             _ => {}
@@ -204,7 +218,10 @@ impl<'a> Names<'a> {
                 self.refinement(&definition.refinement);
             }
             Value::MapWithSpread { base_entries, .. } => {
-                base_entries.values().for_each(|item| self.val(item));
+                base_entries.iter().for_each(|(key, item)| {
+                    self.val(key);
+                    self.val(item);
+                });
             }
             _ => {}
         }
