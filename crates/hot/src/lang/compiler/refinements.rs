@@ -44,6 +44,7 @@ pub fn lower_predicates(program: &mut Program, errors: &mut Vec<CompilerError>) 
                         body: *lambda.body,
                         return_type: None,
                         precondition: None,
+                        src: None,
                     }]);
                 }
                 _ => errors.push(CompilerError::Constraint {

@@ -180,9 +180,9 @@ y p.y  // 20
 Custom constructors can have multiple arities:
 
 ```hot
-Email type fn
-(value: Str): Email { Email({value,}) },
-(local: Str, domain: Str): Email { Email({value: `${local}@${domain}`}) }
+Email type
+fn (value: Str): Email { Email({value,}) }
+fn (local: Str, domain: Str): Email { Email({value: `${local}@${domain}`}) }
 ```
 
 Write `{value,}` with a trailing comma for a one-field map. `{value}` is a
@@ -534,9 +534,9 @@ A parameter type can name one variant, in full if it's from another namespace. A
 Circle type { radius: Dec }
 Shape enum { Circle(Circle), Dot }
 
-area fn
-(s: Shape.Circle): Dec { mul(s.radius, s.radius) },
-(s: Shape): Dec { 0.0 }
+area
+fn (s: Shape.Circle): Dec { mul(s.radius, s.radius) }
+fn (s: Shape): Dec { 0.0 }
 
 radius fn (s: ::geo/Shape.Circle): Dec { s.radius }
 ```
@@ -793,9 +793,9 @@ Callers must still pass a value or `null`. Use function overloading when you
 want a shorter call form:
 
 ```hot
-greet fn
-(name: Str): Str { greet(name, null) },
-(name: Str, title: Str?): Str {
+greet
+fn (name: Str): Str { greet(name, null) }
+fn (name: Str, title: Str?): Str {
     if(is-null(title), `Hello ${name}`, `Hello ${title} ${name}`)
 }
 ```

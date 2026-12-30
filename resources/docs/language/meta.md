@@ -38,7 +38,7 @@ one wins where both set a key:
 {{snippet:meta#meta-placement}}
 
 `::hot::meta/get(total-of)` returns both `doc` and `tool`. Inside a function
-body, a `meta` on a line of its own is a local named `meta`.
+body, a `meta` on the line after a binding is a local named `meta`.
 
 ### Names in Metadata
 

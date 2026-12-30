@@ -1347,6 +1347,10 @@ pub struct FnDef {
     /// Its candidate is a record of the bound arguments, keyed by parameter.
     #[serde(default)]
     pub precondition: Option<Refinement>,
+    /// Where a version starts that follows another one or a type, for a
+    /// warning about it. The first `fn` of a function is where its name is.
+    #[serde(default)]
+    pub src: Option<Box<Source>>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

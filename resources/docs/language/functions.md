@@ -184,7 +184,7 @@ Versions can also share one `fn`, with commas between them. Both forms define th
 
 Each version can name its own flow, as in `fn cond (n: Int) { … }`, and have its own `where`. Metadata belongs to the name, [wherever it is written](/docs/language/meta#placement). Every `fn` up to the next name adds a version, so a function whose own name is missing becomes a version of the one above it. `hot check` warns with `duplicate-overload` when two versions take the same parameter types, since only the last is called, and with `unnamed-function` when a `fn` has no name above it at all.
 
-Inside a function body, a `fn` without a name is a value, such as the function that the body returns. Versions of a function declared there are separated by commas.
+Inside a function body, a `fn` without a name is a value, such as the function that the body returns. Right after a local `type`, it is that type's constructor. Versions of a function or constructor declared there are separated by commas.
 
 Hot dispatches to the correct version based on arguments, whether the call names the function directly or through a namespace (`::time/PlainDate(s)`). A parameter's `Source -> Target` arrow applies the same way to either call.
 

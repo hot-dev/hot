@@ -438,6 +438,8 @@ pub struct CacheableFnDef {
     pub return_type: Option<String>,
     /// Mirrors `FnDef::precondition`.
     pub precondition: Option<crate::lang::ast::Refinement>,
+    /// Mirrors `FnDef::src`.
+    pub src: Option<Box<crate::lang::ast::Source>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +826,7 @@ impl From<&crate::lang::ast::FnDef> for CacheableFnDef {
             body: CacheableValue::from(&fd.body),
             return_type: fd.return_type.clone(),
             precondition: fd.precondition.clone(),
+            src: fd.src.clone(),
         }
     }
 }
@@ -1264,6 +1267,7 @@ impl TryFrom<CacheableFnDef> for crate::lang::ast::FnDef {
             body: Value::try_from(cfd.body)?,
             return_type: cfd.return_type,
             precondition: cfd.precondition,
+            src: cfd.src,
         })
     }
 }
@@ -1644,7 +1648,7 @@ pub struct CacheEntry {
 }
 
 /// Current cache format version
-pub const CACHE_VERSION: u32 = 11; // Bumped for unsigned zero literals and calls of a call's result
+pub const CACHE_VERSION: u32 = 12; // Bumped for where each version of a function starts
 
 /// Serialize namespaces to cacheable binary (postcard)
 pub fn serialize_namespaces(
@@ -1964,7 +1968,7 @@ named Greeting(text: greeting)
         let serialized = serialize_namespaces(&program.namespaces).unwrap();
         let hash = crate::hasher::HotHasher::hash_content(&serialized);
 
-        let expected = "864e4ef6dd6e174195145d94a5233b5b144fdde0356b5bf89a3382e9f0f27ee8";
+        let expected = "b23070e402716d697549f09fc51466589eff719837536f7e47bb951ef83cc0ae";
         assert_eq!(
             hash, expected,
             "postcard cache wire layout changed (got hash {hash}). If this is \

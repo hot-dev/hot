@@ -494,6 +494,7 @@ impl Parser {
             body,
             return_type: Some(target_type.to_string()),
             precondition: None,
+            src: None,
         }])
     }
 
@@ -1159,9 +1160,9 @@ impl Parser {
             // already enjoy on type/impl forms). Trailing entries merge
             // onto any leading meta with trailing keys winning, the
             // same semantics `merge_meta` has elsewhere.
-            let own_line = self.next_statement_token().1;
-            let may_trail = own_line || !self.local_binding;
-            while may_trail && let Some(val) = self.parse_next_meta()? {
+            while self.may_trail()
+                && let Some(val) = self.parse_next_meta()?
+            {
                 merge_meta(&mut var.meta, val);
             }
 
@@ -1250,15 +1251,26 @@ impl Parser {
         has_versions: bool,
     ) -> ParseResult<Vec<FnDef>> {
         let mut versions = Vec::new();
+        // In a body, a type still takes one `meta` from a later line.
+        let mut is_first = true;
         loop {
-            if let Some(val) = self.parse_next_meta()? {
+            if (is_first || self.may_trail())
+                && let Some(val) = self.parse_next_meta()?
+            {
                 merge_meta(meta, val);
+                is_first = false;
             } else if has_versions && let Some(more) = self.parse_next_fn()? {
                 versions.extend(more);
             } else {
                 return Ok(versions);
             }
         }
+    }
+
+    /// Whether a `meta` that comes next can belong to the definition before
+    /// it. In a body, one on a later line is a local named `meta`.
+    fn may_trail(&self) -> bool {
+        !self.local_binding || self.next_statement_token().1
     }
 
     /// The value of the `meta` that comes next, on this line or a later one.
@@ -1613,6 +1625,7 @@ impl Parser {
             body,
             return_type,
             precondition,
+            src: None,
         })
     }
 
@@ -2293,6 +2306,7 @@ impl Parser {
             body,
             return_type,
             precondition,
+            src: None,
         })
     }
 
@@ -2323,7 +2337,10 @@ impl Parser {
             if !another {
                 break;
             }
-            definitions.push(self.parse_single_function_definition()?);
+            let src = next.map(|token| Box::new(self.token_source(token)));
+            let mut definition = self.parse_single_function_definition()?;
+            definition.src = src;
+            definitions.push(definition);
         }
         Ok(definitions)
     }
@@ -2332,14 +2349,17 @@ impl Parser {
     /// one. Otherwise nothing is consumed.
     fn parse_next_fn(&mut self) -> ParseResult<Option<Vec<FnDef>>> {
         let ahead = self.newlines_ahead();
-        if !self
+        let Some(src) = self
             .peek_n(ahead)
-            .is_some_and(|token| matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn)))
-        {
+            .filter(|token| matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn)))
+            .map(|token| self.token_source(token))
+        else {
             return Ok(None);
-        }
+        };
         self.token_index += ahead + 1; // the newlines and `fn`
-        self.parse_function_definitions().map(Some)
+        let mut versions = self.parse_function_definitions()?;
+        versions[0].src = Some(Box::new(src));
+        Ok(Some(versions))
     }
 
     /// Parse a type definition.
@@ -2552,39 +2572,9 @@ impl Parser {
                         // Whole-record invariant: `} where lte(%.start, %.finish)`
                         let refinement = self.parse_declaration_where()?;
 
-                        // Skip newlines before checking for 'fn' keyword
-                        while let Some(token) = self.peek() {
-                            if matches!(token.token_type, TokenType::Newline) {
-                                self.next(); // consume newline
-                            } else {
-                                break;
-                            }
-                        }
+                        // A `fn` after the struct definition is a constructor.
+                        let constructor_functions = self.parse_next_fn()?;
 
-                        // Check if there's a 'fn' keyword after the struct definition for constructor functions
-                        if let Some(token) = self.peek()
-                            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn))
-                        {
-                            self.next(); // consume "fn"
-                            let constructors = self.parse_function_definitions()?;
-
-                            return Ok(TypeDef {
-                                name,
-                                fields: if fields.is_empty() {
-                                    None
-                                } else {
-                                    Some(fields)
-                                },
-                                type_alias: None,
-                                variants: None,
-                                constructor_functions: Some(constructors),
-                                implementations: None,
-                                is_open: false,
-                                refinement,
-                            });
-                        }
-
-                        // No constructor functions, just a struct type
                         Ok(TypeDef {
                             name,
                             fields: if fields.is_empty() {
@@ -2594,7 +2584,7 @@ impl Parser {
                             },
                             type_alias: None,
                             variants: None,
-                            constructor_functions: None,
+                            constructor_functions,
                             implementations: None,
                             is_open: false,
                             refinement,

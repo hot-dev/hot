@@ -857,6 +857,7 @@ fn repeated_fn_and_meta_stay_together() {
         // A blank line before a `meta` is the author's choice.
         "::t::f ns\n\nf\nmeta {\n    doc: \"d\"\n}\n\nmeta [\"test\"]\nfn (): Int { 0 }\n",
         "::t::f ns\n\nf\nmeta {\n    doc: \"d\"\n}\nmeta [\"test\"]\nfn (): Int { 0 }\n",
+        "::t::f ns\n\nf fn (): Int {\n    0\n}\nmeta \"test\"\n",
         // In a body, `meta` is a local's name.
         "::t::f ns\n\nf fn (a: Int): Int {\n    b if(a, {\n        a\n    }\n    )\n    meta {a: b}\n    meta.a\n}\n",
     ] {

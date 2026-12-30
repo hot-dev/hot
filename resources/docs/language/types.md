@@ -553,9 +553,9 @@ A parameter type can name one variant, in full if it's from another namespace. A
 Circle type { radius: Dec }
 Shape enum { Circle(Circle), Dot }
 
-area fn
-(s: Shape.Circle): Dec { mul(3.14159, mul(s.radius, s.radius)) },
-(s: Shape): Dec { 0.0 }
+area
+fn (s: Shape.Circle): Dec { mul(3.14159, mul(s.radius, s.radius)) }
+fn (s: Shape): Dec { 0.0 }
 
 radius fn (s: ::geo/Shape.Circle): Dec { s.radius }
 ```

@@ -2746,6 +2746,45 @@ mod integration_tests {
         assert!(warned(
             "T type { x: Int }\nfn (s: Str): T { T({x: 1}) }\nfn (t: Str): T { T({x: 2}) }"
         ));
+        // The last one is called for every argument, `lazy` or not.
+        assert!(warned(
+            "f fn (x: Int): Int { 1 }\nfn (lazy x: Int): Int { 2 }"
+        ));
+
+        // Each repeat is reported where it is, under the name in the source.
+        let reported = |source: &str| {
+            let warnings = compile_and_get_warnings(&format!("::twice ns\n\n{source}\n"));
+            let repeats = warnings.into_iter().filter_map(|warning| match warning {
+                CompilerError::Constraint {
+                    code: "duplicate-overload",
+                    message,
+                    location: Some(location),
+                    ..
+                } => Some((message, location.line)),
+                _ => None,
+            });
+            repeats.collect::<Vec<_>>()
+        };
+        let already = |name: &str, types: &str| {
+            format!(
+                "`{name}` already has an overload that takes ({types}), and only the last one is called"
+            )
+        };
+        assert_eq!(
+            reported("f\nfn (x: Int): Int { 1 }\nfn (y: Int): Int { 2 }\nfn (z: Int): Int { 3 }"),
+            [(already("f", "Int"), 5), (already("f", "Int"), 6)]
+        );
+        assert_eq!(
+            reported("f fn\n(): Int { 1 },\n(): Int { 2 }"),
+            [(already("f", ""), 5)]
+        );
+        assert_eq!(
+            reported(
+                "P type { x: Int }\nP -> Str\nfn (p: P): Str { \"a\" }\nfn (p: P): Str { \"b\" }"
+            ),
+            [(already("P -> Str", "P"), 6)]
+        );
+
         for apart in [
             "f fn (x: Int): Int { x }\nfn (x: Str): Str { x }\nfn (x: Int, y: Int): Int { y }",
             "f fn (x: Int): Int { x }\nfn (...x: Int): Vec { x }",

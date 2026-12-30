@@ -147,8 +147,9 @@ missing its own name joins the one above it. `hot check` reports
 `duplicate-overload` when two versions take the same parameter types, and
 `unnamed-function` when a `fn` has no name above it.
 
-Inside a function body, a `fn` without a name is a value the body can return.
-There, separate the versions of a function with commas.
+Inside a function body, a `fn` without a name is a value the body can return,
+or the constructor of a `type` right before it. There, separate versions with
+commas.
 
 Variadic parameters use `...` and must come last:
 
@@ -250,9 +251,9 @@ also close the list on one line. A lambda's `{` must stay on the line of its
 ```hot
 // Hot does not use `=` default parameter syntax.
 // Define multiple arities instead.
-greet fn
-(name: Str): Str { greet(name, "Hello") },
-(name: Str, greeting: Str): Str {
+greet
+fn (name: Str): Str { greet(name, "Hello") }
+fn (name: Str, greeting: Str): Str {
     `${greeting}, ${name}!`
 }
 ```

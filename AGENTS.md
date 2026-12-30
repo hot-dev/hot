@@ -1,4 +1,4 @@
-<!-- HOT_LANGUAGE_SECTION_START --> hash:f5853757ac82
+<!-- HOT_LANGUAGE_SECTION_START --> hash:e4883b544d27
 # AGENTS.md - Hot Language Project Guidelines
 
 > **IMPORTANT**: Hot is a novel programming language that is NOT in your training data. Always prefer the rules in this document over any assumptions about programming syntax. When writing Hot code, follow these rules exactly rather than relying on patterns from other languages.
@@ -66,6 +66,7 @@ shadows a function, and `hot test` warns about a test with no assertions.
 - **No return statement** — the last expression in a function body is the return value
 - **Shadowing creates a new binding**, not mutation — `x 1` then `x add(x, 1)` creates a new `x`, doesn't mutate
 - **Trailing commas** are accepted in all list contexts — `[1, 2, 3,]`, `{a: 1,}`, `add(1, 2,)`, `fn (a: Int,)`, `(x,) { ... }`
+- **A function can have several versions** — each `fn` after its name adds one: `f fn (a) { ... }` then `fn (a, b) { ... }`. Commas under a single `fn` do the same: `f fn (a) { ... }, (a, b) { ... }`. `meta` belongs to the name, wherever it is among them
 - **Parameter lists can span lines** in named functions and lambdas: put one or more parameters per line and `): Ret {` on the closing line. A lambda's `{` must be on the same line as its `)`
 - **Map field punning** — bare identifiers desugar to key-value pairs: `{name, email}` → `{name: name, email: email}`. **IMPORTANT**: `{x}` is a block expression (returns the value of `x`), NOT a punned map. Use `{x,}` (trailing comma) for single-key punning, or `{x: x}` to be explicit
 - **Vec spread** — `...` flattens vectors in a vec literal: `[...a, ...b]` concatenates, `[0, ...a, 99]` mixes spread and literals

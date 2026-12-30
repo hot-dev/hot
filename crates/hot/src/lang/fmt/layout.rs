@@ -136,7 +136,9 @@ fn blank_lines(input: &str) -> String {
                 let next = text(lines[j]);
                 // In a body, `meta {…}` binds a local.
                 let is_meta = text(line).starts_with('}')
-                    && (next.starts_with("meta {") || next.starts_with("meta ["));
+                    && ["meta {", "meta [", "meta \""]
+                        .iter()
+                        .any(|start| next.starts_with(start));
                 let next = next.trim();
                 if continues_declaration(next) {
                     // Drop the blank lines between `}` and the keyword.

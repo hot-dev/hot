@@ -3503,54 +3503,55 @@ impl Evaluator<'_, '_> {
 /// `unnamed-function`: a function at namespace level that no name, type or
 /// arrow is above. `duplicate-overload`: overloads that take the same, so that
 /// no call can reach the first, usually as the second one's name is missing.
+/// Overloads that differ only in `lazy` take the same: the last one is called
+/// for a literal, a name or a call alike.
 fn check_overloads(var: &Var, value: &Value, out: &mut ConstraintDiagnostics) {
-    let function = match value {
-        Value::TypeImplementation(arrow) => &arrow.implementation,
-        _ => value,
+    // An arrow's variable has a made-up name and no place of its own.
+    let (function, name, src) = match value {
+        Value::TypeImplementation(arrow) => (
+            &arrow.implementation,
+            format!("{} -> {}", arrow.source_type, arrow.target_type),
+            arrow.src.as_ref(),
+        ),
+        _ => (value, var.sym.name().to_string(), var.src.as_ref()),
     };
     let overloads = match function {
         Value::Fn(overloads) => overloads.as_slice(),
         Value::TypeDef(definition) => definition.constructor_functions.as_deref().unwrap_or(&[]),
         _ => return,
     };
-    let name = var.sym.name();
-    let location = var.src.as_ref().map(error_location);
     if name.starts_with("$var_") {
         out.warnings.push(diagnostic(
             "unnamed-function",
             "This function has no name, so nothing can call it".to_string(),
             Some("write its name before `fn`"),
             true,
-            location,
+            src.map(error_location),
         ));
         return;
     }
+    let taken: Vec<_> = overloads.iter().map(parameter_types).collect();
     for (index, overload) in overloads.iter().enumerate() {
-        let taken = parameter_types(overload);
-        let is_repeated = taken.is_some()
-            && overloads[index + 1..]
-                .iter()
-                .any(|later| parameter_types(later) == taken);
-        if !is_repeated {
+        let Some(types) = &taken[index] else {
+            continue;
+        };
+        if !taken[..index]
+            .iter()
+            .flatten()
+            .any(|earlier| earlier == types)
+        {
             continue;
         }
-        let types = taken.unwrap_or_default().join(", ");
         out.warnings.push(diagnostic(
             "duplicate-overload",
             format!(
-                "`{name}` has more than one overload that takes ({types}), and only the last is called"
+                "`{name}` already has an overload that takes ({}), and only the last one is called",
+                types.join(", ")
             ),
-            Some("remove the others, or name the function that is one of its own"),
+            Some("write this function's name before it, or remove one of the two"),
             true,
-            overload
-                .args
-                .args
-                .first()
-                .and_then(|arg| arg.var.src.as_ref())
-                .map(error_location)
-                .or(location),
+            overload.src.as_deref().or(src).map(error_location),
         ));
-        return;
     }
 }
 

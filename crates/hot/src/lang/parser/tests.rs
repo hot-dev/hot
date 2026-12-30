@@ -3566,6 +3566,41 @@ fn meta_belongs_to_the_name_wherever_it_is_in_a_definition() {
 }
 
 #[test]
+fn a_meta_on_a_later_line_of_a_body_is_a_local() {
+    let has_local = |body: &str| {
+        let program = parse_hot(&format!("f fn () {{\n    {body}\n    0\n}}")).unwrap();
+        format!("{program:?}").contains("sym: String(\"meta\")")
+    };
+    assert!(!has_local("x 1 meta {a: 1}"));
+    for definition in [
+        "x 1",
+        "x 1 meta {doc: \"d\"}",
+        "x 1 meta {doc: \"d\"} meta [\"t\"]",
+        "x type { n: Int } meta {doc: \"d\"}",
+        "x type Int meta {doc: \"d\"}",
+        "x enum { A, B } meta {doc: \"d\"}",
+    ] {
+        let body = format!("{definition}\n    meta {{a: 1}}");
+        assert!(has_local(&body), "{body}");
+    }
+}
+
+#[test]
+fn a_local_type_takes_the_next_fn_as_its_constructor() {
+    for local in [
+        "T type { n: Int }\n    fn (s: Str): T { T({n: 1}) }",
+        "T type Int\n    fn (s: Str): T { T(1) }",
+        "T type fn (s: Str): T { T({n: 1}) }",
+    ] {
+        let program = format!(
+            "{:?}",
+            parse_hot(&format!("f fn () {{\n    {local}\n}}")).unwrap()
+        );
+        assert!(program.contains("constructor_functions: Some("), "{local}");
+    }
+}
+
+#[test]
 fn metas_of_both_forms_are_kept() {
     let meta = |source: &str| {
         let program = parse_hot(source).unwrap();
