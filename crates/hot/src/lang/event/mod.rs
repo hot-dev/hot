@@ -529,7 +529,7 @@ pub use database::DatabaseEventPublisher;
 pub use queue::{
     DeploymentMessage, DeploymentMessageBody, EventMessage, EventMessageBody, MAY_REPEAT_HEAD,
     MaintenanceMessage, MaintenanceMessageBody, QueueAndDatabaseEventPublisher,
-    QueueEventPublisher, RETRIED_HANDLER_HEAD, enqueue_deployment_message,
+    QueueEventPublisher, RETRIED_HANDLER_HEAD, enqueue_deployment_or_mark_failed,
     enqueue_redeploy_for_project_reactivation, mark_message_may_repeat,
 };
 

@@ -493,9 +493,9 @@ pub async fn projects_deploy_build_handler(
             return redirect_to_builds();
         }
 
-        if let Err(e) = hot::lang::event::enqueue_deployment_message(&conf, build_id).await {
-            let runtime_error = format!("Failed to enqueue deployment message: {e}");
-            let _ = Build::mark_runtime_failed(&db, &build_id, &runtime_error).await;
+        if let Err(e) =
+            hot::lang::event::enqueue_deployment_or_mark_failed(&db, &conf, &build_id).await
+        {
             tracing::error!(
                 "UI deploy of build {} marked failed after enqueue deployment message failed: {}",
                 build_id,
