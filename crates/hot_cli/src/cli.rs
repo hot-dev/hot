@@ -509,7 +509,7 @@ pub(crate) enum Command {
         /// Test pattern to match
         pattern: Option<String>,
     },
-    /// Analyze project sources and report diagnostics without executing
+    /// Check a file, a directory or the whole project for errors, without running it
     #[command(display_order = 21)]
     Check {
         #[command(flatten)]
@@ -1195,7 +1195,7 @@ Commands:
 
   Testing & Development:
     test         Run tests (all tests or matching pattern)
-    check        Analyze project sources and report diagnostics without executing
+    check        Check a file, a directory or the whole project for errors, without running it
     watch        Watch for changes and continuously analyze the project
     fmt          Format Hot source files
 
