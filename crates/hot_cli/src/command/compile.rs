@@ -19,7 +19,7 @@ pub(crate) async fn run_compile(
     // Create or update live build for development
     // A fresh checkout's local SQLite database is created on first use.
     crate::command::init::prepare_local_database(conf, providers).await?;
-    setup_live_build_for_dev(conf, _global_options, src_paths, test_paths).await?;
+    setup_live_build_for_dev(conf, _global_options, src_paths, test_paths, None).await?;
 
     // Use the structural pipeline, which loads hot-std and project dependencies
     // without requiring runtime context values or executing module code.

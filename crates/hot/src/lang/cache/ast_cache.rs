@@ -120,26 +120,56 @@ impl From<&Val> for TaggedVal {
     }
 }
 
+fn read_dec(text: &str) -> Result<Val, String> {
+    fastnum::decimal::D256::from_str(text, fastnum::decimal::Context::default())
+        .map(Val::dec)
+        .map_err(|e| format!("Failed to parse decimal '{}': {:?}", text, e))
+}
+
+fn read_bytes(base64: &str) -> Result<Val, String> {
+    crate::lang::hot::base64::decode_base64_to_bytes(base64)
+        .map(Val::bytes)
+        .map_err(|e| format!("Failed to decode base64: {}", e))
+}
+
+fn read_box(content: &str) -> Result<Val, String> {
+    // Try to reconstruct FunctionRef first
+    if let Ok(func_ref) =
+        serde_json::from_str::<crate::lang::runtime::function_ref::FunctionRef>(content)
+    {
+        return Ok(Val::Box(Box::new(func_ref)));
+    }
+    // Try to reconstruct TypeRef (for variant union types)
+    if let Ok(type_ref) = serde_json::from_str::<crate::lang::refs::TypeRef>(content) {
+        return Ok(Val::Box(Box::new(type_ref)));
+    }
+    // Lazy/default thunks are compiled into boxed LambdaInfo values.
+    if let Ok(lambda_info) = serde_json::from_str::<crate::lang::bytecode::LambdaInfo>(content) {
+        return Ok(Val::Box(Box::new(lambda_info)));
+    }
+    // Namespace declarations compile to boxed NamespaceRef values.
+    if let Ok(namespace_ref) = serde_json::from_str::<crate::lang::refs::NamespaceRef>(content) {
+        return Ok(Val::Box(Box::new(namespace_ref)));
+    }
+    Err("Unsupported boxed value in cache payload".to_string())
+}
+
+fn read_ast_node(value: CacheableValue) -> Result<Val, String> {
+    crate::lang::ast::Value::try_from(value)
+        .map(|value| Val::Box(Box::new(crate::lang::ast::AstNode(value))))
+}
+
 impl TryFrom<TaggedVal> for Val {
     type Error = String;
 
     fn try_from(tagged: TaggedVal) -> Result<Self, Self::Error> {
         match tagged {
             TaggedVal::Int { v } => Ok(Val::Int(v)),
-            TaggedVal::Dec { v } => {
-                let decimal =
-                    fastnum::decimal::D256::from_str(&v, fastnum::decimal::Context::default())
-                        .map_err(|e| format!("Failed to parse decimal '{}': {:?}", v, e))?;
-                Ok(Val::dec(decimal))
-            }
+            TaggedVal::Dec { v } => read_dec(&v),
             TaggedVal::Str { v } => Ok(Val::from(v)),
             TaggedVal::Bool { v } => Ok(Val::Bool(v)),
             TaggedVal::Byte { v } => Ok(Val::Byte(v)),
-            TaggedVal::Bytes { v } => {
-                let bytes = crate::lang::hot::base64::decode_base64_to_bytes(&v)
-                    .map_err(|e| format!("Failed to decode base64: {}", e))?;
-                Ok(Val::bytes(bytes))
-            }
+            TaggedVal::Bytes { v } => read_bytes(&v),
             TaggedVal::Vec { v } => {
                 let vec: Result<Vec<Val>, String> = v.into_iter().map(Val::try_from).collect();
                 Ok(Val::vec(vec?))
@@ -151,99 +181,131 @@ impl TryFrom<TaggedVal> for Val {
                     .collect();
                 Ok(Val::map(map?))
             }
-            TaggedVal::Box { content } => {
-                // Try to reconstruct FunctionRef first
-                if let Ok(func_ref) = serde_json::from_str::<
-                    crate::lang::runtime::function_ref::FunctionRef,
-                >(&content)
-                {
-                    return Ok(Val::Box(Box::new(func_ref)));
-                }
-                // Try to reconstruct TypeRef (for variant union types)
-                if let Ok(type_ref) = serde_json::from_str::<crate::lang::refs::TypeRef>(&content) {
-                    return Ok(Val::Box(Box::new(type_ref)));
-                }
-                // Lazy/default thunks are compiled into boxed LambdaInfo values.
-                if let Ok(lambda_info) =
-                    serde_json::from_str::<crate::lang::bytecode::LambdaInfo>(&content)
-                {
-                    return Ok(Val::Box(Box::new(lambda_info)));
-                }
-                // Namespace declarations compile to boxed NamespaceRef values.
-                if let Ok(namespace_ref) =
-                    serde_json::from_str::<crate::lang::refs::NamespaceRef>(&content)
-                {
-                    return Ok(Val::Box(Box::new(namespace_ref)));
-                }
-                Err("Unsupported boxed value in cache payload".to_string())
-            }
-            TaggedVal::AstNode { value } => {
-                // Reconstruct the Value from CacheableValue, then wrap in AstNode
-                let ast_value = crate::lang::ast::Value::try_from(*value)?;
-                Ok(Val::Box(Box::new(crate::lang::ast::AstNode(ast_value))))
-            }
+            TaggedVal::Box { content } => read_box(&content),
+            TaggedVal::AstNode { value } => read_ast_node(*value),
             TaggedVal::Null => Ok(Val::Null),
         }
     }
 }
 
-// =============================================================================
-// Var-index cache encoding
-// =============================================================================
+/// A `Val` read straight from what [`TaggedVal`] writes. Most of a saved
+/// program is values, so they are not built twice.
+struct ReadVal(Val);
 
-/// Postcard-encodable form of `AstVarIndex`, routed through the `Cacheable*`
-/// mirrors because the raw `Var`/`Value` serde graph embeds `Val` (JSON-only).
-type CacheableVarIndexEntries = Vec<((String, String), Vec<(CacheableVar, CacheableValue)>)>;
-
-#[derive(Serialize, Deserialize)]
-struct CacheableVarIndex {
-    lookup: CacheableVarIndexEntries,
-    scopes: Vec<String>,
+/// One level of a value: the variants and fields are those of [`TaggedVal`],
+/// in the same order.
+#[derive(Deserialize)]
+#[serde(rename = "TaggedVal")]
+enum ReadTagged {
+    Int { v: i64 },
+    Dec { v: String },
+    Str { v: ReadStr },
+    Bool { v: bool },
+    Byte { v: u8 },
+    Bytes { v: String },
+    Vec { v: ReadVec },
+    Map { entries: ReadMap },
+    Null,
+    Box { content: String },
+    AstNode { value: Box<CacheableValue> },
 }
 
-/// Serialize an `AstVarIndex` for the bytecode cache payload.
-pub fn serialize_var_index(index: &crate::lang::ast::AstVarIndex) -> Result<Vec<u8>, String> {
-    let (lookup, scopes) = index.to_entries();
-    let cacheable = CacheableVarIndex {
-        lookup: lookup
-            .into_iter()
-            .map(|(key, values)| {
-                let values = values
-                    .iter()
-                    .map(|(var, value)| (CacheableVar::from(var), CacheableValue::from(value)))
-                    .collect();
-                (key, values)
-            })
-            .collect(),
-        scopes,
-    };
-    postcard::to_allocvec(&cacheable).map_err(|e| format!("Failed to serialize var_index: {}", e))
+struct ReadStr(Val);
+struct ReadVec(Vec<Val>);
+struct ReadMap(ValIndexMap);
+
+/// The most items to make room for on the word of the encoded length.
+const MAX_ROOM: usize = 1024;
+
+impl<'de> Deserialize<'de> for ReadVal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match ReadTagged::deserialize(deserializer)? {
+            ReadTagged::Int { v } => Ok(Val::Int(v)),
+            ReadTagged::Dec { v } => read_dec(&v),
+            ReadTagged::Str { v } => Ok(v.0),
+            ReadTagged::Bool { v } => Ok(Val::Bool(v)),
+            ReadTagged::Byte { v } => Ok(Val::Byte(v)),
+            ReadTagged::Bytes { v } => read_bytes(&v),
+            ReadTagged::Vec { v } => Ok(Val::vec(v.0)),
+            ReadTagged::Map { entries } => Ok(Val::map(entries.0)),
+            ReadTagged::Null => Ok(Val::Null),
+            ReadTagged::Box { content } => read_box(&content),
+            ReadTagged::AstNode { value } => read_ast_node(*value),
+        }
+        .map(ReadVal)
+        .map_err(serde::de::Error::custom)
+    }
 }
 
-/// Deserialize an `AstVarIndex` from bytes produced by [`serialize_var_index`].
-pub fn deserialize_var_index(data: &[u8]) -> Result<crate::lang::ast::AstVarIndex, String> {
-    let cacheable: CacheableVarIndex = postcard::from_bytes(data)
-        .map_err(|e| format!("Failed to deserialize var_index: {}", e))?;
-    let lookup = cacheable
-        .lookup
-        .into_iter()
-        .map(|(key, values)| {
-            let values = values
-                .into_iter()
-                .map(|(var, value)| {
-                    Ok((
-                        crate::lang::ast::Var::try_from(var)?,
-                        crate::lang::ast::Value::try_from(value)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok((key, values))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(crate::lang::ast::AstVarIndex::from_entries(
-        lookup,
-        cacheable.scopes,
-    ))
+impl<'de> Deserialize<'de> for ReadStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ReadStr;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<ReadStr, E> {
+                Ok(ReadStr(Val::from(text)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReadVec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReadVec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of values")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<ReadVec, A::Error> {
+                let mut vec = Vec::with_capacity(items.size_hint().unwrap_or(0).min(MAX_ROOM));
+                while let Some(ReadVal(item)) = items.next_element()? {
+                    vec.push(item);
+                }
+                Ok(ReadVec(vec))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReadMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ReadMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of entries")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<ReadMap, A::Error> {
+                let mut map = ValIndexMap::with_capacity_and_hasher(
+                    items.size_hint().unwrap_or(0).min(MAX_ROOM),
+                    Default::default(),
+                );
+                while let Some((ReadVal(key), ReadVal(value))) = items.next_element()? {
+                    map.insert(key, value);
+                }
+                Ok(ReadMap(map))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
 }
 
 // =============================================================================
@@ -266,8 +328,7 @@ pub mod tagged_val_serde {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Val, D::Error> {
-        let tagged = TaggedVal::deserialize(deserializer)?;
-        Val::try_from(tagged).map_err(serde::de::Error::custom)
+        super::ReadVal::deserialize(deserializer).map(|read| read.0)
     }
 }
 
@@ -284,10 +345,7 @@ pub mod tagged_val_opt_serde {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Val>, D::Error> {
-        let tagged = Option::<TaggedVal>::deserialize(deserializer)?;
-        tagged
-            .map(|t| Val::try_from(t).map_err(serde::de::Error::custom))
-            .transpose()
+        Ok(Option::<super::ReadVal>::deserialize(deserializer)?.map(|read| read.0))
     }
 }
 
@@ -319,15 +377,8 @@ pub mod tagged_val_map_serde {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<AHashMap<String, Val>, D::Error> {
-        let entries = Vec::<(String, TaggedVal)>::deserialize(deserializer)?;
-        entries
-            .into_iter()
-            .map(|(k, t)| {
-                Val::try_from(t)
-                    .map(|v| (k, v))
-                    .map_err(serde::de::Error::custom)
-            })
-            .collect()
+        let entries = Vec::<(String, super::ReadVal)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().map(|(k, read)| (k, read.0)).collect())
     }
 }
 
@@ -1691,6 +1742,26 @@ pub fn deserialize_namespaces(
     Ok(result)
 }
 
+/// Encode a whole program's tree for a bytecode cache entry, compressed on its
+/// own so that loading the entry doesn't unpack it.
+pub fn encode_program(program: &crate::lang::ast::SharedProgram) -> Result<Vec<u8>, String> {
+    if let Some(encoded) = program.encoded_bytes() {
+        return Ok(encoded);
+    }
+    zstd::encode_all(serialize_namespaces(&program.namespaces)?.as_slice(), 1)
+        .map_err(|e| format!("Failed to compress the AST: {}", e))
+}
+
+/// Decode what [`encode_program`] wrote.
+pub fn decode_program(encoded: &[u8]) -> Result<crate::lang::ast::Program, String> {
+    let data =
+        zstd::decode_all(encoded).map_err(|e| format!("Failed to decompress the AST: {}", e))?;
+    Ok(crate::lang::ast::Program {
+        namespaces: deserialize_namespaces(&data)?,
+        current_namespace: crate::lang::ast::NsPath::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1775,6 +1846,52 @@ mod tests {
                 .downcast_ref::<crate::lang::refs::NamespaceRef>(),
             Some(&namespace)
         );
+    }
+
+    #[test]
+    fn a_value_reads_back_as_it_was_written() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Saved {
+            #[serde(with = "tagged_val_serde")]
+            one: Val,
+            #[serde(with = "tagged_val_opt_serde")]
+            maybe: Option<Val>,
+        }
+
+        let mut map = ValIndexMap::default();
+        for (index, value) in [
+            Val::Null,
+            Val::Bool(true),
+            Val::Int(-7),
+            Val::dec(fastnum::dec256!(0.10)),
+            Val::Byte(255),
+            Val::bytes(vec![0, 1, 255]),
+            Val::from(""),
+            Val::from("héllo"),
+            Val::vec(vec![]),
+            Val::vec(vec![Val::Int(1), Val::vec(vec![Val::from("deep")])]),
+            Val::Box(Box::new(
+                crate::lang::runtime::function_ref::FunctionRef::new("::a/f".to_string()),
+            )),
+            Val::Box(Box::new(AstNode(Value::Val(Val::Int(3), None)))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            map.insert(Val::Int(index as i64), value);
+        }
+        let saved = Saved {
+            one: Val::map(map.clone()),
+            maybe: Some(Val::map(map)),
+        };
+        let bytes = postcard::to_allocvec(&saved).unwrap();
+        assert_eq!(postcard::from_bytes::<Saved>(&bytes).unwrap(), saved);
+        let json = serde_json::to_string(&saved).unwrap();
+        assert_eq!(serde_json::from_str::<Saved>(&json).unwrap(), saved);
+        // What is cut short is an error, not a shorter value.
+        for end in 0..bytes.len() {
+            assert!(postcard::from_bytes::<Saved>(&bytes[..end]).is_err());
+        }
     }
 
     #[test]

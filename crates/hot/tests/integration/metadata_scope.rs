@@ -244,7 +244,8 @@ answer [base, skills]
     // Direct child VMs must inherit an explicitly empty capability too. Avoid
     // cache execution here: cache entry points correctly install their own AST
     // metadata, whereas this checks the worker propagation boundary itself.
-    let _tools = internal_mcp::ThreadRegistryGuard::install(Arc::default());
+    let _tools =
+        internal_mcp::ThreadRegistryGuard::install(internal_mcp::ToolSchemaRegistry::default());
     let _skills = internal_skill::ThreadRegistryGuard::install(Arc::default());
     let empty_source = SOURCE.replace(
         "startup call-lib(::hot::internal::mcp/schema-from-fn, [\"::tenant/action\"])",

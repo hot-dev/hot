@@ -3,7 +3,7 @@
 use hot::val::Val;
 
 use crate::cli::GlobalOptions;
-use crate::command::deploy::{runs_without_database, setup_live_build_for_dev_with_context};
+use crate::command::deploy::setup_live_build_for_dev_with_context;
 use crate::conf::{
     create_emitter, create_event_publisher, get_merged_src_paths, get_merged_test_paths,
 };
@@ -42,12 +42,17 @@ pub(crate) async fn run_eval(
     // Reuse live-build compilation for runtime metadata preflight before any
     // live-build records are mutated. None means an explicit empty key set,
     // not structural-only validation.
-    let ad_hoc_default_db = runs_without_database(conf);
     // A fresh checkout's local SQLite database is created on first use.
-    crate::command::init::prepare_local_database(conf, providers).await?;
-    let context_storage =
-        crate::command::context::context_for_local_run(conf, &project_name, context_storage)
-            .await?;
+    let opened = crate::command::init::prepare_local_database(conf, providers).await?;
+    // Every step from here on shares one handle.
+    let database = crate::command::context::database_for_local_run(conf, opened).await?;
+    let context_storage = crate::command::context::context_for_local_run(
+        conf,
+        &project_name,
+        context_storage,
+        database.as_ref(),
+    )
+    .await?;
     let available_context_keys = context_storage
         .as_ref()
         .map(|storage| storage.keys().cloned().collect())
@@ -58,6 +63,7 @@ pub(crate) async fn run_eval(
         &src_paths,
         &test_paths,
         available_context_keys,
+        database.as_ref(),
     )
     .await?;
 
@@ -74,15 +80,9 @@ pub(crate) async fn run_eval(
 
     // A managed database always participates in execution admission, even
     // when emitters and queues are disabled. Ad-hoc local eval stays ephemeral.
-    let db_pool = if ad_hoc_default_db {
-        None
-    } else {
-        Some(std::sync::Arc::new(
-            crate::profile::create_cli_db_pool(conf)
-                .await
-                .map_err(|e| format!("Cannot evaluate against configured database: {e}"))?,
-        ))
-    };
+    let db_pool = database
+        .as_ref()
+        .map(|database| std::sync::Arc::new(database.pool.clone()));
 
     let emitter = if has_emitter_config {
         if let Some(ref pool) = db_pool {
@@ -111,17 +111,14 @@ pub(crate) async fn run_eval(
     };
 
     // Resolve metadata through the same handle that execution will receive.
-    let execution_context = if let Some(db) = &db_pool {
-        let (user_id, env, org) =
-            crate::profile::resolve_cli_environment(db.as_ref(), conf).await?;
-        let project =
-            hot::db::Project::get_project_by_env_and_name(db.as_ref(), &env.env_id, &project_name)
-                .await
-                .map_err(|e| format!("Cannot resolve selected project: {e}"))?
-                .ok_or_else(|| {
-                    format!("Project '{project_name}' is missing after live-build setup")
-                })?;
-        let build = hot::db::Build::get_live_build_by_project(db.as_ref(), &project.project_id)
+    let execution_context = if let Some(database) = &database {
+        let (db, user_id) = (&database.pool, database.user_id);
+        let (env, org) = database.environment().await?;
+        let project = hot::db::Project::get_project_by_env_and_name(db, &env.env_id, &project_name)
+            .await
+            .map_err(|e| format!("Cannot resolve selected project: {e}"))?
+            .ok_or_else(|| format!("Project '{project_name}' is missing after live-build setup"))?;
+        let build = hot::db::Build::get_live_build_by_project(db, &project.project_id)
             .await
             .map_err(|e| format!("Cannot resolve selected live build: {e}"))?
             .ok_or_else(|| {

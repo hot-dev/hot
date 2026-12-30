@@ -894,7 +894,7 @@ These options work with most commands:
 | `--no-gitignore` | Don't apply `.gitignore` when collecting files |
 | `--engine.threads <N>` | Engine threads (default: 4) |
 | `--jit.mode <MODE>` | JIT compilation: enabled, disabled (default: enabled on supported platforms) |
-| `--jit.threshold <N>` | Calls before a function is JIT-compiled |
+| `--jit.threshold <N>` | Calls before a function is JIT-compiled. A large function waits for more |
 | `--jit.hof.fusion <BOOL>` | JIT higher-order-function pipeline fusion (default: true) |
 | `--jit.share <BOOL>` | Share JIT-compiled code between the runs of one build (default: true) |
 | `--db.uri <URI>` | Database connection URI |

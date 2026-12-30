@@ -422,7 +422,7 @@ pub(super) fn is_parallel(flow: &Flow) -> bool {
 }
 
 /// Visit what `value` holds, but for the values it binds to names.
-fn children<'a>(value: &'a Value, f: &mut dyn FnMut(&'a Value)) {
+pub(super) fn children<'a>(value: &'a Value, f: &mut dyn FnMut(&'a Value)) {
     fn val<'a>(literal: &'a Val, f: &mut dyn FnMut(&'a Value)) {
         match literal {
             Val::Box(boxed) => {

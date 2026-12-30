@@ -15,12 +15,17 @@ use std::time::{Duration, Instant};
 /// Optional cap for native I/O outside a run deadline. Unset (the default)
 /// means no implicit deadline: a local `hot run` can hold a LISTEN/SUBSCRIBE
 /// loop or a long download open as long as it needs.
+///
+/// Read once: every library call asks.
 fn default_timeout() -> Option<Duration> {
-    std::env::var("HOT_NATIVE_IO_TIMEOUT_SECONDS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
+    static TIMEOUT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        std::env::var("HOT_NATIVE_IO_TIMEOUT_SECONDS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs)
+    })
 }
 
 /// `None` when the wait is too large to represent: that is no deadline.

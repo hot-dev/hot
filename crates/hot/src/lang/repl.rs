@@ -291,6 +291,30 @@ mod tests {
         assert_eq!(result, Val::Int(42));
     }
 
+    /// A session has all of hot-std from its first line: a later one can name
+    /// any of it.
+    #[test]
+    fn a_later_line_can_name_any_function() {
+        let mut repl = ReplSession::new(ReplConfig {
+            conf: Some(Val::map_empty()),
+            ..ReplConfig::default()
+        });
+        repl.eval("x \"abc\"").unwrap();
+        let compiled = repl.compilation_state.as_ref().unwrap();
+        assert!(compiled.compiler_seed.program().left_out.is_empty());
+
+        assert_eq!(
+            repl.eval("::hot::str/uppercase(x)").unwrap(),
+            Val::from("ABC")
+        );
+        repl.eval("turned concat(\"::hot::coll/revers\", \"e\")")
+            .unwrap();
+        assert_eq!(
+            repl.eval("map([[1, 2]], turned)").unwrap(),
+            crate::val!([[2, 1]])
+        );
+    }
+
     #[test]
     fn test_repl_namespace_switch() {
         let mut repl = ReplSession::new_default();

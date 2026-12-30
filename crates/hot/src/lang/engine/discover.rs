@@ -1127,7 +1127,7 @@ pub(super) fn parse_text(
 }
 
 /// [`parse_files_parallel`] with the text of the files `texts` has.
-fn parse_files_of(
+pub(super) fn parse_files_of(
     file_paths: &[String],
     texts: &SourceTexts,
     color: bool,

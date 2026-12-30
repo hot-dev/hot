@@ -34,7 +34,7 @@ impl CacheType {
     /// These are separate because the formats evolve independently
     pub fn format_version(&self) -> u32 {
         match self {
-            CacheType::Bytecode => 32, // Bumped for spreads merged after the entries that replace parts of them
+            CacheType::Bytecode => 33, // Bumped for sections that decode on their own
             CacheType::Ast => 9,       // Bumped for a `fn` for each version of a function
             CacheType::SqliteTemplate => 1,
         }
@@ -62,6 +62,11 @@ impl CacheKeyBuilder {
         hasher.update(crate::build_info::BUILD_FINGERPRINT.as_bytes());
         // Include cache-type-specific format version
         hasher.update(&cache_type.format_version().to_le_bytes());
+        // A compiled program is saved with its syntax tree, which is decoded
+        // only when something reads it.
+        if matches!(cache_type, CacheType::Bytecode) {
+            hasher.update(&CacheType::Ast.format_version().to_le_bytes());
+        }
         Self { hasher }
     }
 

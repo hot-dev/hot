@@ -11,12 +11,49 @@
 //                      extraction + per-project resolution helpers
 //   * `cache`        — bytecode cache prewarm + cached-execution paths
 //   * `incremental`  — REPL state-retained execution + var extraction
+//   * `saved`        — what a run takes over from the one before it
 
 pub mod cache;
 pub mod discover;
 pub mod incremental;
 pub mod literal_conf;
 pub mod pipeline;
+mod saved;
+
+static ENDS_WITH_ITS_PROGRAM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Say that this process ends after the program file it runs, as `hot run`
+/// does.
+///
+/// The program's compiled form is then left for the system to reclaim:
+/// freeing its AST and bytecode piece by piece costs a few milliseconds that
+/// nothing gains from. And it is saved for the next such process, once the
+/// same program has run twice (`saved::SavedRun`).
+///
+/// Such a process doesn't take huge pages either: its heap is a few tens of
+/// megabytes in many small regions, so whole huge pages held a quarter more
+/// memory than it used and saved no time.
+pub fn end_with_this_program() {
+    ENDS_WITH_ITS_PROGRAM.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    // SAFETY: changes only how later page faults of this process are served.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
+}
+
+fn ends_with_its_program() -> bool {
+    ENDS_WITH_ITS_PROGRAM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep `shared`, which its clones share, until the process ends, if it ends
+/// after this run.
+fn leave_to_exit(shared: &impl Clone) {
+    if ends_with_its_program() {
+        std::mem::forget(shared.clone());
+    }
+}
 
 use crate::lang::bytecode::BytecodeProgram;
 use crate::lang::compiler::Compiler;
@@ -27,6 +64,7 @@ use indexmap::IndexMap;
 use std::sync::Arc;
 
 /// Extracted metadata from a compiled project: handlers, schedules, tools, webhooks, agents, workflows, send targets, context requirements, and box requirements.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractedHandlers {
     pub event_handlers: crate::lang::compiler::EventHandlers,
     pub scheduled_functions: crate::lang::compiler::ScheduledFunctions,

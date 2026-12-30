@@ -1643,6 +1643,52 @@ writes fn (n: Int, v: Any): Any {
         => { [e, d.box] }
     }
 }
+
+rebound fn (n: Int, v: Any): Any {
+    kept v
+    v ::hot::math/add(n, 1)
+    pair [kept, v]
+    v [v, pair]
+    last-pair v
+    v ::hot::math/mul(n, 2)
+    [v, last-pair]
+}
+
+carry fn cond (n: Int, d: Int, v: Any, row: Vec): Any {
+    ::hot::cmp/gt(n, 0) => {
+        old row[0]
+        best d
+        best if(::hot::cmp/lt(::hot::math/add(old, 1), best), ::hot::math/add(old, 1), best)
+        d old
+        kept v
+        v best
+        row [::hot::math/add(d, v), kept]
+        v [kept, v]
+        n ::hot::math/sub(n, 1)
+        carry(n, d, v, row)
+    }
+    => { [d, v, row] }
+}
+
+carried fn (n: Int, v: Any): Any { carry(n, 1, v, [n, v]) }
+
+rebound-arm fn (n: Int, v: Any): Any {
+    x n
+    cond {
+        ::hot::cmp/gt(n, 3) => {
+            x [v, x]
+            y x
+            x 1
+            [x, y]
+        }
+        ::hot::cmp/gt(n, 1) => {
+            x 2
+            x [x, v]
+            x
+        }
+        => { [x, v] }
+    }
+}
 "#;
 
 // A body whose exits hold a lot shares the code that releases it, and in any
@@ -1660,6 +1706,9 @@ fn compiled_exits_release_what_they_hold() {
         "::t/bindings",
         "::t/fields",
         "::t/writes",
+        "::t/rebound",
+        "::t/carried",
+        "::t/rebound-arm",
     ];
     let held: Arc<str> = Arc::from("held");
     let run = |jit: Val, name: &str, n: i64| {
@@ -1693,6 +1742,19 @@ fn compiled_exits_release_what_they_hold() {
         }
     }
     MAX_INLINE_RELEASES_FOR_TEST.with(|max| max.set(MAX_INLINE_RELEASES));
+}
+
+// A name bound over with a value of another kind, such as an Int by a call's
+// result, kept the function interpreted: every loop that carries one was.
+#[test]
+fn a_loop_that_binds_a_name_over_with_another_kind_compiles() {
+    let source = format!("{LAZY_IF_PRELUDE}{HOLDING_SOURCE}");
+    let mut vm = compiled_vm(&source);
+    let args = [val!(5), val!(1), val!("v"), val!([3, 4])];
+    let expected = call(&mut interpreted_vm(&source), "::t/carry", &args);
+    assert_eq!(call(&mut vm, "::t/carry", &args), expected);
+    assert!(expected.is_ok());
+    assert!(vm.jit_has_compiled_function(function_id(&vm, "::t/carry")));
 }
 
 // Every exit of a function released everything it might hold in code of its

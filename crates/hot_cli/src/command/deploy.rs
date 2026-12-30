@@ -174,19 +174,25 @@ async fn handle_auto_deploy(
     Ok(())
 }
 
-// Helper function to create or update live build for development commands
+/// Create or update the live build of a development command.
+///
+/// `database` is what the command has open; without one it is opened here.
 pub(crate) async fn setup_live_build_for_dev(
     conf: &Val,
     global_options: &GlobalOptions,
     src_paths: &[String],
     test_paths: &[String],
+    database: Option<&crate::profile::CliDatabase>,
 ) -> Result<(), String> {
-    setup_live_build_for_dev_with_color(
+    setup_live_build_for_dev_with_validation(
         conf,
         global_options,
         src_paths,
         test_paths,
+        build_secret_scan_opts(conf, false),
+        DevLiveBuildValidation::Structural,
         super::should_use_color(),
+        database,
     )
     .await
 }
@@ -212,18 +218,21 @@ pub(crate) async fn setup_live_build_for_dev_with_color(
         secret_scan_opts,
         DevLiveBuildValidation::Structural,
         color,
+        None,
     )
     .await
 }
 
 /// Set up a live build with runtime metadata preflight using the context keys
-/// that will be passed to the Execute pipeline.
+/// that will be passed to the Execute pipeline, in the database the command
+/// has open.
 pub(crate) async fn setup_live_build_for_dev_with_context(
     conf: &Val,
     global_options: &GlobalOptions,
     src_paths: &[String],
     test_paths: &[String],
     available_context_keys: ahash::AHashSet<String>,
+    database: Option<&crate::profile::CliDatabase>,
 ) -> Result<(), String> {
     let secret_scan_opts = build_secret_scan_opts(conf, false);
     setup_live_build_for_dev_with_validation(
@@ -234,6 +243,7 @@ pub(crate) async fn setup_live_build_for_dev_with_context(
         secret_scan_opts,
         DevLiveBuildValidation::RuntimePreflight(available_context_keys),
         super::should_use_color(),
+        database,
     )
     .await
 }
@@ -253,6 +263,7 @@ pub(crate) async fn setup_live_build_for_dev_with_secret_scan_opts(
         secret_scan_opts,
         DevLiveBuildValidation::Structural,
         super::should_use_color(),
+        None,
     )
     .await
 }
@@ -262,6 +273,7 @@ enum DevLiveBuildValidation {
     RuntimePreflight(ahash::AHashSet<String>),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn setup_live_build_for_dev_with_validation(
     conf: &Val,
     global_options: &GlobalOptions,
@@ -270,6 +282,7 @@ async fn setup_live_build_for_dev_with_validation(
     secret_scan_opts: hot::secret_scan::SecretScanOpts,
     validation: DevLiveBuildValidation,
     color: bool,
+    database: Option<&crate::profile::CliDatabase>,
 ) -> Result<(), String> {
     let project_name = global_options
         .project
@@ -318,19 +331,25 @@ async fn setup_live_build_for_dev_with_validation(
         hot::db::redact_password(&db_uri)
     );
 
-    // Connect to database
-    let db = crate::profile::create_cli_db_pool(conf)
-        .await
-        .map_err(|e| format!("Cannot prepare live build against configured database: {e}"))?;
-
     // Preserve the selected identity; an unambiguous local database may omit a profile.
-    let (user_id, env_id, org_id) = crate::profile::resolve_cli_identity(&db, conf).await?;
+    let opened;
+    let database = match database {
+        Some(database) => database,
+        None => {
+            opened = crate::profile::CliDatabase::open(conf).await.map_err(|e| {
+                format!("Cannot prepare live build against configured database: {e}")
+            })?;
+            &opened
+        }
+    };
+    let db = &database.pool;
+    let user_id = database.user_id;
 
     // Create build context
     let build_context = hot::build::BuildContext::new(
         Some(user_id),
-        Some(env_id),
-        Some(org_id),
+        Some(database.env_id),
+        Some(database.org_id),
         None, // project_id will be generated
         project_name.clone(),
         src_paths.to_vec(),
@@ -346,7 +365,7 @@ async fn setup_live_build_for_dev_with_validation(
     };
 
     // Create live build
-    match hot::build::setup_live_build_and_compiler(&db, build_context, color).await {
+    match hot::build::setup_live_build_and_compiler(db, build_context, color).await {
         Ok(build_result) => {
             tracing::info!(
                 "Live build created for project '{}': build_id={}",
@@ -355,7 +374,7 @@ async fn setup_live_build_for_dev_with_validation(
             );
 
             // Auto-deploy the live build if enabled
-            if let Err(e) = handle_auto_deploy(conf, &db, &build_result, user_id).await {
+            if let Err(e) = handle_auto_deploy(conf, db, &build_result, user_id).await {
                 return Err(format!("Auto-deploy failed: {}", e));
             }
 

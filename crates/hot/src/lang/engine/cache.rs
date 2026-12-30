@@ -526,9 +526,9 @@ impl Engine {
 
         // Rebuild from the merged AST so eval-defined and shadowed functions
         // are visible without dropping cached base entries.
-        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::new(
+        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(
             compiler.build_tool_specs(&merged_ast),
-        ));
+        );
         let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
             Arc::new(compiler.build_skill_specs(&merged_ast)),
         );
@@ -614,7 +614,9 @@ impl Engine {
             (*cached.function_mapping).clone(),
             (*cached.core_functions).clone(),
             (*cached.type_implementations).clone(),
-            (*cached.runtime_core_variables).clone(),
+            crate::lang::compiler::core_registry::extract_core_variables_from_ast(
+                &cached.ast_program,
+            ),
             &cached.ast_program,
         );
         Self::execute_eval_extension(
@@ -688,9 +690,8 @@ impl Engine {
         );
 
         tracing::debug!(
-            "✓ Using cached bytecode directly ({} instructions, {} namespaces, {} core vars)",
+            "✓ Using cached bytecode directly ({} instructions, {} core vars)",
             instruction_count,
-            cached.ast_program.namespaces.len(),
             core_variables.len()
         );
 
@@ -767,9 +768,8 @@ impl Engine {
         // would error out with
         // `no schema registered for '...'`.
         let registry_started = std::time::Instant::now();
-        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::clone(
-            &cached.tool_specs,
-        ));
+        let _tool_scope =
+            crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(cached.tool_specs.clone());
         let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
             Arc::clone(&cached.skill_specs),
         );
@@ -1099,9 +1099,8 @@ impl Engine {
         // Install tool/skill spec registries from cached bytecode
         // before module-init runs. Same rationale as
         // `call_function_with_cached_bytecode`.
-        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::clone(
-            &cached.tool_specs,
-        ));
+        let _tool_scope =
+            crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(cached.tool_specs.clone());
         let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
             Arc::clone(&cached.skill_specs),
         );
@@ -1396,7 +1395,8 @@ impl Engine {
         // downstream `call_function_with_cached_bytecode` calls and
         // persisted cache hits can install them without recompiling.
         let spec_compiler = crate::lang::compiler::Compiler::new();
-        let tool_specs = spec_compiler.build_tool_specs(&artifacts.hot_ast.program);
+        let tool_specs =
+            crate::lang::compiler::artifact_extraction::tool_specs_of(&artifacts.hot_ast.program);
         let skill_specs = spec_compiler.build_skill_specs(&artifacts.hot_ast.program);
 
         Arc::new(crate::lang::cache::bytecode_cache::CachedBytecode::new(

@@ -3,7 +3,7 @@
 use hot::val::Val;
 
 use crate::cli::GlobalOptions;
-use crate::command::deploy::{runs_without_database, setup_live_build_for_dev_with_context};
+use crate::command::deploy::setup_live_build_for_dev_with_context;
 use crate::conf::{
     create_emitter, create_event_publisher, get_merged_src_paths, get_merged_test_paths,
 };
@@ -199,12 +199,19 @@ pub(crate) async fn run_run(
     // Reuse live-build compilation for runtime metadata preflight before any
     // live-build records are mutated. None means an explicit empty key set,
     // not structural-only validation.
-    let ad_hoc_default_db = runs_without_database(conf);
     // A fresh checkout's local SQLite database is created on first use.
-    crate::command::init::prepare_local_database(conf, providers).await?;
-    let context_storage =
-        crate::command::context::context_for_local_run(conf, &project_name, context_storage)
-            .await?;
+    let opened = crate::command::init::prepare_local_database(conf, providers).await?;
+    // Every step from here on shares one handle. An ad-hoc run has none, so
+    // emitters, event publishers, and run records cannot initialize before
+    // Execute validation.
+    let database = crate::command::context::database_for_local_run(conf, opened).await?;
+    let context_storage = crate::command::context::context_for_local_run(
+        conf,
+        &project_name,
+        context_storage,
+        database.as_ref(),
+    )
+    .await?;
     let available_context_keys = context_storage
         .as_ref()
         .map(|storage| storage.keys().cloned().collect())
@@ -215,36 +222,26 @@ pub(crate) async fn run_run(
         &src_paths,
         &_test_paths,
         available_context_keys,
+        database.as_ref(),
     )
     .await?;
-
-    // The default ad-hoc database path is known to refuse pool creation.
-    // Avoid the doomed connection attempt so emitters, event publishers, and
-    // run records cannot initialize before Execute validation.
-    let db_pool = if ad_hoc_default_db {
-        None
-    } else {
-        Some(std::sync::Arc::new(
-            crate::profile::create_cli_db_pool(conf)
-                .await
-                .map_err(|e| format!("Cannot execute against configured database: {e}"))?,
-        ))
-    };
+    let db_pool = database
+        .as_ref()
+        .map(|database| std::sync::Arc::new(database.pool.clone()));
 
     // Preserve the exact profile environment for execution and file storage.
-    let (org_id, org_slug, env_id, env_name, user_id, build_id) = if let Some(ref pool) = db_pool {
-        let (user, env, org) = crate::profile::resolve_cli_environment(pool.as_ref(), conf).await?;
-        let project = hot::db::Project::get_project_by_env_and_name(
-            pool.as_ref(),
-            &env.env_id,
-            &project_name,
-        )
-        .await
-        .map_err(|e| format!("Cannot resolve selected project: {e}"))?
-        .ok_or_else(|| {
-            format!("Project '{project_name}' is missing from the selected environment")
-        })?;
-        let build = hot::db::Build::get_live_build_by_project(pool.as_ref(), &project.project_id)
+    let (org_id, org_slug, env_id, env_name, user_id, build_id) = if let Some(database) = &database
+    {
+        let pool = &database.pool;
+        let (env, org) = database.environment().await?;
+        let project =
+            hot::db::Project::get_project_by_env_and_name(pool, &env.env_id, &project_name)
+                .await
+                .map_err(|e| format!("Cannot resolve selected project: {e}"))?
+                .ok_or_else(|| {
+                    format!("Project '{project_name}' is missing from the selected environment")
+                })?;
+        let build = hot::db::Build::get_live_build_by_project(pool, &project.project_id)
             .await
             .map_err(|e| format!("Cannot resolve selected live build: {e}"))?
             .ok_or_else(|| {
@@ -255,7 +252,7 @@ pub(crate) async fn run_run(
             Some(org.slug),
             Some(env.env_id),
             Some(env.name),
-            Some(user),
+            Some(database.user_id),
             Some(build.build_id),
         )
     } else {
@@ -373,6 +370,7 @@ pub(crate) async fn run_run(
     // thread-local current runtime for the duration of the guard.
     let tokio_handle = tokio::runtime::Handle::current();
 
+    hot::lang::engine::end_with_this_program();
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("hot-vm-run".into())

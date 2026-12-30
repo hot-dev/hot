@@ -24,13 +24,14 @@ use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
 
 /// Configuration for a single context key
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CtxKeyConfig {
     /// The context key name
     pub key: String,
     /// Whether this key is required (default: true, but false if default is provided)
     pub required: bool,
     /// Default value if not provided
+    #[serde(with = "crate::lang::cache::ast_cache::tagged_val_opt_serde")]
     pub default: Option<Val>,
     /// Whether this value is a secret (default: true) - if true, value will be masked in call db
     pub secret: bool,
@@ -48,7 +49,7 @@ impl Default for CtxKeyConfig {
 }
 
 /// Context requirements for a namespace
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceCtxRequirements {
     /// Namespace path (e.g., "::anthropic::api")
     pub namespace: String,
@@ -87,7 +88,7 @@ impl NamespaceCtxRequirements {
 }
 
 /// Collected context requirements from a program
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramCtxRequirements {
     /// All namespace requirements
     pub namespaces: Vec<NamespaceCtxRequirements>,
@@ -166,7 +167,7 @@ impl ProgramCtxRequirements {
 /// sometimes: a call can bring its own credential, or the service answers
 /// without one. The function itself doesn't say which, so an unset key is
 /// something to mention, not a fault.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageKeys {
     /// The package function that reads the keys
     pub used_by: String,

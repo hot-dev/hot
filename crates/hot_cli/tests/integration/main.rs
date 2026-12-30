@@ -20,6 +20,8 @@ mod local_setup;
 mod model_stream;
 #[cfg(unix)]
 mod run_endings;
+#[cfg(unix)]
+mod saved_runs;
 mod skill_legacy_migration;
 mod undefined_project;
 #[cfg(unix)]
