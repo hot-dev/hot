@@ -1,7 +1,7 @@
 use super::{Event, EventPublisher, ExecutionContext};
 use crate::data::msg::Message;
 use crate::data::serialization::Serialization;
-use crate::db::DatabasePool;
+use crate::db::{Build, DatabasePool};
 use crate::queue::{ProcessingQueue, Queue, QueueType};
 use crate::val::Val;
 use ahash::{AHashMap, AHashSet};
@@ -115,8 +115,8 @@ impl TryFrom<Message> for DeploymentMessage {
 /// the database is not enough — schedules stay deactivated (e.g. after a
 /// project deactivate/reactivate cycle) and worker-side handler caches stay
 /// stale. Every deploy code path (API, UI, future automation) MUST go through
-/// this helper to keep behavior consistent.
-pub async fn enqueue_deployment_message(conf: &Val, build_id: Uuid) -> Result<(), String> {
+/// [`enqueue_deployment_or_mark_failed`] to keep behavior consistent.
+async fn enqueue_deployment_message(conf: &Val, build_id: Uuid) -> Result<(), String> {
     let deployment_message = DeploymentMessage {
         id: Uuid::now_v7(),
         head: AHashMap::from_iter([("build_id".to_string(), build_id.to_string())]),
@@ -155,6 +155,26 @@ pub async fn enqueue_deployment_message(conf: &Val, build_id: Uuid) -> Result<()
     Ok(())
 }
 
+/// Queue the deployment of `build_id` for a worker, or mark the build failed.
+///
+/// The error returned is the queue's own, which can name hosts: it is for the
+/// log or the operator's terminal. The build's page shows what is stored with
+/// the build, so that is [`Build::DEPLOYMENT_NOT_QUEUED`] instead.
+pub async fn enqueue_deployment_or_mark_failed(
+    db: &DatabasePool,
+    conf: &Val,
+    build_id: &Uuid,
+) -> Result<(), String> {
+    let queued = enqueue_deployment_message(conf, *build_id).await;
+    if queued.is_err()
+        && let Err(error) =
+            Build::mark_runtime_failed(db, build_id, Build::DEPLOYMENT_NOT_QUEUED).await
+    {
+        tracing::warn!(%build_id, %error, "Cannot mark the build failed");
+    }
+    queued
+}
+
 /// On project reactivation, find the latest build for the project and put it
 /// back in the same state a fresh `hot deploy` would: bundle builds are queued
 /// for worker preparation/activation, while live builds activate directly.
@@ -173,7 +193,7 @@ pub async fn enqueue_redeploy_for_project_reactivation(
     project_id: &Uuid,
     deploying_user_id: &Uuid,
 ) -> Result<Option<Uuid>, String> {
-    let latest = crate::db::Build::get_latest_build_for_project(db, project_id)
+    let latest = Build::get_latest_build_for_project(db, project_id)
         .await
         .map_err(|e| format!("Failed to look up latest build for project: {}", e))?;
 
@@ -182,7 +202,7 @@ pub async fn enqueue_redeploy_for_project_reactivation(
     };
 
     if build.is_bundle() {
-        crate::db::Build::request_bundle_deployment(db, &build.build_id, deploying_user_id)
+        Build::request_bundle_deployment(db, &build.build_id, deploying_user_id)
             .await
             .map_err(|e| {
                 format!(
@@ -191,14 +211,9 @@ pub async fn enqueue_redeploy_for_project_reactivation(
                 )
             })?;
 
-        if let Err(e) = enqueue_deployment_message(conf, build.build_id).await {
-            let runtime_error = format!("Failed to enqueue deployment message: {e}");
-            let _ =
-                crate::db::Build::mark_runtime_failed(db, &build.build_id, &runtime_error).await;
-            return Err(e);
-        }
+        enqueue_deployment_or_mark_failed(db, conf, &build.build_id).await?;
     } else {
-        crate::db::Build::activate_build_directly(db, &build.build_id, deploying_user_id)
+        Build::activate_build_directly(db, &build.build_id, deploying_user_id)
             .await
             .map_err(|e| format!("Failed to activate live build during reactivation: {}", e))?;
     }
@@ -1432,6 +1447,55 @@ mod tests {
             Serialization::Json,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_deployment_that_cannot_be_queued_keeps_the_queue_error_off_the_build() {
+        let db = crate::db::test_db().await;
+        let data = crate::db::insert_test_data(&db).await.unwrap();
+        let conf = crate::val!({
+            "queue": {"type": "redis"}, "redis": {"uri": "redis://127.0.0.1:1"}
+        });
+        // A project of its own, so this is its latest build.
+        let project_id = Uuid::now_v7();
+        crate::db::Project::insert_project(&db, &project_id, &data.env_id, "queue", &data.user_id)
+            .await
+            .unwrap();
+        let build_id = Uuid::now_v7();
+        Build::insert_build(
+            &db,
+            &build_id,
+            &project_id,
+            "bundle",
+            1,
+            Build::BUILD_TYPE_BUNDLE,
+            &data.user_id,
+        )
+        .await
+        .unwrap();
+
+        // Directly, as a deploy does, then through a project's reactivation.
+        Build::request_bundle_deployment(&db, &build_id, &data.user_id)
+            .await
+            .unwrap();
+        let direct = enqueue_deployment_or_mark_failed(&db, &conf, &build_id).await;
+        let deployed = Build::get_build(&db, &build_id).await.unwrap();
+        let reactivated =
+            enqueue_redeploy_for_project_reactivation(&db, &conf, &project_id, &data.user_id)
+                .await
+                .map(|_| ());
+        let redeployed = Build::get_build(&db, &build_id).await.unwrap();
+
+        for (result, build) in [(direct, deployed), (reactivated, redeployed)] {
+            // The caller logs the queue's own error.
+            let error = result.unwrap_err();
+            assert!(error.contains("Redis"), "{error}");
+            assert_eq!(build.runtime_status, Build::RUNTIME_STATUS_FAILED);
+            assert_eq!(
+                build.runtime_error.as_deref(),
+                Some(Build::DEPLOYMENT_NOT_QUEUED)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

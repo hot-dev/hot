@@ -321,11 +321,13 @@ async fn rebuild(
     Build::request_bundle_deployment(db, &new_build_id, &deployed_by)
         .await
         .map_err(|e| format!("Cannot request the deployment: {e}"))?;
-    if let Err(error) = crate::lang::event::enqueue_deployment_message(conf, new_build_id).await {
-        let error = format!("Cannot queue the deployment: {error}");
-        let _ = Build::mark_runtime_failed(db, &new_build_id, &error).await;
-        return Err(error);
-    }
+    crate::lang::event::enqueue_deployment_or_mark_failed(db, conf, &new_build_id)
+        .await
+        .map_err(|error| {
+            // A failure's text is emailed to the organization's admins.
+            tracing::error!(build_id = %new_build_id, "Cannot queue the deployment: {error}");
+            Build::DEPLOYMENT_NOT_QUEUED.to_string()
+        })?;
     Ok(Some(new_build_id))
 }
 
@@ -625,10 +627,9 @@ fn (event) { greet("there") }
             .len()
     }
 
-    #[tokio::test]
-    async fn redeploys_what_builds_and_leaves_what_fails() {
-        let db = crate::db::test_db().await;
-        let DatabasePool::Sqlite(pool) = &db else {
+    /// The organization Acme with a production environment, and its user's id.
+    async fn insert_acme(db: &DatabasePool) -> (Uuid, Uuid, Uuid) {
+        let DatabasePool::Sqlite(pool) = db else {
             unreachable!()
         };
         let (org, env, user) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
@@ -643,6 +644,51 @@ fn (event) { greet("there") }
         .execute(pool)
         .await
         .unwrap();
+        (org, env, user)
+    }
+
+    #[tokio::test]
+    async fn a_redeployment_that_cannot_be_queued_reports_no_queue_details() {
+        let db = crate::db::test_db().await;
+        let (org, env, user) = insert_acme(&db).await;
+        let work = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::LocalBuildStorage::new(work.path().join("builds"));
+        let conf = crate::val!({
+            "queue": {"type": "redis"}, "redis": {"uri": "redis://127.0.0.1:1"}
+        });
+        deploy_earlier_major(
+            &db,
+            &conf,
+            &storage,
+            work.path(),
+            org,
+            env,
+            user,
+            "good",
+            SOURCE,
+        )
+        .await;
+
+        let reports = redeploy_with_storage(&db, &conf, &storage, &RedeployOptions::default())
+            .await
+            .unwrap();
+        let [
+            RedeployReport {
+                result: RedeployResult::Failed { reason, .. },
+                ..
+            },
+        ] = &reports[..]
+        else {
+            panic!("{reports:?}")
+        };
+        // This is the text the organization's admins are emailed.
+        assert_eq!(reason, Build::DEPLOYMENT_NOT_QUEUED);
+    }
+
+    #[tokio::test]
+    async fn redeploys_what_builds_and_leaves_what_fails() {
+        let db = crate::db::test_db().await;
+        let (org, env, user) = insert_acme(&db).await;
         let work = tempfile::TempDir::new().unwrap();
         let storage = crate::storage::LocalBuildStorage::new(work.path().join("builds"));
         let conf = crate::val!({"queue": {"type": "memory"}});

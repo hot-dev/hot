@@ -1149,9 +1149,9 @@ async fn deploy_via_database(build_uuid: Uuid, conf: &Val, strict: bool) -> Resu
     if build.is_bundle() {
         // Enqueue a DeploymentMessage so the worker prepares the bundle, loads
         // manifest runtime data, and performs final activation atomically.
-        if let Err(e) = hot::lang::event::enqueue_deployment_message(conf, build_uuid).await {
-            let runtime_error = format!("Failed to enqueue deployment message: {e}");
-            let _ = hot::db::Build::mark_runtime_failed(&db, &build_uuid, &runtime_error).await;
+        if let Err(e) =
+            hot::lang::event::enqueue_deployment_or_mark_failed(&db, conf, &build_uuid).await
+        {
             eprintln!(
                 "  Warning: bundle deployment marked failed because worker message enqueue failed: {}",
                 e

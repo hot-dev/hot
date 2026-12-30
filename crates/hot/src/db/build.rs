@@ -448,6 +448,10 @@ impl Build {
     pub const RUNTIME_STATUS_FAILED: &'static str = "failed";
     pub const RUNTIME_STATUS_SUPERSEDED: &'static str = "superseded";
 
+    /// The stored error of a build whose deployment never reached the queue.
+    pub const DEPLOYMENT_NOT_QUEUED: &'static str =
+        "Deployment could not be queued. Try deploying again.";
+
     pub fn runtime_version_warning(&self) -> Option<crate::version::RuntimeVersionWarning> {
         if !self.is_bundle() {
             return None;
@@ -505,6 +509,13 @@ impl Build {
         match self.runtime_error.as_deref() {
             Some("Build manifest data could not be loaded") => {
                 version_error.or_else(|| self.runtime_error.clone())
+            }
+            // Hot 3.0.34 and earlier stored the queue's own error.
+            Some(error)
+                if error.starts_with("Failed to enqueue deployment message: ")
+                    || error.starts_with("Cannot queue the deployment: ") =>
+            {
+                Some(Self::DEPLOYMENT_NOT_QUEUED.to_string())
             }
             Some(runtime_error) => Some(runtime_error.to_string()),
             None => version_error,
@@ -2351,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_display_error_replaces_generic_manifest_error_with_version_error() {
+    fn runtime_display_error_replaces_generic_manifest_and_queue_errors() {
         let now = Utc::now();
         let runtime_version = crate::version::current_runtime_version();
         let runtime_major = runtime_version
@@ -2360,7 +2371,7 @@ mod tests {
             .and_then(|major| major.parse::<u64>().ok())
             .unwrap_or(0);
         let incompatible_version = format!("{}.0.0", runtime_major + 1);
-        let build = Build {
+        let mut build = Build {
             build_id: Uuid::now_v7(),
             project_id: Uuid::now_v7(),
             hash: "test-hash".to_string(),
@@ -2391,6 +2402,18 @@ mod tests {
                 "Build is incompatible with this Hot runtime: Bundle engine version {incompatible_version} is incompatible with runtime {runtime_version}; major versions must match"
             ))
         );
+
+        // Builds that Hot 3.0.34 and earlier couldn't queue.
+        for stored in [
+            "Failed to enqueue deployment message: Failed to connect to Redis: queue.internal",
+            "Cannot queue the deployment: Failed to connect to Redis: queue.internal",
+        ] {
+            build.runtime_error = Some(stored.to_string());
+            assert_eq!(
+                build.runtime_display_error_message().as_deref(),
+                Some(Build::DEPLOYMENT_NOT_QUEUED)
+            );
+        }
     }
 
     #[tokio::test]
