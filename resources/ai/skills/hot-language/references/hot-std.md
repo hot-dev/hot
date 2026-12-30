@@ -49,13 +49,13 @@ Math functions accept both `Int` and `Dec`. When mixing types, the result is `De
 add fn (...rest: Int | Dec): Int | Dec                  // Addition; add() is 0
 sub fn (x: Int | Dec, ...rest: Int | Dec): Int | Dec    // Subtraction; sub(x) negates
 mul fn (...rest: Int | Dec): Int | Dec                  // Multiplication; mul() is 1
-div fn (x: Int | Dec, y: Int | Dec, ...rest: Int | Dec): Int | Dec  // Division
-mod fn (x: Int | Dec, y: Int | Dec): Int | Dec          // Remainder
+div fn (x: Int | Dec, y: Int | Dec, ...rest: Int | Dec): Int | Dec  // Division; div(7, 2) is 3.5, Int(div(7, 2)) is 3
+mod fn (x: Int | Dec, y: Int | Dec): Int | Dec          // Remainder, with the sign of x
 pow fn (base: Int | Dec, exp: Int | Dec): Int | Dec     // Exponentiation
 abs fn (x: Int | Dec): Int | Dec                        // Absolute value (not in source, but in runtime)
 min fn (x: Int | Dec, ...rest: Int | Dec): Int | Dec    // Minimum
 max fn (x: Int | Dec, ...rest: Int | Dec): Int | Dec    // Maximum
-round fn (x: Int | Dec): Int                            // Round to nearest integer
+round fn (x: Int | Dec): Int                            // Round to nearest integer; round(2.5) is 2, round(3.5) is 4
 floor fn (x: Int | Dec): Int                            // Round down
 ceil fn (x: Int | Dec): Int                             // Round up
 is-zero fn (x: Int | Dec): Bool                         // true if x is 0

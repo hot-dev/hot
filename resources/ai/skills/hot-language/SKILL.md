@@ -9,7 +9,7 @@ description: >
   languages - always check these references before writing Hot code.
 metadata:
   author: hotdev
-  version: "1.7.0"
+  version: "1.8.0"
   license: Apache-2.0
 ---
 
@@ -37,10 +37,14 @@ wrong code:**
 | `if (x) { } else { }` | `if(x, then, else)` or `cond` flow | No if/else blocks: `if` is a function, and `if (x) {` binds a variable named `if` |
 | `for x in items` | `map(items, ...)` or `for-each(iter, ...)` | No loops |
 | `items.0` | `items[0]` | Use brackets for array indexing |
+| `items[add(i, 1)]` | `get(items, add(i, 1))` | Brackets take only a name or a literal |
+| `div(7, 2)` for `3` | `Int(div(7, 2))` | `div` keeps the fraction: `div(7, 2)` is `3.5` |
 | `add (1, 2)` | `add(1, 2)` | A space before `(` never calls: `add (1, 2)` binds a variable named `add` |
 | `{x}` for a map | `{x,}` or `{x: x}` | Single-key punning needs comma |
 | `map(gs, filter(%, gt(%, 0)))` | `map(gs, filter(%, (n) { gt(n, 0) }))` | No nested implicit `%` lambdas (`nested-placeholder`) |
 | `(a, b)` then `{` on the next line | `(a, b) {` | A lambda's `{` goes on the line of its `)` |
+| `(acc, _) { ... }` | `(acc, n) { ... }` | `_` can't name a parameter: name it, even if unused |
+| `fn (a) { ... }` then `fn (a, b) { ... }` | `fn (a) { ... }, (a, b) { ... }` | One `fn`, with a comma between versions. A second `fn` is silently dropped |
 
 `hot check` warns (`binding-shadows-function`) when a spaced-paren binding
 shadows a function, and `hot test` warns about a test with no assertions.
@@ -78,7 +82,9 @@ function's `{` may also start the next line; a lambda's may not.
   deferred computation. Bind `do value` before reusing it if evaluating it
   may be expensive or effectful.
 - Prefer `map`, `filter`, `reduce`, iterators, and `for-each` for iteration.
-  Recursive calls are stack-safe only when they are genuinely in tail position.
+  Recursion is stack-safe only when a function calls itself in tail position.
+  Any other recursion, including two functions that call each other, fails at
+  a depth of 4,096. See [Loops](#loops).
 - Closed literal unions are enforced at runtime at every boundary
   (parameters, typed fields, constructors, returns, updates). A value outside
   the union is `Err(ConstraintError.Violation)`. Declare a union `open` when
@@ -161,6 +167,46 @@ fetch-all fn parallel (id: Str): All<Map> {
     user ::http/get(`/users/${id}`)
     posts ::http/get(`/users/${id}/posts`)
 }
+```
+
+Versions of one function share a single `fn`, separated by commas. The same
+goes for the constructors of a type:
+
+```hot
+scaled fn
+(n: Int): Int { scaled(n, 10) },
+(n: Int, by: Int): Int { mul(n, by) }
+```
+
+### Loops
+
+Hot has no loop statement. For a known number of steps, `reduce` over a
+`range` and keep what changes in the accumulator, as a Map if it is several
+values:
+
+```hot
+factorial fn (n: Int): Int {
+    reduce(range(1, add(n, 1)), (acc, i) { mul(acc, i) }, 1)
+}
+
+fibonacci fn (n: Int): Int {
+    pair reduce(range(0, n), (p, i) { {a: p.b, b: add(p.a, p.b)} }, {a: 0, b: 1})
+    pair.a
+}
+```
+
+To stop on a condition, write a function that calls itself, with the state as
+its parameters. The call must be the whole result of its branch, which makes
+it run in constant stack space:
+
+```hot
+collatz-steps fn cond (n: Int, steps: Int): Int {
+    eq(n, 1) => { steps }
+    eq(mod(n, 2), 0) => { collatz-steps(Int(div(n, 2)), add(steps, 1)) }
+    => { collatz-steps(add(mul(n, 3), 1), add(steps, 1)) }
+}
+
+steps collatz-steps(27, 0)  // 111
 ```
 
 ### Flows
@@ -355,9 +401,39 @@ See the [examples/](examples/) directory for working Hot code:
 hot dev             # Start dev server (watches for changes)
 hot run file.hot    # Run a Hot file
 hot check           # Type check the project
+hot check file.hot  # Type check one file
 hot test            # Run tests
 hot repl            # Interactive REPL
 hot deploy          # Deploy to Hot cloud
+```
+
+Run `hot check` before you call a program finished. `hot fmt --check` looks at
+layout only: it passes a file that calls a function that doesn't exist.
+
+### Input and Output of `hot run`
+
+`hot run` takes a file and no arguments for the program. Pass input another
+way:
+
+- **An environment variable:** `WHO=Ada hot run hello.hot`, read with
+  `::hot::env/get("WHO", "nobody")`.
+- **A context variable:** `hot run hello.hot --ctx my.ctx.hot`, read with
+  `::hot::ctx/get("who")`. The file is Hot code that calls
+  `::hot::ctx/set({who: "Ada"})`. Use this for secrets.
+- **A file or standard input, outside a project only:**
+  `read-file("input.txt")` reads from the current directory, and
+  `read-file("/dev/stdin")` reads piped text on macOS and Linux. In a project,
+  `read-file` reads Hot's file storage and finds neither.
+
+`hot run` also prints the program's last value after its output. End the file
+with `null` to print only what the program prints:
+
+```hot
+::hello ns
+
+who ::hot::env/get("WHO", "nobody")
+println(`Hello, ${who}!`)
+null
 ```
 
 ## See Also
