@@ -36,6 +36,23 @@ $env:HOT_VERSION = "2.3.0"; irm https://get.hot.dev/install.ps1 | iex
 
 Pinned installs are useful when you need to finish database migrations with an older release line before moving to a newer major version.
 
+## Upgrading from Hot 3.0.34 to 3.0.35 {#upgrading-from-3-0-34-to-3-0-35}
+
+**No database migrations.** 3.0.35 runs on a 3.0.34 database as is. Replace the binaries and restart. A worker compiles each build once more when it first loads it.
+
+The [3.0.35 release notes](https://github.com/hot-dev/hot/releases/tag/v3.0.35) list every change. There is nothing to change in your configuration.
+
+**What to check in your code:**
+
+Run `hot check`. It has two new warnings, which fail the check if you use `--check.deny-warnings`:
+
+- **`duplicate-overload`:** two versions of a function take the same parameter types, and only the last is called. Remove one, or give it the name it was meant to have.
+- **`unnamed-function`:** a top-level `fn` has no name above it. Give it one.
+
+A top-level `meta` after a function now describes that function. Until now it defined a variable named `meta`. If your code reads that variable, give it another name.
+
+If you write functions with [a `fn` for each version](/docs/language/functions), run them on 3.0.35 or later. Older releases drop every version after the first without a warning. Commas between versions work in all releases.
+
 ## Upgrading from Hot 3.0.33 to 3.0.34 {#upgrading-from-3-0-33-to-3-0-34}
 
 **Migrations 068 and 069.** Run `hot db migrate` with the 3.0.34 CLI, and let it finish, before you start the 3.0.34 binaries. On PostgreSQL they refuse to start on a database without these migrations.

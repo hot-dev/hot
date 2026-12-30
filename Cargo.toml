@@ -1,5 +1,5 @@
 [workspace.package]
-version = "3.0.34"
+version = "3.0.35"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/hot-dev/hot"
