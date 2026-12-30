@@ -131,6 +131,18 @@ describe fn
 (name: Str): Str { name }
 ```
 
+Write `fn` once and put a comma between the versions. A second `fn` starts a
+nameless function that nothing can call, so its version is silently missing:
+`hot check` doesn't report it.
+
+<!-- hot-check: skip -->
+```hot
+// WRONG: greet has no two-argument version
+greet
+fn (name: Str): Str { `Hello, ${name}!` }
+fn (name: Str, title: Str): Str { `Hello, ${title} ${name}!` }
+```
+
 Variadic parameters use `...` and must come last:
 
 ```hot
@@ -166,6 +178,9 @@ total reduce(items, (
 
 A lambda's `{` must be on the same line as its closing `)`. With `{` on the
 next line, the parentheses are not a parameter list.
+
+`_` is not a parameter name. Name a parameter you don't use, as in
+`(acc, i) { add(acc, 1) }`.
 
 ### Placeholder Lambdas (`%`)
 
@@ -308,6 +323,22 @@ Hot has no infix operators. Use functions instead:
 | `!a` | `not(a)` | `not(true)` → `false` |
 | `-a` | `sub(0, a)` | `sub(0, 5)` → `-5` (there is no `neg`; a literal `-5` is fine) |
 
+### Whole-Number Division
+
+`div` of two Ints is an Int only when it comes out even. Otherwise it is a
+Dec: `div(6, 2)` is `3` and `div(7, 2)` is `3.5`. Turn it into an Int
+explicitly:
+
+| Call | 7 by 2 | -7 by 2 | Rounds |
+|------|--------|---------|--------|
+| `Int(div(a, b))` | `3` | `-3` | toward zero |
+| `floor(div(a, b))` | `3` | `-4` | down |
+| `round(div(a, b))` | `4` | `-4` | to the nearest, a half to the even one: `round(2.5)` is `2` |
+| `mod(a, b)` | `1` | `-1` | the remainder that goes with `Int(div(a, b))` |
+
+`mod` takes the sign of `a`. For an index that wraps around, use
+`mod(add(mod(a, b), b), b)`, which is never negative when `b` is positive.
+
 ## Conditionals
 
 ### if Function
@@ -340,6 +371,21 @@ numbers [1, 2, 3, 4, 5]
 first numbers[0]        // Use brackets, not dot notation
 len length(numbers)     // 5
 ```
+
+Brackets take a literal or a name. For an index you work out, use `get`, or
+bind it to a name first:
+
+```hot
+numbers [1, 2, 3, 4, 5]
+i 1
+second numbers[i]                  // 2
+third get(numbers, add(i, 1))      // 3; numbers[add(i, 1)] is a parse error
+last-i sub(length(numbers), 1)
+final numbers[last-i]              // 5
+```
+
+Past either end, both give `null`. `get` takes a default as well:
+`get(numbers, 9, 0)` is `0`. A negative index doesn't count from the end.
 
 ### Maps
 
