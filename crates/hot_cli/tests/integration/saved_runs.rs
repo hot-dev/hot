@@ -133,13 +133,14 @@ area fn match (shape: Shape): Int {
 
 scaled
 meta { doc: "Scales.", core: false }
-fn (n: Int, by: Int): Int { mul(n, by) }
-fn (n: Int): Int { scaled(n, 10) }
+fn
+(n: Int, by: Int): Int { mul(n, by) },
+(n: Int): Int { scaled(n, 10) }
 
 either fn (test: Any, lazy then: Any): Any { if(test, do then, "neither") }
 
 origin Point({x: 1, y: 2})
-by-name ::hot::lang/call(::varied/scaled, [4, 10])
+by-name ::hot::lang/call(::varied/scaled, [4])
 offset 7
 
 println(add(origin.x, origin.y))
