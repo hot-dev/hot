@@ -3,11 +3,15 @@
 //! * [`bytecode_cache`] — the on-disk bytecode/program cache (file format, IO).
 //! * [`paths`]          — canonical filesystem layout used by the cache.
 //! * [`unit_cache`]     — per-source-unit cache entries and invalidation.
+//! * [`latest`]         — one file per question, with its latest answer.
+//! * [`shared`]         — parts of a program that are read late or never.
 //! * [`ast_cache`]      — pre-built `HotAst` caching for fast cached execution.
 
 pub mod ast_cache;
 pub mod bytecode_cache;
+pub(crate) mod latest;
 pub mod paths;
+pub mod shared;
 pub mod unit_cache;
 
 /// How long an untouched cache file survives before opportunistic pruning.

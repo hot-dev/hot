@@ -194,6 +194,18 @@ pub fn get_bytecode_cache_dir() -> PathBuf {
     get_cache_root_dir().join("bytecode")
 }
 
+/// Get the directory of the programs `hot run` saved (.hot/cache/run/), one
+/// file per script.
+pub fn get_run_cache_dir() -> PathBuf {
+    get_cache_root_dir().join("run")
+}
+
+/// Get the directory of what live builds read from their sources
+/// (.hot/cache/live/), one file per project.
+pub fn get_live_build_cache_dir() -> PathBuf {
+    get_cache_root_dir().join("live")
+}
+
 /// Get the unit cache directory (.hot/cache/unit/).
 /// Used by `UnitCache` for per-unit (package/source) parsed AST storage.
 pub fn get_unit_cache_dir() -> PathBuf {

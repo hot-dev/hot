@@ -77,6 +77,13 @@ pub(super) struct NativeWrappers {
     disabled: bool,
 }
 
+impl NativeWrappers {
+    /// Forget what a name reached, as more functions have names now.
+    pub(super) fn forget_names(&mut self) {
+        self.by_name.clear();
+    }
+}
+
 /// How a call of a function may end without running it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectPath {

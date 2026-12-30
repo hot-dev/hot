@@ -13,6 +13,7 @@
 // receives a `FunctionRef`, extracts the name, and returns the cached
 // `{input-schema: ..., output-schema: ...}` map.
 
+use crate::lang::cache::shared::{ReadLater, Shared};
 use crate::lang::hot::r#type::HotResult;
 use crate::lang::runtime::function_ref::{FunctionRef, extract_function_ref};
 use crate::val::Val;
@@ -63,26 +64,53 @@ pub struct ToolSchemaRegistry {
 /// Generalized alias matching the new `extract_tool_specs` terminology.
 pub type ToolSpecRegistry = ToolSchemaRegistry;
 
-static REGISTRY: OnceLock<RwLock<Arc<ToolSchemaRegistry>>> = OnceLock::new();
+/// A program's registry, shared without cloning. It has a schema for every
+/// function of the program and most runs read none, so it is made, or decoded
+/// from a cache entry, when something reads it.
+pub type SharedToolSpecs = Shared<ToolSchemaRegistry>;
 
-fn registry_lock() -> &'static RwLock<Arc<ToolSchemaRegistry>> {
+impl ReadLater for ToolSchemaRegistry {
+    const NAME: &'static str = "a saved tool registry";
+
+    fn decode(encoded: &[u8]) -> Result<Self, String> {
+        let data = zstd::decode_all(encoded).map_err(|e| e.to_string())?;
+        postcard::from_bytes(&data).map_err(|e| e.to_string())
+    }
+}
+
+/// Encode a registry for a bytecode cache entry, compressed on its own so
+/// that loading the entry doesn't unpack it.
+pub(crate) fn encode_registry(registry: &SharedToolSpecs) -> Result<Vec<u8>, String> {
+    if let Some(encoded) = registry.encoded_bytes() {
+        return Ok(encoded);
+    }
+    let data = postcard::to_allocvec::<ToolSchemaRegistry>(registry)
+        .map_err(|e| format!("Failed to encode the tool registry: {e}"))?;
+    zstd::encode_all(data.as_slice(), 1)
+        .map_err(|e| format!("Failed to compress the tool registry: {e}"))
+}
+
+static REGISTRY: OnceLock<RwLock<SharedToolSpecs>> = OnceLock::new();
+
+fn registry_lock() -> &'static RwLock<SharedToolSpecs> {
     REGISTRY.get_or_init(RwLock::default)
 }
 
 thread_local! {
-    static THREAD_REGISTRY: RefCell<Option<Arc<ToolSchemaRegistry>>> = const { RefCell::new(None) };
+    static THREAD_REGISTRY: RefCell<Option<SharedToolSpecs>> = const { RefCell::new(None) };
 }
 
 /// Exact execution metadata, restored on return or unwind. Even an empty
 /// registry is authoritative and must never fall back to another build.
 /// The guard cannot move between threads because its authority is thread-local.
 pub struct ThreadRegistryGuard {
-    previous: Option<Arc<ToolSchemaRegistry>>,
+    previous: Option<SharedToolSpecs>,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl ThreadRegistryGuard {
-    pub fn install(registry: Arc<ToolSchemaRegistry>) -> Self {
+    pub fn install(registry: impl Into<SharedToolSpecs>) -> Self {
+        let registry = registry.into();
         Self {
             previous: THREAD_REGISTRY.with(|slot| slot.replace(Some(registry))),
             _thread_bound: PhantomData,
@@ -104,11 +132,11 @@ fn update_registry(update: impl FnOnce(&mut ToolSchemaRegistry)) {
     let mut update = Some(update);
     THREAD_REGISTRY.with(|slot| {
         if let Some(registry) = slot.borrow_mut().as_mut() {
-            update.take().unwrap()(Arc::make_mut(registry));
+            update.take().unwrap()(registry.make_mut());
         }
     });
     if let Some(update) = update {
-        update(Arc::make_mut(&mut registry_lock().write()));
+        update(registry_lock().write().make_mut());
     }
 }
 
@@ -125,7 +153,7 @@ pub fn replace_registry(registry: ToolSchemaRegistry) {
 
 /// The current scope's metadata as it is now, shared rather than copied: it
 /// has an entry for every function of a program.
-pub fn get_registry() -> Arc<ToolSchemaRegistry> {
+pub fn get_registry() -> SharedToolSpecs {
     THREAD_REGISTRY
         .with(|slot| slot.borrow().clone())
         .unwrap_or_else(|| registry_lock().read().clone())
@@ -455,17 +483,17 @@ mod tests {
 
     #[test]
     fn a_snapshot_is_shared_until_a_branch_writes() {
-        let _run = ThreadRegistryGuard::install(Arc::default());
+        let _run = ThreadRegistryGuard::install(ToolSchemaRegistry::default());
         put_entry(fixture_entry("::run/tool"));
         let snapshot = get_registry();
-        assert!(Arc::ptr_eq(&snapshot, &get_registry()));
+        assert!(snapshot.ptr_eq(&get_registry()));
         {
             let _branch = ThreadRegistryGuard::install(snapshot.clone());
             put_entry(fixture_entry("::branch/tool"));
             assert_eq!(get_registry().entries.len(), 2);
         }
         assert_eq!(snapshot.entries.len(), 1);
-        assert!(Arc::ptr_eq(&snapshot, &get_registry()));
+        assert!(snapshot.ptr_eq(&get_registry()));
     }
 
     #[test]
@@ -474,10 +502,10 @@ mod tests {
         outer
             .entries
             .insert("::outer/tool".into(), fixture_entry("::outer/tool"));
-        let outer = Arc::new(outer);
+        let outer = SharedToolSpecs::new(outer);
         let _outer = ThreadRegistryGuard::install(outer.clone());
         {
-            let _inner = ThreadRegistryGuard::install(Arc::new(ToolSchemaRegistry::default()));
+            let _inner = ThreadRegistryGuard::install(ToolSchemaRegistry::default());
             assert!(matches!(
                 schema_from_fn(&[Val::from("::outer/tool")]),
                 HotResult::Err(_)

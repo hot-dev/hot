@@ -415,10 +415,12 @@ async fn initialize_database(
 /// empty one the local identity. Only a project's local SQLite file
 /// qualifies. PostgreSQL is never migrated implicitly, and authorization or
 /// profile errors still fail.
+///
+/// Returns the pool this opened, if it did, for the command to go on with.
 pub(crate) async fn prepare_local_database(
     conf: &Val,
     providers: &crate::CliProviders,
-) -> Result<(), String> {
+) -> Result<Option<hot::db::DatabasePool>, String> {
     prepare_local_database_in(
         conf,
         hot::lang::cache::paths::has_project_config(),
@@ -431,9 +433,9 @@ async fn prepare_local_database_in(
     conf: &Val,
     in_project: bool,
     providers: &crate::CliProviders,
-) -> Result<(), String> {
+) -> Result<Option<hot::db::DatabasePool>, String> {
     let Some(path) = local_sqlite_database(conf, in_project) else {
-        return Ok(());
+        return Ok(None);
     };
     if !path.exists() {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
@@ -442,7 +444,7 @@ async fn prepare_local_database_in(
         }
         eprintln!("Creating the project database at {}", path.display());
         initialize_database(conf, InitOutput::Quiet, providers).await?;
-        return Ok(());
+        return Ok(None);
     }
     let pending = hot::db::pending_sqlite_migrations(&hot::db::get_db_uri_from_conf(conf))
         .await
@@ -460,28 +462,29 @@ async fn prepare_local_database_in(
             if pending.len() == 1 { "" } else { "s" }
         );
         initialize_database(conf, InitOutput::Quiet, providers).await?;
-        return Ok(());
+        return Ok(None);
     }
-    seed_empty_database(conf).await
+    seed_empty_database(conf).await.map(Some)
 }
 
 /// Give a migrated database with no organizations or users the local
 /// identity, as `hot init` does. A database migrated by `hot db migrate`
-/// alone has none yet. A database with any data is left alone.
-pub(crate) async fn seed_empty_database(conf: &Val) -> Result<(), String> {
-    let db = hot::db::create_db_pool(conf)
+/// alone has none yet. A database with any data is left alone. Returns the
+/// pool it opened, which has no scope yet.
+pub(crate) async fn seed_empty_database(conf: &Val) -> Result<hot::db::DatabasePool, String> {
+    let pool = hot::db::create_db_pool(conf)
         .await
-        .map_err(|e| format!("Failed to connect to database: {e}"))?
-        .with_scope(hot::db::DatabaseScope::Bootstrap(
-            hot::db::BootstrapOperation::Onboarding,
-        ));
+        .map_err(|e| format!("Failed to connect to database: {e}"))?;
+    let db = pool.with_scope(hot::db::DatabaseScope::Bootstrap(
+        hot::db::BootstrapOperation::Onboarding,
+    ));
     let (org_count, user_count) = hot::db::check_default_data_exists(&db)
         .await
         .map_err(|e| format!("Failed to check existing data: {e}"))?;
     if org_count == 0 && user_count == 0 {
         initialize_profile(&db, conf).await?;
     }
-    Ok(())
+    Ok(pool)
 }
 
 /// The configured database file to create on first use: a local SQLite file,
@@ -621,7 +624,8 @@ mod tests {
         );
         let error = prepare_local_database_in(&conf, true, &crate::CliProviders::default())
             .await
-            .unwrap_err();
+            .err()
+            .expect("an unreadable database must fail");
         assert!(error.contains("must be provisioned"), "{error}");
     }
 

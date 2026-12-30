@@ -19,13 +19,14 @@
 use super::discover::{
     DiscoveredUnit, LoadedUnit, Namespaces, NsMergePolicy, SourceText, SourceTexts,
     declares_anything, discover_compilation_units, load_units, loaded_unit_namespaces,
-    merge_namespace, merge_units, parse_files_parallel, parse_text, parse_units_with_cache,
-    remember_loaded_unit,
+    merge_namespace, merge_units, parse_files_of, parse_files_parallel, parse_text,
+    parse_units_with_cache, remember_loaded_unit,
 };
 use super::{
     CompilationArtifacts, ContextValidationPolicy, Engine, ExecutionWithArtifacts,
     ExtractedHandlers, PipelineMode,
 };
+use crate::lang::cache::bytecode_cache::{CachedBytecode, CachedBytecodeArtifacts};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -211,9 +212,216 @@ impl OverlayCheck {
     }
 }
 
+/// The configuration extraction resolves dependencies with when it is given
+/// none: the project's name, which brings in hot-std.
+fn conf_of_name_only(project_name: &str) -> crate::val::Val {
+    crate::val::val!({
+        "project": {
+            "name": project_name
+        }
+    })
+}
+
+/// What a run is given besides its program.
+struct RunServices {
+    emitter: Option<Arc<dyn crate::lang::emitter::EngineEventEmitter>>,
+    execution_context: Option<crate::lang::event::ExecutionContext>,
+    event_publisher: Option<Arc<dyn crate::lang::event::EventPublisher>>,
+    context_storage: Option<AHashMap<String, crate::val::Val>>,
+    database_pool: Option<Arc<crate::db::DatabasePool>>,
+    file_storage: Option<Arc<dyn crate::file_storage::FileStorage>>,
+    store: Option<Arc<dyn crate::store::Store>>,
+    embedding_provider: Option<Arc<dyn crate::store::embedding::EmbeddingProvider>>,
+}
+
+impl RunServices {
+    /// Hand them to the `vm` that will run the program, with what the program
+    /// declares about its context variables.
+    fn give_to(
+        self,
+        vm: &mut crate::lang::VirtualMachine,
+        ctx_defaults: AHashMap<String, crate::val::Val>,
+        secret_keys: AHashSet<String>,
+    ) {
+        if let Some(emitter) = self.emitter {
+            vm.set_emitter(emitter);
+        }
+        if let Some(execution_context) = self.execution_context {
+            vm.set_execution_context(execution_context);
+        }
+        if let Some(event_publisher) = self.event_publisher {
+            vm.set_event_publisher(event_publisher);
+        }
+        // Pre-loaded context variables, then the defaults of those not set
+        if let Some(context_storage) = self.context_storage {
+            vm.context_storage = context_storage;
+        }
+        vm.apply_ctx_defaults(ctx_defaults);
+        // Set secret keys (all keys that are not marked visible)
+        vm.secret_keys = secret_keys;
+        vm.sync_secret_keys_to_execution_context();
+
+        if let Some(db_pool) = self.database_pool {
+            vm.set_database_pool(db_pool);
+        }
+        if let Some(storage) = self.file_storage {
+            vm.set_file_storage(storage);
+        }
+        if let Some(store) = self.store {
+            vm.set_store(store);
+        }
+        if let Some(provider) = self.embedding_provider {
+            vm.set_embedding_provider(provider);
+        }
+    }
+
+    /// Run the program `vm` holds.
+    fn run(
+        self,
+        mut vm: crate::lang::VirtualMachine,
+        ctx_defaults: AHashMap<String, crate::val::Val>,
+        secret_keys: AHashSet<String>,
+        saved_run: Option<super::saved::SavedRun>,
+    ) -> Result<crate::val::Val, String> {
+        self.give_to(&mut vm, ctx_defaults, secret_keys);
+        let program = Arc::clone(&vm.program);
+        let executed = {
+            let _phase = crate::lang::phase_timing::phase("vm-execute");
+            vm.execute()
+        };
+        if let Some(saved_run) = saved_run
+            && program.whole.is_compiled()
+        {
+            saved_run.note_needs_all();
+        }
+        // The VM tracks the destination of the final value-producing
+        // instruction. That is the program's value even when it is Null: the
+        // namespace's last binding could be a preceding key variable.
+        executed.map_err(|e| {
+            tracing::error!(" Unified Pipeline execution failed: {}", e);
+            format!("Execution failed: {}", e)
+        })
+    }
+
+    /// Run a program that was saved, or was just built to be.
+    fn run_cached(
+        self,
+        cached: Arc<CachedBytecode>,
+        conf: Option<&crate::val::Val>,
+        saved_run: Option<super::saved::SavedRun>,
+    ) -> Result<crate::val::Val, String> {
+        super::leave_to_exit(&cached);
+        let _registry_scopes = (
+            crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(cached.tool_specs.clone()),
+            crate::lang::hot::internal_skill::ThreadRegistryGuard::install(Arc::clone(
+                &cached.skill_specs,
+            )),
+        );
+        let vm = crate::lang::VirtualMachine::new(
+            Arc::clone(&cached.program),
+            Some(Arc::clone(&cached.hot_ast)),
+            Arc::clone(&cached.function_mapping),
+            Arc::clone(&cached.core_functions),
+            Arc::clone(&cached.type_implementations),
+            Arc::clone(&cached.runtime_core_variables),
+            conf.cloned(),
+        );
+        self.run(
+            vm,
+            (*cached.runtime_ctx_defaults).clone(),
+            (*cached.runtime_secret_keys).clone(),
+            saved_run,
+        )
+    }
+}
+
+/// The units of a run, merged and compiled.
+struct CompiledUnits {
+    compiler: crate::lang::Compiler,
+    program: crate::lang::ast::Program,
+    /// The namespaces of the target file and the eval input, last to run.
+    run_namespaces: Vec<String>,
+}
+
+/// The namespaces that hot-std has and no other unit adds to.
+fn namespaces_of_hot_std_alone(
+    units: &[DiscoveredUnit],
+    loaded: &[LoadedUnit],
+) -> AHashSet<crate::lang::ast::NsPath> {
+    let is_hot_std = |unit: &DiscoveredUnit| {
+        use crate::lang::cache::unit_cache::CompilationUnit;
+        matches!(&unit.unit, CompilationUnit::Package { name, .. } if name == "hot-std")
+    };
+    let (of_hot_std, of_others): (Vec<_>, Vec<_>) = units
+        .iter()
+        .zip(loaded)
+        .partition(|(unit, _)| is_hot_std(unit));
+    let names = |units: Vec<(&DiscoveredUnit, &LoadedUnit)>| {
+        let names = units
+            .into_iter()
+            .flat_map(|(_, loaded)| loaded.namespaces.keys().cloned());
+        names.collect::<AHashSet<_>>()
+    };
+    let of_others = names(of_others);
+    let mut library = names(of_hot_std);
+    library.retain(|path| !of_others.contains(path));
+    library
+}
+
 impl Engine {
     /// Extract event handlers, scheduled functions, MCP tools, webhook endpoints, agent definitions, and context requirements from a compiled project
     pub fn extract_handlers_and_scheduled_functions(
+        src_paths: &[String],
+        project_name: Option<&str>,
+        conf: Option<&crate::val::Val>,
+        color: bool,
+    ) -> Result<ExtractedHandlers, String> {
+        // A live build, which every `hot run` in a project refreshes
+        if let (Some(project_name), None) = (project_name, conf)
+            && let Some(extracted) = Self::extract_for_live_build(
+                crate::lang::cache::paths::get_live_build_cache_dir(),
+                src_paths,
+                project_name,
+            )
+        {
+            return Ok(extracted);
+        }
+        Self::extract_by_parsing(src_paths, project_name, conf, color)
+    }
+
+    /// What [`Self::extract_by_parsing`] finds with no configuration, from
+    /// the caches: what the last live build found, if no file has changed,
+    /// or else from the parsed files that running the project uses too.
+    /// `None` for sources with something wrong, which it reports.
+    fn extract_for_live_build(
+        saved_in: std::path::PathBuf,
+        src_paths: &[String],
+        project_name: &str,
+    ) -> Option<ExtractedHandlers> {
+        let conf = conf_of_name_only(project_name);
+        let units =
+            discover_compilation_units(Some(&conf), Some(project_name), src_paths, &[]).ok()?;
+        let texts = super::saved::read_units(&units);
+        let saved =
+            super::saved::SavedExtraction::of(saved_in, project_name, src_paths, &units, &texts)?;
+        if let Some(extracted) = saved.find() {
+            return Some(extracted);
+        }
+        let loaded: Vec<LoadedUnit> = load_units(&units, &texts, false)
+            .into_iter()
+            .collect::<Result<_, String>>()
+            .ok()?;
+        let (namespaces, _) = merge_units(loaded).ok()?;
+        let program = crate::lang::ast::Program {
+            namespaces,
+            current_namespace: crate::lang::ast::NsPath(vec![]),
+        };
+        let extracted = Self::new().extract_from(program, None, false).ok()?;
+        saved.save(&extracted);
+        Some(extracted)
+    }
+
+    fn extract_by_parsing(
         src_paths: &[String],
         project_name: Option<&str>,
         conf: Option<&crate::val::Val>,
@@ -238,11 +446,7 @@ impl Engine {
             let effective_conf = if let Some(c) = conf {
                 c
             } else {
-                owned_conf = crate::val::val!({
-                    "project": {
-                        "name": project_name
-                    }
-                });
+                owned_conf = conf_of_name_only(project_name);
                 &owned_conf
             };
 
@@ -319,6 +523,19 @@ impl Engine {
                 )?;
             }
         }
+
+        engine.extract_from(program, conf, color)
+    }
+
+    /// Extract from a project's parsed files. This engine's compiler has their
+    /// texts, if errors are to quote them.
+    fn extract_from(
+        self,
+        mut program: crate::lang::ast::Program,
+        conf: Option<&crate::val::Val>,
+        color: bool,
+    ) -> Result<ExtractedHandlers, String> {
+        let mut engine = self;
 
         // Extract core variables first (needed for send target detection of bare send() calls)
         engine
@@ -1581,70 +1798,48 @@ impl Engine {
         Ok((ctx_requirements, call_graph))
     }
 
-    /// Unified pipeline for all operations (run, eval, test, repl)
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_unified_pipeline(
-        src_paths: &[String],
-        test_paths: &[String],
-        conf: Option<&crate::val::Val>,
-        project_name: Option<&str>,
+    /// Compile `units` with the target file and the eval input into one
+    /// program, which the run `run_id` runs. With `leave_out`, the program is
+    /// compiled without the hot-std functions it doesn't name (see
+    /// `compiler::reach`).
+    fn compile_units(
+        units: &[DiscoveredUnit],
+        texts: &SourceTexts,
         target_file: Option<&str>,
         eval_code: Option<&str>,
-        mode: PipelineMode,
-        emitter: Option<Arc<dyn crate::lang::emitter::EngineEventEmitter>>,
-        execution_context: Option<crate::lang::event::ExecutionContext>,
-        event_publisher: Option<Arc<dyn crate::lang::event::EventPublisher>>,
-        context_storage: Option<AHashMap<String, crate::val::Val>>,
-        database_pool: Option<Arc<crate::db::DatabasePool>>,
-        file_storage: Option<Arc<dyn crate::file_storage::FileStorage>>,
-        store: Option<Arc<dyn crate::store::Store>>,
-        embedding_provider: Option<Arc<dyn crate::store::embedding::EmbeddingProvider>>,
-        task_queue: Option<Arc<crate::queue::ProcessingQueue<crate::lang::hot::task::TaskRequest>>>,
-        stream_publisher: Option<Arc<crate::stream::StreamPubSub>>,
+        run_id: Option<uuid::Uuid>,
+        leave_out: bool,
         color: bool,
-        mut warnings_out: Option<&mut crate::lang::errors::CompilerErrors>,
-    ) -> Result<crate::val::Val, String> {
-        tracing::debug!(" Unified Pipeline: Loading Hot dependencies...");
-        tracing::debug!(" Source paths: {:?}", src_paths);
-        tracing::debug!(" Test paths: {:?}", test_paths);
-        tracing::debug!(" Mode: {:?}", mode);
-
-        // Phase 1: Discover compilation units (packages and source paths)
-        tracing::debug!(" Unified Pipeline: Phase 1 - Discovering compilation units...");
-        let units = {
-            let _phase = crate::lang::phase_timing::phase("discover-units");
-            discover_compilation_units(conf, project_name, src_paths, test_paths)?
-        };
-
-        tracing::debug!(
-            " Discovered {} compilation units: {}",
-            units.len(),
-            units
-                .iter()
-                .map(|u| u.unit.id())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-
-        // NOTE: an ad hoc-eval fast path over the precompiled hot-std image
-        // (lang::cache::std_artifact) lived here and was removed after
-        // measurement: it ran ~191ms vs ~60ms for this classic path. The
-        // image removes *compilation* of hot-std, but an eval snippet still
-        // needs the full merged AST resolved and type-checked for
-        // correctness (~110ms), so the image decode (~65ms) was pure
-        // addition. Caching bytecode cannot skip semantic analysis of
-        // arbitrary user code; the AST unit cache (6ms load) plus a normal
-        // compile is strictly cheaper. The seeded compiler extension it used
-        // (Compiler::seed_from_compiled / Engine::execute_eval_extension)
-        // remains in use by the worker, where the build is already resident
-        // in memory and no decode is paid.
-
+    ) -> Result<CompiledUnits, String> {
         // Phase 2: Parse units with per-package caching
         tracing::debug!(" Unified Pipeline: Phase 2 - Parsing with per-package cache...");
-        let (namespaces, parsed_files) = {
+        let loaded_units: Vec<LoadedUnit> = {
             let _phase = crate::lang::phase_timing::phase("load-units");
-            parse_units_with_cache(&units, color)?
+            load_units(units, texts, color)
+                .into_iter()
+                .collect::<Result<_, String>>()?
         };
+        // The target file alone can be a whole unit (`hot run` in a folder with
+        // one Hot file): its namespaces are loaded already.
+        let target_namespaces = target_file.and_then(|target| {
+            let target = std::fs::canonicalize(target).ok()?;
+            units
+                .iter()
+                .zip(&loaded_units)
+                .find(|(discovered, _)| match discovered.files.as_slice() {
+                    [file] => std::fs::canonicalize(file).is_ok_and(|file| file == target),
+                    _ => false,
+                })
+                .map(|(_, loaded)| {
+                    let names = loaded.namespaces.keys().map(ToString::to_string);
+                    names.collect::<Vec<String>>()
+                })
+        });
+        let mut library = match leave_out {
+            true => namespaces_of_hot_std_alone(units, &loaded_units),
+            false => AHashSet::new(),
+        };
+        let (namespaces, parsed_files) = merge_units(loaded_units)?;
 
         tracing::debug!(
             " Loaded {} namespaces from {} units",
@@ -1654,8 +1849,10 @@ impl Engine {
 
         // Handle target file if provided (not cached since it may be an ad-hoc file)
         let mut extra_parsed_files = Vec::new();
-        if let Some(target_file) = target_file {
-            let (parsed, errors) = parse_files_parallel(&[target_file.to_string()], color);
+        if let Some(target_file) = target_file
+            && target_namespaces.is_none()
+        {
+            let (parsed, errors) = parse_files_of(&[target_file.to_string()], texts, color);
             if !errors.is_empty() {
                 return Err(format!(
                     "Parse errors in target file:\n{}",
@@ -1677,7 +1874,7 @@ impl Engine {
         // deduplicated by merge_namespace.
         // The run's own namespaces (the target file's, then the eval
         // input's) run last, so the run's result is their last value.
-        let mut run_namespaces: Vec<String> = Vec::new();
+        let mut run_namespaces: Vec<String> = target_namespaces.unwrap_or_default();
         for parsed in &extra_parsed_files {
             for (ns_path, namespace) in parsed.namespaces.iter() {
                 run_namespaces.push(ns_path.to_string());
@@ -1708,8 +1905,8 @@ impl Engine {
         if let Some(code) = eval_code {
             // Use a unique namespace to prevent conflicts with user code
             // Format: ::hot::$run::run-<short-id> where short-id is last 12 chars of UUID without hyphens
-            let eval_ns = if let Some(ctx) = &execution_context {
-                let run_id_str = ctx.run_id.to_string();
+            let eval_ns = if let Some(run_id) = run_id {
+                let run_id_str = run_id.to_string();
                 let run_id_no_hyphens = run_id_str.replace('-', "");
                 let short_id = if run_id_no_hyphens.len() >= 12 {
                     &run_id_no_hyphens[run_id_no_hyphens.len() - 12..]
@@ -1783,6 +1980,13 @@ impl Engine {
             return Err(String::from("Parse errors:\n") + &eval_parse_errors.join("\n"));
         }
 
+        // What the run adds to a namespace of hot-std is its own.
+        library.retain(|path| !run_namespaces.contains(&path.to_string()));
+        let left_out = {
+            let _phase = crate::lang::phase_timing::phase("leave-out-unnamed");
+            crate::lang::compiler::reach::leave_out_unnamed(&mut combined_program, &library)
+        };
+
         // Phase 1.5: Resolve variable references to namespace functions
         tracing::debug!(" Unified Pipeline: Phase 1.5 - Resolving variable references...");
         {
@@ -1827,25 +2031,9 @@ impl Engine {
             let _phase = crate::lang::phase_timing::phase("compile-program (total)");
             compiler.compile_program(&mut combined_program)
         };
-        match compile_result {
-            Ok(()) => {
-                // Compilation with validation succeeded. Capture non-fatal
-                // deprecation warnings for the caller (scoped to project files)
-                // without failing the check.
-                if let Some(out) = warnings_out.as_deref_mut() {
-                    let project_files = Self::project_source_files(&units);
-                    *out = Self::scope_warnings_to_project(
-                        compiler.take_diagnostics(),
-                        &project_files,
-                    );
-                }
-            }
-            Err(errors) => {
-                let formatted = errors.format_error(color);
-                let error_message = String::from("Compile-time errors found:\n") + &formatted;
-                // tracing::error!(" Unified Pipeline compilation failed: {}", error_message);
-                return Err(error_message);
-            }
+        if let Err(errors) = compile_result {
+            let formatted = errors.format_error(color);
+            return Err(String::from("Compile-time errors found:\n") + &formatted);
         }
 
         // Also check for call-lib validation errors (legacy support)
@@ -1867,25 +2055,172 @@ impl Engine {
                     formatted_errors
                 )
             };
-            // tracing::error!(" Unified Pipeline compilation failed: {}", error_message);
             return Err(error_message);
         }
 
         tracing::debug!(" Compilation successful!");
+        if !left_out.is_empty() {
+            compiler.set_left_out(left_out.put_back(&mut combined_program));
+        }
+
+        Ok(CompiledUnits {
+            compiler,
+            program: combined_program,
+            run_namespaces,
+        })
+    }
+
+    /// Unified pipeline for all operations (run, eval, test, repl)
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_unified_pipeline(
+        src_paths: &[String],
+        test_paths: &[String],
+        conf: Option<&crate::val::Val>,
+        project_name: Option<&str>,
+        target_file: Option<&str>,
+        eval_code: Option<&str>,
+        mode: PipelineMode,
+        emitter: Option<Arc<dyn crate::lang::emitter::EngineEventEmitter>>,
+        execution_context: Option<crate::lang::event::ExecutionContext>,
+        event_publisher: Option<Arc<dyn crate::lang::event::EventPublisher>>,
+        context_storage: Option<AHashMap<String, crate::val::Val>>,
+        database_pool: Option<Arc<crate::db::DatabasePool>>,
+        file_storage: Option<Arc<dyn crate::file_storage::FileStorage>>,
+        store: Option<Arc<dyn crate::store::Store>>,
+        embedding_provider: Option<Arc<dyn crate::store::embedding::EmbeddingProvider>>,
+        task_queue: Option<Arc<crate::queue::ProcessingQueue<crate::lang::hot::task::TaskRequest>>>,
+        stream_publisher: Option<Arc<crate::stream::StreamPubSub>>,
+        color: bool,
+        mut warnings_out: Option<&mut crate::lang::errors::CompilerErrors>,
+    ) -> Result<crate::val::Val, String> {
+        tracing::debug!(" Unified Pipeline: Loading Hot dependencies...");
+        tracing::debug!(" Source paths: {:?}", src_paths);
+        tracing::debug!(" Test paths: {:?}", test_paths);
+        tracing::debug!(" Mode: {:?}", mode);
+
+        // Phase 1: Discover compilation units (packages and source paths)
+        tracing::debug!(" Unified Pipeline: Phase 1 - Discovering compilation units...");
+        let units = {
+            let _phase = crate::lang::phase_timing::phase("discover-units");
+            discover_compilation_units(conf, project_name, src_paths, test_paths)?
+        };
+
+        tracing::debug!(
+            " Discovered {} compilation units: {}",
+            units.len(),
+            units
+                .iter()
+                .map(|u| u.unit.id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+
+        // NOTE: an ad hoc-eval fast path over the precompiled hot-std image
+        // (lang::cache::std_artifact) lived here and was removed after
+        // measurement: it ran ~191ms vs ~60ms for this classic path. The
+        // image removes *compilation* of hot-std, but an eval snippet still
+        // needs the full merged AST resolved and type-checked for
+        // correctness (~110ms), so the image decode (~65ms) was pure
+        // addition. Caching bytecode cannot skip semantic analysis of
+        // arbitrary user code; the AST unit cache (6ms load) plus a normal
+        // compile is strictly cheaper. The seeded compiler extension it used
+        // (Compiler::seed_from_compiled / Engine::execute_eval_extension)
+        // remains in use by the worker, where the build is already resident
+        // in memory and no decode is paid.
+
+        let services = RunServices {
+            emitter,
+            execution_context,
+            event_publisher,
+            context_storage,
+            database_pool,
+            file_storage,
+            store,
+            embedding_provider,
+        };
+
+        // A script that is run again as it was starts from its saved program.
+        let mut texts = SourceTexts::default();
+        let mut saved_run = None;
+        if super::ends_with_its_program()
+            && matches!(mode, PipelineMode::Execute)
+            && eval_code.is_none()
+            && let Some(target_file) = target_file
+        {
+            let _phase = crate::lang::phase_timing::phase("saved-program");
+            texts = super::saved::read_units(&units);
+            texts
+                .entry(target_file.to_string())
+                .or_insert_with(|| SourceText::read(target_file).map_err(|e| e.to_string()));
+            saved_run = super::saved::SavedRun::of(
+                crate::lang::cache::paths::get_run_cache_dir(),
+                target_file,
+                project_name,
+                &units,
+                &texts,
+                services.context_storage.as_ref(),
+                conf.map_or(0, |conf| {
+                    crate::db::SchedulePolicy::from_conf(conf).min_interval_secs
+                }),
+            );
+            if let Some(program) = saved_run.as_mut().and_then(|run| run.find()) {
+                drop(_phase);
+                return services.run_cached(program, conf, saved_run);
+            }
+        }
+
+        let run_id = services.execution_context.as_ref().map(|ctx| ctx.run_id);
+        let compile = |leave_out| {
+            Self::compile_units(
+                &units,
+                &texts,
+                target_file,
+                eval_code,
+                run_id,
+                leave_out,
+                color,
+            )
+        };
+        // Only a program that runs once is compiled without what it doesn't
+        // name. An error may suggest a name that was left out, so what is
+        // reported is the error of the whole program.
+        let compiled = match mode {
+            PipelineMode::Execute if !saved_run.as_ref().is_some_and(|run| run.needs_all()) => {
+                compile(true).or_else(|_| compile(false))
+            }
+            _ => compile(false),
+        };
+        let CompiledUnits {
+            mut compiler,
+            program: combined_program,
+            run_namespaces,
+        } = compiled?;
+        let combined_program = crate::lang::ast::SharedProgram::new(combined_program);
+
+        // Capture non-fatal deprecation warnings for the caller (scoped to
+        // project files) without failing the check.
+        if let Some(out) = warnings_out.as_deref_mut() {
+            let project_files = Self::project_source_files(&units);
+            *out = Self::scope_warnings_to_project(compiler.take_diagnostics(), &project_files);
+        }
 
         // Registry authority is the complete program, never the additive
         // process-global tooling registry shared with other builds.
-        // Only running code reads them, so a check doesn't build them: the
-        // registries hold a schema for every function in the program.
+        // Only running code reads them, so a check doesn't build them.
         let runs_code = matches!(mode, PipelineMode::Execute | PipelineMode::Test { .. });
-        let _registry_scopes = runs_code.then(|| {
+        let registries = runs_code.then(|| {
             let _phase = crate::lang::phase_timing::phase("tool-skill-registries");
+            let tool_specs =
+                crate::lang::compiler::artifact_extraction::tool_specs_of(&combined_program);
+            super::leave_to_exit(&tool_specs);
+            let skill_specs = Arc::new(compiler.build_skill_specs(&combined_program));
+            (tool_specs, skill_specs)
+        });
+        let _registry_scopes = registries.as_ref().map(|(tool_specs, skill_specs)| {
             (
-                crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::new(
-                    compiler.build_tool_specs(&combined_program),
-                )),
-                crate::lang::hot::internal_skill::ThreadRegistryGuard::install(Arc::new(
-                    compiler.build_skill_specs(&combined_program),
+                crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(tool_specs.clone()),
+                crate::lang::hot::internal_skill::ThreadRegistryGuard::install(Arc::clone(
+                    skill_specs,
                 )),
             )
         });
@@ -1920,7 +2255,8 @@ impl Engine {
                     ContextValidationPolicy::CollectOnly
                 } else {
                     ContextValidationPolicy::RequireSatisfied(
-                        context_storage
+                        services
+                            .context_storage
                             .as_ref()
                             .map(|storage| storage.keys().cloned().collect())
                             .unwrap_or_default(),
@@ -1935,7 +2271,8 @@ impl Engine {
                 )?;
 
                 if let Some(out) = warnings_out {
-                    let available: AHashSet<String> = context_storage
+                    let available: AHashSet<String> = services
+                        .context_storage
                         .as_ref()
                         .map(|storage| storage.keys().cloned().collect())
                         .unwrap_or_default();
@@ -1968,20 +2305,43 @@ impl Engine {
                         &combined_program,
                         conf,
                         Self::runtime_context_validation_policy(
-                            context_storage.as_ref(),
+                            services.context_storage.as_ref(),
                             run_namespaces,
                         ),
                         color,
                     )?
                 };
 
-                // Execute and return final result using Arc for efficient sharing
+                // The program is one a run may start from: it is compiled and
+                // passed validation.
+                if let Some(run) = &saved_run {
+                    let _phase = crate::lang::phase_timing::phase("save-program");
+                    if run.is_worth_saving()
+                        && let Some((tool_specs, skill_specs)) = &registries
+                    {
+                        let parts = compiler.into_compiled_parts();
+                        let program = run.save(CachedBytecodeArtifacts {
+                            program: parts.program,
+                            function_mapping: parts.function_mapping,
+                            core_functions: parts.core_functions,
+                            type_implementations: parts.type_implementations,
+                            hot_ast: crate::lang::ast::HotAst::from_shared(combined_program),
+                            tool_specs: tool_specs.clone(),
+                            skill_specs: (**skill_specs).clone(),
+                        });
+                        drop(_phase);
+                        return services.run_cached(program, conf, saved_run);
+                    }
+                    run.note();
+                }
+
                 // Compilation is over: the compiler's output and the AST move
                 // into the VM rather than being copied for it.
                 let _vm_phase = crate::lang::phase_timing::phase("vm-setup");
                 let parts = compiler.into_runtime_parts();
-                let hot_ast = Arc::new(crate::lang::ast::HotAst::from_program(combined_program));
-                let mut vm = crate::lang::VirtualMachine::new(
+                let hot_ast = Arc::new(crate::lang::ast::HotAst::from_shared(combined_program));
+                super::leave_to_exit(&hot_ast);
+                let vm = crate::lang::VirtualMachine::new(
                     parts.program,
                     Some(hot_ast),
                     parts.function_mapping,
@@ -1990,69 +2350,17 @@ impl Engine {
                     parts.core_variables,
                     conf.cloned(),
                 );
-
-                // Set emitter, execution context, and event publisher if provided
-                if let Some(emitter) = emitter {
-                    vm.set_emitter(emitter);
-                }
-                if let Some(execution_context) = execution_context {
-                    vm.set_execution_context(execution_context);
-                }
-                if let Some(event_publisher) = event_publisher {
-                    vm.set_event_publisher(event_publisher);
-                }
-                // Set context storage if provided (pre-loaded context variables from database)
-                if let Some(context_storage) = context_storage.clone() {
-                    vm.context_storage = context_storage;
-                }
-
-                // Apply defaults + secret keys from the ctx requirements
-                // the validation pass already resolved (call graph built once).
-                // Apply default values for keys not already in context_storage
-                vm.apply_ctx_defaults(ctx_requirements.all_defaults());
-                // Set secret keys (all keys that are not marked visible)
-                vm.secret_keys = ctx_requirements.all_secret_keys();
-                vm.sync_secret_keys_to_execution_context();
-
-                // Set database pool and file storage if provided
-                if let Some(db_pool) = database_pool {
-                    vm.set_database_pool(db_pool);
-                }
-                if let Some(storage) = file_storage {
-                    vm.set_file_storage(storage);
-                }
-                if let Some(s) = store {
-                    vm.set_store(s);
-                }
-                if let Some(ep) = embedding_provider {
-                    vm.set_embedding_provider(ep);
-                }
+                super::leave_to_exit(&vm.program);
                 drop(_vm_phase);
 
-                let executed = {
-                    let _phase = crate::lang::phase_timing::phase("vm-execute");
-                    vm.execute()
-                };
-                match executed {
-                    Ok(result) => {
-                        tracing::debug!(" Unified Pipeline execution completed successfully");
-
-                        if eval_code.is_some() {
-                            // The VM tracks the destination of the final value-producing
-                            // instruction. That is the eval expression's value even when
-                            // it is Null. Falling back to the namespace's last binding
-                            // would incorrectly print a preceding key variable for a
-                            // terminal missing-key lookup.
-                            return Ok(result);
-                        }
-
-                        Ok(result)
-                    }
-                    Err(e) => {
-                        tracing::error!(" Unified Pipeline execution failed: {}", e);
-                        Err(format!("Execution failed: {}", e))
-                    }
-                }
+                // The validation pass resolved the ctx requirements already
+                // (call graph built once).
+                services.run(
+                    vm,
+                    ctx_requirements.all_defaults(),
+                    ctx_requirements.all_secret_keys(),
+                    saved_run,
+                )
             }
             PipelineMode::Test {
                 pattern,
@@ -2076,7 +2384,7 @@ impl Engine {
                         &combined_program,
                     );
                 let parts = compiler.into_runtime_parts();
-                let hot_ast = Arc::new(crate::lang::ast::HotAst::from_program(combined_program));
+                let hot_ast = Arc::new(crate::lang::ast::HotAst::from_shared(combined_program));
                 let mut vm = crate::lang::VirtualMachine::new(
                     parts.program,
                     Some(hot_ast),
@@ -2087,39 +2395,11 @@ impl Engine {
                     conf.cloned(),
                 );
 
-                // Set emitter, execution context, and event publisher if provided
-                if let Some(emitter) = emitter {
-                    vm.set_emitter(emitter);
-                }
-                if let Some(execution_context) = execution_context {
-                    vm.set_execution_context(execution_context);
-                }
-                if let Some(event_publisher) = event_publisher {
-                    vm.set_event_publisher(event_publisher);
-                }
-                // Set context storage if provided (pre-loaded context variables from database)
-                if let Some(context_storage) = context_storage.clone() {
-                    vm.context_storage = context_storage;
-                }
-
-                // Apply defaults + secret keys from the ctx requirements
-                vm.apply_ctx_defaults(ctx_requirements.all_defaults());
-                vm.secret_keys = ctx_requirements.all_secret_keys();
-                vm.sync_secret_keys_to_execution_context();
-
-                // Set database pool and file storage if provided
-                if let Some(db_pool) = database_pool {
-                    vm.set_database_pool(db_pool);
-                }
-                if let Some(storage) = file_storage {
-                    vm.set_file_storage(storage);
-                }
-                if let Some(s) = store {
-                    vm.set_store(s);
-                }
-                if let Some(ep) = embedding_provider {
-                    vm.set_embedding_provider(ep);
-                }
+                services.give_to(
+                    &mut vm,
+                    ctx_requirements.all_defaults(),
+                    ctx_requirements.all_secret_keys(),
+                );
                 if let Some(tq) = task_queue {
                     vm.set_task_queue(tq);
                 }
@@ -2505,17 +2785,17 @@ impl Engine {
 
         // Registry authority is the complete program, never the additive
         // process-global tooling registry shared with other builds.
-        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(Arc::new(
+        let _tool_scope = crate::lang::hot::internal_mcp::ThreadRegistryGuard::install(
             compiler.build_tool_specs(&combined_program),
-        ));
+        );
         let _skill_scope = crate::lang::hot::internal_skill::ThreadRegistryGuard::install(
             Arc::new(compiler.build_skill_specs(&combined_program)),
         );
 
         tracing::debug!(" Base compilation successful, extracting artifacts for caching...");
 
-        let ast_program = Arc::new(combined_program);
-        let hot_ast = crate::lang::ast::HotAst::from_program_arc(Arc::clone(&ast_program));
+        let ast_program = crate::lang::ast::SharedProgram::new(combined_program);
+        let hot_ast = crate::lang::ast::HotAst::from_shared(ast_program.clone());
 
         // Extract compilation artifacts from BASE program (without eval code)
         // This is critical: cached artifacts must NOT include eval code
@@ -3991,6 +4271,361 @@ value ::required_ctx/needs-key()
         for value in [call.to_string(), format!("{{key: [{call}]}}")] {
             let file = format!("::other ns\n\ntoken {value}\n");
             assert_eq!(missing(run(&file, "value 1")), [true, false], "{value}");
+        }
+    }
+
+    /// The names an extraction has, in the order it has them (comparing two
+    /// extractions leaves the order out).
+    fn extracted_order(found: &super::ExtractedHandlers) -> Vec<&String> {
+        found
+            .event_handlers
+            .keys()
+            .chain(found.scheduled_functions.keys())
+            .chain(found.mcp_tools.keys())
+            .chain(found.webhooks.keys())
+            .chain(found.agents.iter().map(|agent| &agent.type_name))
+            .chain(found.workflows.iter().map(|workflow| &workflow.type_name))
+            .chain(found.send_targets.keys())
+            .collect()
+    }
+
+    /// Names the source doesn't have, made as it runs: a program is compiled
+    /// without the functions of these names.
+    const NAMES_MADE_AS_IT_RUNS: &str = r#"
+::meta ::hot::meta
+::lang ::hot::lang
+
+std fn (start: Str, end: Str): Any { concat("::hot::", start, end) }
+upper std("str/upper", "case")
+bare concat("rev", "erse")
+turned std("coll/rev", "erse")
+counted std("coll/freq", "uencies")
+
+call-it fn (f: Any, x: Any): Any { f(x) }
+ending fn (x: Any): Any { concat(call-it(upper, x), offset) }
+offset "!"
+before (x) { concat(x, offset) }
+
+several fn parallel (x: Any): Vec<Any> {
+    a call-it(upper, x)
+    b call-it(turned, [x, "z"])
+    [a, b]
+}
+
+results [
+    call-it(before, "first"),
+    is-type(upper, ::hot::type/Fn),
+    call-it(upper, "a"),
+    map(["a", "b"], upper),
+    ::lang/call(upper, ["c"]),
+    ::lang/call(bare, [["d", "c"]]),
+    pmap(["e", "f"], upper),
+    pmap(["g", "h"], ending),
+    several("i"),
+    call-it(counted, ["j", "j"]),
+    call-it(before, "last"),
+    is-null(::meta/get(turned).doc),
+    call-it(concat("::", made), "k"),
+]
+"#;
+
+    #[test]
+    fn a_program_finds_the_functions_it_was_compiled_without() {
+        let named_too = "in-source [\"uppercase\", \"reverse\", \"frequencies\"]\n";
+        for jit in ["enabled", "off"] {
+            let conf = crate::val!({"jit": {"mode": jit, "threshold": 1}});
+            let run = |named: &str, made: &str| {
+                let code = format!("made {made}\n{named}{NAMES_MADE_AS_IT_RUNS}");
+                Engine::eval_code_pipeline_with_deps(&code, &[], &[], Some(&conf), None)
+                    .map(|results| results.to_string())
+            };
+            let found = run("", r#"concat("hot::str/lower", "case")"#);
+            assert_eq!(
+                found,
+                run(named_too, r#""hot::str/lowercase""#),
+                "jit: {jit}"
+            );
+            let found = found.unwrap();
+            for expected in [
+                "first!",
+                "[\"A\", \"B\"]",
+                "[\"c\", \"d\"]",
+                "\"H!\"",
+                "[\"z\", \"i\"]",
+            ] {
+                assert!(found.contains(expected), "{expected} in {found}");
+            }
+            let no_such = r#""hot::str/no-such-function""#;
+            let unknown = run("", no_such).unwrap_err();
+            assert!(unknown.contains("no-such-function"), "{unknown}");
+            assert_eq!(unknown, run(named_too, no_such).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn a_program_compiled_without_functions_describes_all_of_them() {
+        let conf = crate::val::Val::map_empty();
+        let units = discover_compilation_units(Some(&conf), None, &[], &[]).unwrap();
+        let compile = |leave_out| {
+            Engine::compile_units(
+                &units,
+                &SourceTexts::default(),
+                None,
+                Some(&format!("made null\n{NAMES_MADE_AS_IT_RUNS}")),
+                Some(uuid::Uuid::nil()),
+                leave_out,
+                false,
+            )
+            .unwrap()
+        };
+        let (without, whole) = (compile(true), compile(false));
+        let left_out = &without.compiler.get_program().left_out;
+        assert!(whole.compiler.get_program().left_out.is_empty());
+        for name in ["uppercase", "reverse", "frequencies"] {
+            assert!(left_out.contains(name), "{name} is named nowhere");
+        }
+        for name in ["concat", "map", "pmap", "call", "get"] {
+            assert!(!left_out.contains(name), "{name} is named");
+        }
+        assert!(
+            without.compiler.get_program().functions.len() * 2
+                < whole.compiler.get_program().functions.len()
+        );
+
+        let declared = |units: &CompiledUnits| {
+            let namespaces = units.program.namespaces.iter();
+            let names = namespaces.flat_map(|(path, namespace)| {
+                let vars = namespace.scope.vars.keys();
+                vars.map(move |var| format!("{path}/{}", var.sym.name()))
+            });
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(declared(&without), declared(&whole));
+        let tools = |units: &CompiledUnits| {
+            let specs = units.compiler.build_tool_specs(&units.program);
+            let mut entries: Vec<String> = specs
+                .entries
+                .values()
+                .map(|entry| format!("{entry:?}"))
+                .collect();
+            entries.sort();
+            entries
+        };
+        assert_eq!(tools(&without), tools(&whole));
+    }
+
+    #[test]
+    fn a_function_that_was_left_out_is_the_value_it_is_in_the_whole_program() {
+        let conf = crate::val::Val::map_empty();
+        let units = discover_compilation_units(Some(&conf), None, &[], &[]).unwrap();
+        let vm = |leave_out: bool, with_syntax_tree: bool| {
+            let code = Some("made null\n");
+            let texts = SourceTexts::default();
+            let id = Some(uuid::Uuid::nil());
+            let CompiledUnits {
+                program, compiler, ..
+            } = Engine::compile_units(&units, &texts, None, code, id, leave_out, false).unwrap();
+            assert_eq!(compiler.get_program().left_out.is_empty(), !leave_out);
+            let parts = compiler.into_runtime_parts();
+            let hot_ast = crate::lang::ast::HotAst::from_program(program);
+            crate::lang::runtime::vm::VirtualMachine::new(
+                parts.program,
+                with_syntax_tree.then(|| Arc::new(hot_ast)),
+                parts.function_mapping,
+                parts.core_functions,
+                parts.type_implementations,
+                parts.core_variables,
+                None,
+            )
+        };
+        let name = "::hot::str/uppercase";
+        let args = [crate::val::Val::from("a")];
+        let mut whole = vm(false, true);
+        let expected = whole.unified_variable_lookup(name).unwrap().to_string();
+        assert!(expected.contains("uppercase"), "{expected}");
+        let mut without = vm(true, true);
+        let found = without.unified_variable_lookup(name).unwrap();
+        assert_eq!(found.to_string(), expected);
+        assert!(without.takes_args(name, &args));
+
+        // Nothing to compile it from: it isn't found.
+        let mut alone = vm(true, false);
+        assert!(!alone.takes_args(name, &args));
+        assert!(alone.unified_variable_lookup(name).is_err());
+    }
+
+    #[test]
+    fn what_was_left_out_does_not_change_an_error() {
+        let conf = crate::val::Val::map_empty();
+        let dir = tempfile::tempdir().unwrap();
+        for (source, expected) in [
+            ("::app ns\n\nuppercas(\"a\")\n", "uppercas"),
+            ("::app ns\n\nadd(1, \"a\")\n", "add"),
+            ("::app ns\n\n::hot::str/no-such(\"a\")\n", "no-such"),
+        ] {
+            let file = dir.path().join("app.hot");
+            std::fs::write(&file, source).unwrap();
+            let run = |mode| {
+                Engine::run_unified_pipeline(
+                    &[],
+                    &[],
+                    Some(&conf),
+                    None,
+                    file.to_str(),
+                    None,
+                    mode,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+            };
+            let error = run(PipelineMode::Execute).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(error, run(PipelineMode::Check).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn a_live_build_declares_the_same_from_the_caches_as_from_its_files() {
+        let project = tempfile::tempdir().unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let write = |name: &str, content: &str| {
+            std::fs::write(project.path().join(name), content).unwrap();
+        };
+        write(
+            "types.hot",
+            "::shop ns\n\n\
+             Intake meta {agent: {name: \"Intake\"}}\ntype {}\n\n\
+             Orders meta {workflow: {name: \"Orders\", tags: [\"a\", 1.5, null]}}\ntype {}\n",
+        );
+        write(
+            "handlers.hot",
+            "::shop::handlers ns\n\n\
+             nightly meta {schedule: \"0 2 * * *\", agent: ::shop/Intake, workflow: ::shop/Orders}\n\
+             fn (event) { send(\"order:done\", {id: 1}) }\n\n\
+             on-order meta {on-event: \"order:new\", ctx: {\"shop.key\": {required: true}}}\n\
+             fn (event) { ::hot::ctx/get(\"shop.key\") }\n\n\
+             on-done meta {on-event: \"order:done\", box: {min-size: \"small\"}}\n\
+             fn (event) { nightly(event) }\n\n\
+             lookup meta {mcp: {service: \"shop\"}, doc: \"Look up.\"}\n\
+             fn (id: Str): Str { id }\n\n\
+             hook meta {webhook: {service: \"shop\", path: \"/new\"}}\n\
+             fn (request) { {status: 200} }\n",
+        );
+        let paths = [project.path().to_string_lossy().to_string()];
+        let from_files = || Engine::extract_by_parsing(&paths, Some("shop"), None, false);
+        let from_caches =
+            || Engine::extract_for_live_build(saved.path().to_path_buf(), &paths, "shop");
+
+        let mut before = None;
+        for source in [
+            "::late ns\n",
+            "::late ns\n\nh meta {on-event: \"late\"}\nfn (event) { 1 }\n",
+        ] {
+            write("late.hot", source);
+            let expected = from_files().unwrap();
+            for name in ["order:new", "order:done"] {
+                assert!(expected.event_handlers.contains_key(name));
+            }
+            for is_empty in [
+                expected.scheduled_functions.is_empty(),
+                expected.mcp_tools.is_empty(),
+                expected.webhooks.is_empty(),
+                expected.agents.is_empty(),
+                expected.workflows.is_empty(),
+                expected.send_targets.is_empty(),
+                !expected.ctx_requirements.has_requirements(),
+                !expected.box_requirements.has_requirements(),
+            ] {
+                assert!(!is_empty);
+            }
+            // From the parsed files, then from what that saved.
+            for _ in 0..2 {
+                let found = from_caches().expect("nothing is wrong with the sources");
+                assert!(found == expected);
+                assert_eq!(extracted_order(&found), extracted_order(&expected));
+            }
+            let files: Vec<_> = std::fs::read_dir(saved.path()).unwrap().collect();
+            assert_eq!(files.len(), 1, "one file, whatever changed");
+            // One bit of a saved name is wrong: the files are read again.
+            let file = files[0].as_ref().unwrap().path();
+            let mut damaged = std::fs::read(&file).unwrap();
+            let middle = damaged.len() / 2;
+            damaged[middle] ^= 1;
+            std::fs::write(&file, damaged).unwrap();
+            assert!(from_caches().unwrap() == expected);
+            assert!(before.replace(expected.clone()) != Some(expected));
+        }
+
+        // What is wrong with a source is reported from the files.
+        write("late.hot", "::late ns\n\nx {\n");
+        assert!(from_caches().is_none());
+        assert_eq!(
+            Engine::extract_handlers_and_scheduled_functions(&paths, Some("shop"), None, false)
+                .err(),
+            Some(from_files().expect_err("a parse error"))
+        );
+    }
+
+    /// The only file of its folder is loaded as a source unit and not parsed
+    /// again as the target. It runs, and fails, as one with files beside it:
+    /// the first time, and from the unit cache.
+    #[test]
+    fn a_target_file_alone_in_its_folder_runs_as_one_among_others() {
+        let run = |source: &str, beside: bool, alias: bool| {
+            let temp = tempfile::tempdir().unwrap();
+            let folder = temp.path().join("scripts");
+            std::fs::create_dir(&folder).unwrap();
+            let target = folder.join("target.hot");
+            std::fs::write(&target, source).unwrap();
+            if beside {
+                std::fs::write(folder.join("other.hot"), "::other ns\n\nunused 1\n").unwrap();
+            }
+            // The target can be spelled another way than discovery finds it.
+            let spelled = match alias {
+                true => folder.join("../scripts/target.hot"),
+                false => target,
+            };
+            let src = [folder.to_string_lossy().to_string()];
+            let runs = [(); 2].map(|()| execute_target(&src, &spelled.to_string_lossy()));
+            let place = temp.path().to_string_lossy().to_string();
+            runs.map(|run| run.map_err(|error| error.replace(&place, "")))
+        };
+
+        let two = "::first ns\n\n\
+             Small type Int where lt(%, 10)\n\
+             half fn (n: Int where gt(%, 1)): Int { Int(div(n, 2)) }\n\
+             seen half(8)\n\n\
+             ::second ns\n\n\
+             small ::first/Small(::first/seen)\n\
+             add(small, 1)\n";
+        let expected = Ok(crate::val::Val::Int(5));
+        for alias in [false, true] {
+            for beside in [false, true] {
+                assert_eq!(
+                    run(two, beside, alias),
+                    [expected.clone(), expected.clone()]
+                );
+            }
+        }
+
+        for broken in [
+            "::broken ns\n\nx missing-function(1)\n",
+            "::broken ns\n\nf fn (n: Int): Int { n }\nx f(\"a\")\n",
+            "::broken ns\n\nx {\n",
+        ] {
+            let alone = run(broken, false, false);
+            assert!(alone[0].is_err(), "{broken}");
+            assert_eq!(alone, run(broken, true, false));
         }
     }
 

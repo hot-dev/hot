@@ -17,11 +17,53 @@ pub(crate) fn extract_profile_identifiers(
 }
 
 pub(crate) async fn create_cli_db_pool(conf: &Val) -> Result<hot::db::DatabasePool, String> {
-    let db = hot::db::create_db_pool(conf)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (_, env_id, org_id) = resolve_cli_identity(&db, conf).await?;
-    Ok(db.with_scope(hot::db::DatabaseScope::Environment { org_id, env_id }))
+    Ok(CliDatabase::open(conf).await?.pool)
+}
+
+/// The configured database and the identity a command has in it. A command
+/// with several steps opens it once and hands it to each of them.
+pub(crate) struct CliDatabase {
+    /// Scoped to the identity's environment.
+    pub pool: hot::db::DatabasePool,
+    pub user_id: Uuid,
+    pub env_id: Uuid,
+    pub org_id: Uuid,
+}
+
+impl CliDatabase {
+    pub(crate) async fn open(conf: &Val) -> Result<Self, String> {
+        let pool = hot::db::create_db_pool(conf)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::over(pool, conf).await
+    }
+
+    /// The same over a pool that is already open.
+    pub(crate) async fn over(pool: hot::db::DatabasePool, conf: &Val) -> Result<Self, String> {
+        let (user_id, env_id, org_id) = resolve_cli_identity(&pool, conf).await?;
+        Ok(Self {
+            pool: pool.with_scope(hot::db::DatabaseScope::Environment { org_id, env_id }),
+            user_id,
+            env_id,
+            org_id,
+        })
+    }
+
+    /// The exact selected environment, never the organization's default.
+    pub(crate) async fn environment(&self) -> Result<(hot::db::Env, hot::db::Org), String> {
+        let env = hot::db::Env::get_env_uncached(&self.pool, &self.env_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let org = hot::db::Org::get_org_uncached(&self.pool, &self.org_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if env.org_id != self.org_id || !env.active {
+            return Err(
+                "Selected environment is inactive or belongs to another organization".into(),
+            );
+        }
+        Ok((env, org))
+    }
 }
 
 /// Load the exact selected environment, never the organization's default.
@@ -29,19 +71,9 @@ pub(crate) async fn resolve_cli_environment(
     db: &hot::db::DatabasePool,
     conf: &Val,
 ) -> Result<(Uuid, hot::db::Env, hot::db::Org), String> {
-    let (user_id, env_id, org_id) = resolve_cli_identity(db, conf).await?;
-    let exact = db.with_scope(hot::db::DatabaseScope::Environment { org_id, env_id });
-    let db = &exact;
-    let env = hot::db::Env::get_env_uncached(db, &env_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let org = hot::db::Org::get_org_uncached(db, &org_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if env.org_id != org_id || !env.active {
-        return Err("Selected environment is inactive or belongs to another organization".into());
-    }
-    Ok((user_id, env, org))
+    let db = CliDatabase::over(db.clone(), conf).await?;
+    let (env, org) = db.environment().await?;
+    Ok((db.user_id, env, org))
 }
 
 pub(crate) async fn ensure_build_environment(

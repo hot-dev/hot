@@ -321,7 +321,7 @@ task worker.
 |---------|-------------|---------|
 | `hot.engine.threads` | Threads the engine runs Hot code on. Also `--engine.threads` | `4` |
 | `hot.jit.mode` | `enabled` compiles often-called functions to native code. `disabled`, `off`, `false` or `0` turns that off. Also `--jit.mode` and `HOT_JIT` | `enabled` on supported platforms |
-| `hot.jit.threshold` | Calls before a function is compiled. Also `--jit.threshold` | `100` |
+| `hot.jit.threshold` | Calls before a function is compiled. A large function waits for more, except at `1`. Also `--jit.threshold` | `100` |
 | `hot.jit.hof.fusion` | Compile a pipeline of `map`, `filter` and the like as one loop. Also `--jit.hof.fusion` | `true` |
 | `hot.emitter.type` | Where calls and runs are recorded: `db`, `console` or `none`. Also `--emitter.type` | `db` in a project, `none` outside one |
 | `hot.value.format` | How `hot run`, `hot eval` and `hot repl` print values: `hot` or `json`. Also `--value.format` | `hot` |

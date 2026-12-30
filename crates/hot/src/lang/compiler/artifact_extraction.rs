@@ -18,12 +18,15 @@ use super::artifacts::{
     is_url_safe_service_name,
 };
 use super::call_graph::CallGraph;
-use crate::lang::ast::{FnCall, FnCallArg, Meta, Namespace, NsPath, Program, Ref, Value, Var};
+use crate::lang::ast::{
+    FnCall, FnCallArg, Meta, Namespace, NsPath, Program, Ref, SharedProgram, Value, Var,
+};
 use crate::lang::errors::{CompilerErrors, CompilerResult};
+use crate::lang::hot::internal_mcp::SharedToolSpecs;
 use crate::mcp_auth::McpAuth;
 use crate::val::Val;
 use crate::val::ValIndexMap;
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum alias-chain depth we'll follow when resolving the target of a
@@ -249,24 +252,43 @@ pub fn run_timeout_from_meta(meta: &Val) -> Option<Result<u64, String>> {
     })
 }
 
-/// The meta a run of `ns/var_name` sees: the var's own meta over its alias
-/// target's, alias keys winning, as handler and schedule registration merge
-/// them. An alias without meta of its own runs under its target's.
-pub fn effective_function_meta(program: &Program, ns: &str, var_name: &str) -> Option<Val> {
-    let ns_path = NsPath::from_string(ns);
-    let namespace = program.namespaces.get(&ns_path)?;
-    let (var, value) = namespace
-        .scope
-        .vars
-        .iter()
-        .find(|(v, _)| v.sym.name() == var_name)?;
-    let target_meta = resolve_alias_target(program, &ns_path.to_string(), value)
-        .and_then(|(target_var, _)| target_var.meta.as_ref())
-        .map(|meta| &meta.val);
-    match (&var.meta, target_meta) {
-        (Some(meta), target_meta) => Some(merge_alias_meta(target_meta, &meta.val)),
-        (None, target_meta) => target_meta.cloned(),
+/// The tool-spec registry of `program`, built when something reads it.
+pub(crate) fn tool_specs_of(program: &SharedProgram) -> SharedToolSpecs {
+    let program = program.clone();
+    SharedToolSpecs::later(move || Compiler::tool_specs_in(&program))
+}
+
+/// The `timeout` of every function that has one, by `::ns/name`. A run sees
+/// the var's own meta over its alias target's, alias keys winning, as handler
+/// and schedule registration merge them ([`merge_alias_meta`]). An alias
+/// without meta of its own runs under its target's.
+pub fn declared_run_timeouts(program: &Program) -> AHashMap<String, Result<u64, String>> {
+    let mut timeouts = AHashMap::new();
+    for (ns_path, namespace) in &program.namespaces {
+        let ns = ns_path.to_string();
+        for (var, value) in &namespace.scope.vars {
+            let own = var.meta.as_ref().map(|meta| &meta.val);
+            // Meta that isn't a map replaces an alias target's.
+            if own.is_some_and(|meta| !matches!(meta, Val::Map(_))) {
+                continue;
+            }
+            let timeout = own.and_then(run_timeout_from_meta).or_else(|| {
+                let (target, _) = resolve_alias_target(program, &ns, value)?;
+                run_timeout_from_meta(&target.meta.as_ref()?.val)
+            });
+            let name = var.sym.name();
+            let is_the_named_one = || {
+                let mut vars = namespace.scope.vars.keys();
+                vars.find(|v| v.sym.name() == name) == Some(var)
+            };
+            if let Some(timeout) = timeout
+                && is_the_named_one()
+            {
+                timeouts.insert(format!("{ns}/{name}"), timeout);
+            }
+        }
     }
+    timeouts
 }
 
 impl Compiler {
@@ -390,7 +412,11 @@ impl Compiler {
         &self,
         program: &Program,
     ) -> crate::lang::hot::internal_mcp::ToolSpecRegistry {
-        let type_registry = self.build_type_registry(program);
+        Self::tool_specs_in(program)
+    }
+
+    fn tool_specs_in(program: &Program) -> crate::lang::hot::internal_mcp::ToolSpecRegistry {
+        let type_registry = Self::build_type_registry(program);
         let mut registry = crate::lang::hot::internal_mcp::ToolSpecRegistry::default();
 
         for (ns_path, namespace) in &program.namespaces {
@@ -560,7 +586,7 @@ impl Compiler {
         );
 
         // Build a type registry from all type definitions in the program
-        let type_registry = self.build_type_registry(program);
+        let type_registry = Self::build_type_registry(program);
         tracing::trace!("Built type registry with {} types", type_registry.len());
 
         // Iterate through all namespaces in the program
@@ -580,7 +606,7 @@ impl Compiler {
     }
 
     /// Build a type registry from all type definitions in the program
-    fn build_type_registry(&self, program: &Program) -> crate::lang::json_schema::TypeRegistry {
+    fn build_type_registry(program: &Program) -> crate::lang::json_schema::TypeRegistry {
         let mut registry = crate::lang::json_schema::TypeRegistry::new();
         registry.register_program(program);
 
@@ -2219,7 +2245,7 @@ mod alias_meta_tests {
     }
 
     #[test]
-    fn effective_function_meta_merges_alias_meta_over_its_target() {
+    fn an_alias_runs_under_its_own_timeout_or_its_targets() {
         let src = r#"
 ::test::timed ns
 
@@ -2234,6 +2260,14 @@ base
 inherits
 base
 
+documented
+meta { doc: "no timeout here" }
+base
+
+tagged
+meta ["core"]
+base
+
 plain
 fn (event: Map): Map { {ok: true} }
 "#;
@@ -2241,17 +2275,16 @@ fn (event: Map): Map { {ok: true} }
         Compiler::new()
             .compile_program_unchecked(&mut program)
             .expect("compile");
-        let timeout = |var: &str| {
-            super::effective_function_meta(&program, "::test::timed", var)
-                .and_then(|meta| super::run_timeout_from_meta(&meta))
-        };
+        let timeouts = super::declared_run_timeouts(&program);
+        let timeout = |var: &str| timeouts.get(&format!("::test::timed/{var}")).cloned();
         assert_eq!(timeout("base"), Some(Ok(30)));
         assert_eq!(timeout("longer"), Some(Ok(1800)));
         assert_eq!(timeout("inherits"), Some(Ok(30)));
+        assert_eq!(timeout("documented"), Some(Ok(30)));
+        // Meta that isn't a map replaces the target's.
+        assert_eq!(timeout("tagged"), None);
         assert_eq!(timeout("plain"), None);
         assert_eq!(timeout("missing"), None);
-        // The namespace may be named with or without its leading `::`.
-        assert!(super::effective_function_meta(&program, "test::timed", "base").is_some());
     }
 
     #[test]
