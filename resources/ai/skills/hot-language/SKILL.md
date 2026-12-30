@@ -9,7 +9,7 @@ description: >
   languages - always check these references before writing Hot code.
 metadata:
   author: hotdev
-  version: "1.8.0"
+  version: "1.9.0"
   license: Apache-2.0
 ---
 
@@ -44,7 +44,7 @@ wrong code:**
 | `map(gs, filter(%, gt(%, 0)))` | `map(gs, filter(%, (n) { gt(n, 0) }))` | No nested implicit `%` lambdas (`nested-placeholder`) |
 | `(a, b)` then `{` on the next line | `(a, b) {` | A lambda's `{` goes on the line of its `)` |
 | `(acc, _) { ... }` | `(acc, n) { ... }` | `_` can't name a parameter: name it, even if unused |
-| `fn (a) { ... }` then `fn (a, b) { ... }` | `fn (a) { ... }, (a, b) { ... }` | One `fn`, with a comma between versions. A second `fn` is silently dropped |
+| `f fn (a) { ... }` twice, for two versions | `f fn (a) { ... }` then `fn (a, b) { ... }` | Write the name once, and a `fn` for each version |
 
 `hot check` warns (`binding-shadows-function`) when a spaced-paren binding
 shadows a function, and `hot test` warns about a test with no assertions.
@@ -169,14 +169,17 @@ fetch-all fn parallel (id: Str): All<Map> {
 }
 ```
 
-Versions of one function share a single `fn`, separated by commas. The same
-goes for the constructors of a type:
+Each `fn` after a name adds a version of the function. The same goes for the
+constructors of a type:
 
 ```hot
-scaled fn
-(n: Int): Int { scaled(n, 10) },
-(n: Int, by: Int): Int { mul(n, by) }
+scaled
+fn (n: Int): Int { scaled(n, 10) }
+fn (n: Int, by: Int): Int { mul(n, by) }
 ```
+
+Hot 3.0.34 and older drop a second `fn` without a word. For them, write one
+`fn` and commas between the versions: `scaled fn (n) { ... }, (n, by) { ... }`.
 
 ### Loops
 

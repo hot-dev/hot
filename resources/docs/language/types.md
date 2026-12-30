@@ -307,7 +307,7 @@ Add a constructor function for validation or convenience by combining the struct
 
 {{result:types#type-custom-constructor}}
 
-You can also define multiple constructor arities:
+You can also define multiple constructor arities, each with its own `fn`:
 
 {{snippet:types#type-custom-constructor-overloaded}}
 

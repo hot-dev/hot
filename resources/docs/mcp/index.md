@@ -1040,10 +1040,10 @@ meta {
 
 ```hot
 // Good: typed parameters with clear names
-fn (customer-id: Str, start-date: Str, end-date: Str, include-refunds: Bool): Vec { ... }
+list-orders fn (customer-id: Str, start-date: Str, end-date: Str, include-refunds: Bool): Vec { ... }
 
 // Less helpful: untyped
-fn (params: Map): Map { ... }
+list-orders-from-map fn (params: Map): Map { ... }
 ```
 
 **Group related tools into a service.** Keep services focused on a single domain. This makes it easy to grant targeted API key permissions and helps clients discover related tools.

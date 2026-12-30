@@ -170,13 +170,21 @@ as its closing `)`:
 
 ## Function Overloading
 
-Define multiple versions of a function with different parameter counts (arity):
+A name can have several versions, each with its own `fn`. They can differ in their parameter counts (arity):
 
 {{snippet:functions#function-overloading}}
 
-Or different parameter types:
+Or in their parameter types:
 
 {{snippet:functions#overload-by-arity}}
+
+Versions can also share one `fn`, with commas between them. Both forms define the same function:
+
+{{snippet:functions#overload-with-commas}}
+
+Each version can name its own flow, as in `fn cond (n: Int) { … }`, and have its own `where`. Metadata belongs to the name, [wherever it is written](/docs/language/meta#placement). Every `fn` up to the next name adds a version, so a function whose own name is missing becomes a version of the one above it. `hot check` warns with `duplicate-overload` when two versions take the same parameter types, since only the last is called, and with `unnamed-function` when a `fn` has no name above it at all.
+
+Inside a function body, a `fn` without a name is a value, such as the function that the body returns. Versions of a function declared there are separated by commas.
 
 Hot dispatches to the correct version based on arguments, whether the call names the function directly or through a namespace (`::time/PlainDate(s)`). A parameter's `Source -> Target` arrow applies the same way to either call.
 
@@ -484,7 +492,7 @@ sum-acc fn cond (xs: Vec, acc: Int): Int {
 - Call with no space before `(`: `func(args)`
 - Parameters and local bindings shadow functions with the same name
 - A namespace's own or imported function shadows a core function of the same name
-- Overload by arity or type
+- Overload by arity or type, with a `fn` for each version
 - A function declared inside a function is visible only in that function
 - Use lambdas `(x) { body }` for inline functions, or `%` for concise single-param lambdas
 - Mark parameters `lazy` to defer evaluation of their arguments

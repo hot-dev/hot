@@ -2082,6 +2082,7 @@ impl<'a> Index<'a> {
                 }
                 let block_functions = self.block_functions.get(&(ns.clone(), place));
                 self.check_top_level_shadow(var, value, out);
+                check_overloads(var, value, out);
                 // A typed binding with a literal initializer.
                 if let (Some(annotation), Some(literal)) =
                     (var.type_annotation.as_deref(), literal(value))
@@ -3498,4 +3499,77 @@ impl Evaluator<'_, '_> {
             _ => return None,
         })
     }
+}
+/// `unnamed-function`: a function at namespace level that no name, type or
+/// arrow is above. `duplicate-overload`: overloads that take the same, so that
+/// no call can reach the first, usually as the second one's name is missing.
+fn check_overloads(var: &Var, value: &Value, out: &mut ConstraintDiagnostics) {
+    let function = match value {
+        Value::TypeImplementation(arrow) => &arrow.implementation,
+        _ => value,
+    };
+    let overloads = match function {
+        Value::Fn(overloads) => overloads.as_slice(),
+        Value::TypeDef(definition) => definition.constructor_functions.as_deref().unwrap_or(&[]),
+        _ => return,
+    };
+    let name = var.sym.name();
+    let location = var.src.as_ref().map(error_location);
+    if name.starts_with("$var_") {
+        out.warnings.push(diagnostic(
+            "unnamed-function",
+            "This function has no name, so nothing can call it".to_string(),
+            Some("write its name before `fn`"),
+            true,
+            location,
+        ));
+        return;
+    }
+    for (index, overload) in overloads.iter().enumerate() {
+        let taken = parameter_types(overload);
+        let is_repeated = taken.is_some()
+            && overloads[index + 1..]
+                .iter()
+                .any(|later| parameter_types(later) == taken);
+        if !is_repeated {
+            continue;
+        }
+        let types = taken.unwrap_or_default().join(", ");
+        out.warnings.push(diagnostic(
+            "duplicate-overload",
+            format!(
+                "`{name}` has more than one overload that takes ({types}), and only the last is called"
+            ),
+            Some("remove the others, or name the function that is one of its own"),
+            true,
+            overload
+                .args
+                .args
+                .first()
+                .and_then(|arg| arg.var.src.as_ref())
+                .map(error_location)
+                .or(location),
+        ));
+        return;
+    }
+}
+
+/// What an overload is chosen by: the types of its parameters.
+/// `None` for one with a `where`, which can be told apart by that.
+fn parameter_types(overload: &FnDef) -> Option<Vec<String>> {
+    if overload.precondition.is_some() {
+        return None;
+    }
+    let mut types: Vec<String> = overload
+        .args
+        .args
+        .iter()
+        .map(|arg| arg.type_annotation.clone().unwrap_or_else(|| "Any".into()))
+        .collect();
+    if overload.args.variadic
+        && let Some(last) = types.last_mut()
+    {
+        last.insert_str(0, "...");
+    }
+    Some(types)
 }

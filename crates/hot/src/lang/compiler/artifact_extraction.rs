@@ -150,7 +150,7 @@ fn build_effective_var_for_alias(var: &Var, target: Option<(&Var, &Value)>) -> V
 /// Merge alias meta on top of target meta; alias keys win on collision.
 /// Used so `tg-handler meta {on-event:"x"} ::lib/handler` ends up with
 /// the library's `doc:` etc. preserved while the alias's agentic keys
-/// drive registration. Mirrors `merge_trailing_meta`'s semantics from
+/// drive registration. Mirrors `merge_meta`'s semantics from
 /// the parser.
 fn merge_alias_meta(target_meta: Option<&Val>, alias_meta: &Val) -> Val {
     match (target_meta, alias_meta) {

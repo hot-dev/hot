@@ -154,11 +154,11 @@ A plain map counts as a response when its `status` is an integer from 200 to 599
 
 ```hot
 // These are equivalent:
-fn (request: HttpRequest): HttpResponse {
+with-response fn (request: HttpRequest): HttpResponse {
   HttpResponse({status: 200, body: {ok: true}})
 }
 
-fn (request: HttpRequest): Map {
+with-map fn (request: HttpRequest): Map {
   {ok: true}  // Automatically becomes 200 JSON response
 }
 ```

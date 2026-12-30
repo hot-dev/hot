@@ -836,3 +836,30 @@ fn many_position_derived_names_compare_quickly() {
     guard(&source, &source).unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
+
+#[test]
+fn repeated_fn_and_meta_stay_together() {
+    let formatted = "::t::f ns\n\nf\nmeta {doc: \"d\"}\nfn (a: Int): Int {\n    a\n}\n\
+         fn (a: Int, b: Int): Int {\n    b\n}\nmeta {level: 1}\nfn (): Int {\n    0\n}\n\
+         meta [\"test\"]\n\nT type {\n    x: Int\n}\nfn (s: Str): T {\n    T({x: 1})\n}\n\
+         meta {level: 2}\nfn (): T {\n    T({x: 2})\n}\n\nlast 1\n";
+    assert_eq!(format_str(formatted, 4).unwrap(), formatted);
+    let apart = formatted.replace("\n}\nfn", "\n}\n\n\nfn");
+    assert_eq!(format_str(&apart, 4).unwrap(), formatted);
+    let same_line = formatted.replace("}\nfn", "} fn");
+    assert_eq!(format_str(&same_line, 4).unwrap(), formatted);
+
+    // A comment keeps its place, and commas stay as they are.
+    for kept in [
+        "::t::f ns\n\nf fn (a: Int): Int {\n    a\n}\n// Of two.\nfn (a: Int, b: Int): Int {\n    b\n}\n",
+        "::t::f ns\n\nf fn (a: Int): Int { a }\n\nfn (a: Int, b: Int): Int { b }\n",
+        "::t::f ns\n\nf fn\n(a: Int): Int {\n    a\n},\n(a: Int, b: Int): Int {\n    b\n}\nfn (): Int { 0 }\n",
+        // A blank line before a `meta` is the author's choice.
+        "::t::f ns\n\nf\nmeta {\n    doc: \"d\"\n}\n\nmeta [\"test\"]\nfn (): Int { 0 }\n",
+        "::t::f ns\n\nf\nmeta {\n    doc: \"d\"\n}\nmeta [\"test\"]\nfn (): Int { 0 }\n",
+        // In a body, `meta` is a local's name.
+        "::t::f ns\n\nf fn (a: Int): Int {\n    b if(a, {\n        a\n    }\n    )\n    meta {a: b}\n    meta.a\n}\n",
+    ] {
+        assert_eq!(format_str(kept, 4).unwrap(), kept);
+    }
+}
