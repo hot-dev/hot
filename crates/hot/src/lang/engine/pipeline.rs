@@ -4597,8 +4597,10 @@ results [
             };
             let src = [folder.to_string_lossy().to_string()];
             let runs = [(); 2].map(|()| execute_target(&src, &spelled.to_string_lossy()));
-            let place = temp.path().to_string_lossy().to_string();
-            runs.map(|run| run.map_err(|error| error.replace(&place, "")))
+            // An error names the resolved path, which Windows can spell another
+            // way than `temp.path()`. The folder's own name is in both.
+            let place = temp.path().file_name().unwrap().to_string_lossy();
+            runs.map(|run| run.map_err(|error| error.replace(&*place, "")))
         };
 
         let two = "::first ns\n\n\
