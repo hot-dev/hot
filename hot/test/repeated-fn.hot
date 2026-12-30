@@ -1,0 +1,150 @@
+// Each `fn` after a name adds a version, as a comma does, and `meta` belongs
+// to the name wherever it is written.
+::hot::test::repeated-fn ns
+meta ["test"]
+
+::meta ::hot::meta
+
+greet fn (name: Str): Str { `Hello, ${name}!` }
+fn (name: Str, title: Str): Str { `Hello, ${title} ${name}!` }
+
+test-each-fn-adds-a-version
+meta ["test"] fn () {
+    assert-eq("Hello, Ada!", greet("Ada"))
+    assert-eq("Hello, Dr. Ada!", greet("Ada", "Dr."))
+}
+
+// Comments and blank lines can come between them.
+area fn (side: Int): Int { mul(side, side) }
+
+// Of a rectangle.
+fn (width: Int, height: Int): Int {
+    mul(width, height)
+}
+/* Of a box's front, by name. */
+
+fn (box: Map): Int { area(box.width, box.height) }
+
+test-comments-and-blank-lines-can-come-between
+meta ["test"] fn () {
+    assert-eq(9, area(3))
+    assert-eq(12, area(3, 4))
+    assert-eq(10, area({width: 5, height: 2}))
+}
+
+sized
+meta {doc: "Says how big a number is."}
+fn cond (n: Int): Str {
+    lt(n, 10) => { "small" }
+    => { "big" }
+}
+fn match (word: Str): Str {
+    "ten" => { "big" }
+    _ => { "small" }
+}
+fn (n: Dec): Str where gt(%.n, 0) { sized(Int(n)) }
+
+test-each-version-has-its-own-flow
+meta ["test"] fn () {
+    assert-eq(["small", "big"], [sized(3), sized(30)])
+    assert-eq(["small", "big"], [sized("two"), sized("ten")])
+    assert-eq("big", sized(30.5))
+}
+
+mixed fn
+(a: Int): Str { "one" },
+(a: Int, b: Int): Str { "two" }
+fn (a: Int, b: Int, c: Int): Str { "three" },
+fn (): Str { "none" }
+
+test-commas-and-repeats-can-be-mixed
+meta ["test"] fn () {
+    assert-eq(["none", "one", "two", "three"], [mixed(), mixed(1), mixed(1, 2), mixed(1, 2, 3)])
+}
+
+between fn (a: Int): Int { a }
+meta {
+    doc: "Between.",
+    level: 1
+}
+fn (a: Int, b: Int): Int { add(a, b) }
+
+after fn (a: Int): Int { a }
+fn (a: Int, b: Int): Int { add(a, b) }
+meta {doc: "After."}
+
+around
+meta {
+    doc: "Before.",
+    level: 1
+}
+fn (a: Int): Int { a }
+meta {level: 2}
+fn (a: Int, b: Int): Int { add(a, b) }
+meta ["tagged"]
+
+test-meta-can-be-anywhere-among-them
+meta ["test"] fn () {
+    assert-eq([1, 3], [between(1), between(1, 2)])
+    assert-eq({doc: "Between.", level: 1}, ::meta/get(between))
+    assert-eq([1, 3], [after(1), after(1, 2)])
+    assert-eq("After.", ::meta/get(after).doc)
+    assert-eq([1, 3], [around(1), around(1, 2)])
+    assert-eq({doc: "Before.", level: 2, tagged: true}, ::meta/get(around))
+}
+
+Point type {
+    x: Int,
+    y: Int
+}
+fn (s: Str): Point {
+    parts split(s, ",")
+    Point(Int(parts[0]), Int(parts[1]))
+}
+meta {doc: "A place."}
+fn (x: Int, y: Int): Point { Point({x: x, y: y}) }
+
+Meters type Int
+fn (s: Str): Meters { Meters(length(s)) }
+fn (a: Int, b: Int): Meters { Meters(add(a, b)) }
+
+test-each-fn-after-a-type-adds-a-constructor
+meta ["test"] fn () {
+    assert-eq(Point({x: 3, y: 4}), Point("3,4"))
+    assert-eq(Point({x: 3, y: 4}), Point(3, 4))
+    assert-eq("A place.", ::meta/get(Point).doc)
+    assert-eq([Meters(3), Meters(5)], [Meters("abc"), Meters(2, 3)])
+}
+
+Point -> Str
+fn (p: Point): Str { `${p.x},${p.y}` }
+meta {doc: "Written out."}
+
+test-an-arrow-takes-meta-after-its-fn
+meta ["test"] fn () {
+    assert-eq("3,4", Str(Point(3, 4)))
+}
+
+// In a body, a `fn` of its own is a value.
+adder fn (n: Int): Fn {
+    twice fn (x: Int): Int { mul(x, 2) }
+    fn (x: Int): Int { add(twice(x), n) }
+}
+
+test-a-fn-that-ends-a-body-is-what-it-returns
+meta ["test"] fn () {
+    add-one adder(1)
+    assert-eq(7, add-one(3))
+}
+
+// In a body, `meta` can be a local's name.
+local-meta fn (): Int {
+    inner fn (x: Int): Int { x }
+    meta {level: 4}
+    inner(meta.level)
+}
+
+test-meta-in-a-body-can-be-a-local
+meta ["test"] fn () {
+    assert-eq(4, local-meta())
+}

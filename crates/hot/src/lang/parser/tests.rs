@@ -3476,3 +3476,177 @@ fn a_call_with_many_arguments_parses_in_linear_time() {
     let large = parse(64_000);
     assert!(large < small * 100, "{small:?} then {large:?}");
 }
+
+/// The program `source` is, without where its parts are.
+fn program_of(source: &str) -> String {
+    let program = parse_hot(source).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+    // The name of a `where` has its line and column in it.
+    let position =
+        regex::Regex::new(r"(line|column|position|length): \d+|([wW]here-\w+)-\d+-\d+").unwrap();
+    let program = format!("{program:?}");
+    position.replace_all(&program, "$1$2").into_owned()
+}
+
+#[test]
+fn each_fn_after_a_name_adds_a_version_as_a_comma_does() {
+    for (repeated, commas) in [
+        (
+            "f fn (a) { 1 }\nfn (a, b) { 2 }\nfn () { 3 }",
+            "f fn (a) { 1 },\n(a, b) { 2 },\n() { 3 }",
+        ),
+        (
+            "f fn (a) { 1 } fn (a, b) { 2 }",
+            "f fn (a) { 1 }, (a, b) { 2 }",
+        ),
+        (
+            "f\nmeta {doc: \"d\"}\nfn (a) { 1 }\n\n// more\n\nfn (a, b) { 2 }",
+            "f\nmeta {doc: \"d\"}\nfn (a) { 1 },\n(a, b) { 2 }",
+        ),
+        (
+            "f fn (a) { 1 },\n(a, b) { 2 }\nfn () { 3 },\nfn (a, b, c) { 4 }",
+            "f fn (a) { 1 },\n(a, b) { 2 },\n() { 3 },\n(a, b, c) { 4 }",
+        ),
+        (
+            "f fn cond (a) { a => { 1 } }\nfn match (a, b: Str) { \"x\" => { 2 } }",
+            "f fn cond (a) { a => { 1 } },\nmatch (a, b: Str) { \"x\" => { 2 } }",
+        ),
+        (
+            "f fn (a: Int): Int where gt(%.a, 1) { 1 }\nfn (a: Int where lt(%, 9), b) { 2 }",
+            "f fn (a: Int): Int where gt(%.a, 1) { 1 },\n(a: Int where lt(%, 9), b) { 2 }",
+        ),
+        (
+            "T type { x: Int }\nfn (s: Str): T { T({x: 1}) }\nfn (): T { T({x: 2}) }",
+            "T type { x: Int }\nfn (s: Str): T { T({x: 1}) },\n(): T { T({x: 2}) }",
+        ),
+        (
+            "T type Int\nfn (s: Str): T { T(1) }\nfn (): T { T(2) }",
+            "T type Int\nfn (s: Str): T { T(1) },\n(): T { T(2) }",
+        ),
+        (
+            "T type fn (s: Str): T { T({}) } fn (): T { T({}) }",
+            "T type fn (s: Str): T { T({}) }, (): T { T({}) }",
+        ),
+        (
+            "T -> Str\nfn (t: T): Str { \"a\" }\nfn (t: T, n: Int): Str { \"b\" }",
+            "T -> Str\nfn (t: T): Str { \"a\" },\n(t: T, n: Int): Str { \"b\" }",
+        ),
+    ] {
+        assert_eq!(program_of(repeated), program_of(commas), "{repeated}");
+    }
+}
+
+#[test]
+fn meta_belongs_to_the_name_wherever_it_is_in_a_definition() {
+    for definition in [
+        ["f", "fn (a) { 1 }", "fn (a, b) { 2 }"],
+        ["T", "type { x: Int }", "fn (s: Str): T { T({x: 1}) }"],
+        ["T type Int", "fn (s: Str): T { T(1) }", "fn (): T { T(2) }"],
+        [
+            "T -> Str",
+            "fn (t: T): Str { \"a\" }",
+            "fn (t: T, n: Int): Str { \"b\" }",
+        ],
+    ] {
+        let [name, first, second] = definition;
+        let meta = "meta {doc: \"d\", level: 1}";
+        let expected = program_of(&format!("{name}\n{meta}\n{first}\n{second}\n\nz 1"));
+        assert!(expected.contains("level"));
+        for source in [
+            format!("{name}\n{first}\n{meta}\n{second}\n\nz 1"),
+            format!("{name}\n{first}\n{second}\n{meta}\n\nz 1"),
+            format!("{name} meta {{doc: \"d\"}} {first}\nmeta {{level: 1}}\n{second}\n\nz 1"),
+            format!("{name}\n{first}\nmeta {{doc: \"d\"}}\n{second}\n\nmeta {{level: 1}}\nz 1"),
+            format!(
+                "{name} meta {{doc: \"d\", level: 0}}\n{first}\n{second}\nmeta {{level: 1}}\nz 1"
+            ),
+        ] {
+            assert_eq!(program_of(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_meta_on_a_later_line_of_a_body_is_a_local() {
+    let has_local = |body: &str| {
+        let program = parse_hot(&format!("f fn () {{\n    {body}\n    0\n}}")).unwrap();
+        format!("{program:?}").contains("sym: String(\"meta\")")
+    };
+    assert!(!has_local("x 1 meta {a: 1}"));
+    for definition in [
+        "x 1",
+        "x 1 meta {doc: \"d\"}",
+        "x 1 meta {doc: \"d\"} meta [\"t\"]",
+        "x type { n: Int } meta {doc: \"d\"}",
+        "x type Int meta {doc: \"d\"}",
+        "x enum { A, B } meta {doc: \"d\"}",
+    ] {
+        let body = format!("{definition}\n    meta {{a: 1}}");
+        assert!(has_local(&body), "{body}");
+    }
+}
+
+#[test]
+fn a_local_type_takes_the_next_fn_as_its_constructor() {
+    for local in [
+        "T type { n: Int }\n    fn (s: Str): T { T({n: 1}) }",
+        "T type Int\n    fn (s: Str): T { T(1) }",
+        "T type fn (s: Str): T { T({n: 1}) }",
+    ] {
+        let program = format!(
+            "{:?}",
+            parse_hot(&format!("f fn () {{\n    {local}\n}}")).unwrap()
+        );
+        assert!(program.contains("constructor_functions: Some("), "{local}");
+    }
+}
+
+#[test]
+fn metas_of_both_forms_are_kept() {
+    let meta = |source: &str| {
+        let program = parse_hot(source).unwrap();
+        let namespace = program.namespaces.values().next().unwrap();
+        let (var, _) = namespace.scope.vars.iter().next().unwrap();
+        var.meta.as_ref().unwrap().val.clone()
+    };
+    let both = crate::val!({"doc": "d", "test": true});
+    assert_eq!(
+        meta("f meta {doc: \"d\"} meta [\"test\"] fn () { 1 }"),
+        both
+    );
+    assert_eq!(
+        meta("f meta {doc: \"d\"} fn () { 1 } meta [\"test\"]"),
+        both
+    );
+    assert_eq!(meta("f meta {doc: \"d\"} meta \"test\" fn () { 1 }"), both);
+    assert_eq!(
+        meta("T meta [\"test\"] type { x: Int } meta {doc: \"d\"}"),
+        crate::val!({"test": true, "doc": "d"})
+    );
+    // One on its own is what was written.
+    assert_eq!(meta("f fn () { 1 } meta [\"test\"]"), crate::val!(["test"]));
+}
+
+#[test]
+fn a_fn_that_ends_a_body_or_follows_a_value_is_its_own() {
+    let program = parse_hot("f fn (n) {\n    g fn (x) { x }\n    fn (y) { n }\n}").unwrap();
+    let namespace = program.namespaces.values().next().unwrap();
+    let (_, value) = namespace.scope.vars.iter().next().unwrap();
+    let Value::Fn(versions) = value else {
+        panic!("{value:?}");
+    };
+    assert_eq!(versions.len(), 1);
+    let Value::Flow(body) = &versions[0].body else {
+        panic!("{:?}", versions[0].body);
+    };
+    // `g`, its value, and the function returned.
+    assert_eq!(body.expressions.len(), 3, "{body:?}");
+
+    for source in [
+        "n 1\nfn (x) { x }",
+        "E enum { A, B }\nfn (s: Str): E { E.A }",
+    ] {
+        let program = parse_hot(source).unwrap();
+        let namespace = program.namespaces.values().next().unwrap();
+        assert_eq!(namespace.scope.vars.len(), 2, "{source}");
+    }
+}

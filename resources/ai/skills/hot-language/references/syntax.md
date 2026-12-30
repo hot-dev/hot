@@ -118,30 +118,38 @@ format-price fn (
 ### Multi-arity (Overloaded)
 
 ```hot
-slice fn
-(coll: Vec, start: Int): Vec { ... },
-(coll: Vec, start: Int, end: Int): Vec { ... }
+slice
+fn (coll: Vec, start: Int): Vec { ... }
+fn (coll: Vec, start: Int, end: Int): Vec { ... }
 ```
 
 Overloads can differ by arity or parameter type:
 
 ```hot
-describe fn
-(id: Int): Str { `#${id}` },
-(name: Str): Str { name }
+describe
+fn (id: Int): Str { `#${id}` }
+fn (name: Str): Str { name }
 ```
 
-Write `fn` once and put a comma between the versions. A second `fn` starts a
-nameless function that nothing can call, so its version is silently missing:
-`hot check` doesn't report it.
+Versions can also share one `fn`, with commas between them. It means the same,
+and it is the only form that Hot 3.0.34 and older take: they silently drop a
+second `fn`.
 
-<!-- hot-check: skip -->
 ```hot
-// WRONG: greet has no two-argument version
-greet
-fn (name: Str): Str { `Hello, ${name}!` }
-fn (name: Str, title: Str): Str { `Hello, ${title} ${name}!` }
+greet fn
+(name: Str): Str { `Hello, ${name}!` },
+(name: Str, title: Str): Str { `Hello, ${title} ${name}!` }
 ```
+
+`meta` belongs to the name, whether it comes before, between or after the
+versions. Every `fn` up to the next name adds a version, so a function that is
+missing its own name joins the one above it. `hot check` reports
+`duplicate-overload` when two versions take the same parameter types, and
+`unnamed-function` when a `fn` has no name above it.
+
+Inside a function body, a `fn` without a name is a value the body can return,
+or the constructor of a `type` right before it. There, separate versions with
+commas.
 
 Variadic parameters use `...` and must come last:
 
@@ -243,9 +251,9 @@ also close the list on one line. A lambda's `{` must stay on the line of its
 ```hot
 // Hot does not use `=` default parameter syntax.
 // Define multiple arities instead.
-greet fn
-(name: Str): Str { greet(name, "Hello") },
-(name: Str, greeting: Str): Str {
+greet
+fn (name: Str): Str { greet(name, "Hello") }
+fn (name: Str, greeting: Str): Str {
     `${greeting}, ${name}!`
 }
 ```

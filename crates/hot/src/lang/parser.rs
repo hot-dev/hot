@@ -186,27 +186,36 @@ struct WhereClause {
 
 const NAMESPACE_VAR: &str = "ns";
 
-/// Merge trailing meta (from after a type/enum definition) onto `var.meta`.
-/// If `var.meta` already has a map, trailing keys are merged in (trailing wins on conflict).
-/// Otherwise the trailing val replaces any existing meta.
-fn merge_trailing_meta(var: &mut Var, trailing: Val) {
-    match var.meta.take() {
-        Some(Meta {
-            val: Val::Map(mut existing),
-        }) => {
-            if let Val::Map(trailing_map) = trailing {
-                Arc::make_mut(&mut existing).extend(Arc::unwrap_or_clone(trailing_map));
+/// Add a definition's later `meta` to what it has. Entries of both are kept,
+/// and the later one wins when both set a key.
+fn merge_meta(meta: &mut Option<Meta>, later: Val) {
+    let val = match meta.take().and_then(|earlier| meta_entries(earlier.val)) {
+        Some(mut entries) => match meta_entries(later.clone()) {
+            Some(more) => {
+                entries.extend(more);
+                Val::map(entries)
             }
-            var.meta = Some(Meta {
-                val: Val::Map(existing),
-            });
+            None => later,
+        },
+        None => later,
+    };
+    *meta = Some(Meta { val });
+}
+
+/// The entries of a `meta` value. A tag stands for its name set to true:
+/// `["test"]` is `{test: true}`.
+fn meta_entries(val: Val) -> Option<IndexMap<Val, Val, ahash::RandomState>> {
+    match val {
+        Val::Map(map) => Some(Arc::unwrap_or_clone(map).into_inner()),
+        Val::Str(_) => Some(IndexMap::from_iter([(val, Val::Bool(true))])),
+        Val::Vec(items) => {
+            let mut entries = IndexMap::default();
+            for item in items.iter() {
+                entries.extend(meta_entries(item.clone())?);
+            }
+            Some(entries)
         }
-        Some(_) => {
-            var.meta = Some(Meta { val: trailing });
-        }
-        None => {
-            var.meta = Some(Meta { val: trailing });
-        }
+        _ => None,
     }
 }
 
@@ -485,6 +494,7 @@ impl Parser {
             body,
             return_type: Some(target_type.to_string()),
             precondition: None,
+            src: None,
         }])
     }
 
@@ -673,20 +683,8 @@ impl Parser {
                 // Not an alias - restore tokens and parse as expression
                 self.token_index = saved_index;
 
-                let expr_value = self.parse_value()?;
-
                 // Not an alias - this is a regular expression (like a function call)
-                // Create an auto-named variable so multiple expressions don't overwrite each other
-                let auto_name = format!("$var_{}", self.var_counter);
-                self.var_counter += 1;
-                let var = Var {
-                    sym: Sym::String(auto_name),
-                    deep_set: None,
-                    deep_path: None,
-                    meta: None,
-                    type_annotation: None,
-                    src: None,
-                };
+                let (var, expr_value) = self.parse_unnamed_statement()?;
 
                 // Store in current namespace
                 self.flush_hidden(&mut hot_program);
@@ -722,103 +720,9 @@ impl Parser {
                 // form (`Shape.Tri`), and namespaced (`::ns/Type[.Variant]`).
                 let target_type = self.parse_arrow_target_type()?;
 
-                // Skip newlines before meta or fn
-                while let Some(token) = self.peek() {
-                    if matches!(token.token_type, TokenType::Newline) {
-                        self.next();
-                    } else {
-                        break;
-                    }
-                }
-
-                // Parse meta and fn in any order
                 let mut impl_meta = None;
-
-                // Check for optional meta before fn
-                if let Some(token) = self.peek()
-                    && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                {
-                    let is_metadata = self.peek_n(1).is_some_and(|t| {
-                        matches!(
-                            t.token_type,
-                            TokenType::LeftBrace
-                                | TokenType::LeftBracket
-                                | TokenType::String(_)
-                                | TokenType::Int(_)
-                                | TokenType::Bool(_)
-                                | TokenType::Null
-                        )
-                    });
-
-                    if is_metadata {
-                        self.next(); // consume 'meta' token
-                        let meta_value = self.parse_primary_value()?;
-                        if let Value::Val(val, _) = meta_value {
-                            impl_meta = Some(Meta { val });
-                        } else {
-                            return Err(self.error("Metadata must be a literal value"));
-                        }
-
-                        // Skip newlines before fn
-                        while let Some(token) = self.peek() {
-                            if matches!(token.token_type, TokenType::Newline) {
-                                self.next();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // `fn` is now optional. Bodyless form
-                // (`Source -> Enum.Variant` with no `fn`) synthesizes a
-                // trivial wrap function. With `fn`, the user-supplied body
-                // is parsed normally.
-                let has_fn = matches!(
-                    self.peek().map(|t| &t.token_type),
-                    Some(TokenType::Keyword(KeywordKind::Fn))
-                );
-                let function = if has_fn {
-                    self.next(); // consume "fn"
-                    self.parse_function()?
-                } else {
-                    Self::synthesize_wrap_function(type_name, &target_type)
-                };
-
-                // Check for trailing meta after fn (if meta wasn't before fn)
-                if impl_meta.is_none() {
-                    while let Some(token) = self.peek() {
-                        if matches!(token.token_type, TokenType::Newline) {
-                            self.next();
-                        } else {
-                            break;
-                        }
-                    }
-
-                    if let Some(token) = self.peek()
-                        && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                    {
-                        let is_metadata = self.peek_n(1).is_some_and(|t| {
-                            matches!(
-                                t.token_type,
-                                TokenType::LeftBrace
-                                    | TokenType::LeftBracket
-                                    | TokenType::String(_)
-                                    | TokenType::Int(_)
-                                    | TokenType::Bool(_)
-                                    | TokenType::Null
-                            )
-                        });
-
-                        if is_metadata {
-                            self.next(); // consume 'meta' token
-                            let meta_value = self.parse_primary_value()?;
-                            if let Value::Val(val, _) = meta_value {
-                                impl_meta = Some(Meta { val });
-                            }
-                        }
-                    }
-                }
+                let function =
+                    self.parse_arrow_function(type_name, &target_type, &mut impl_meta)?;
 
                 // Apply type inference: fill in missing arg/return types from implementation declaration
                 let function =
@@ -936,19 +840,7 @@ impl Parser {
             };
 
             let (var, value) = if is_standalone_value {
-                // Parse as a standalone value and create an auto-named variable
-                let value = self.parse_value()?;
-                let auto_name = format!("$var_{}", self.var_counter);
-                self.var_counter += 1;
-                let var = Var {
-                    sym: Sym::String(auto_name),
-                    deep_set: None,
-                    deep_path: None,
-                    meta: None,
-                    type_annotation: None,
-                    src: None,
-                };
-                (var, value)
+                self.parse_unnamed_statement()?
             } else {
                 // Try to parse as variable definition, but handle bare expressions too
                 match self.try_parse_var_definition() {
@@ -989,24 +881,7 @@ impl Parser {
                             "Failed to parse as variable definition ({}), treating as bare expression",
                             e
                         );
-                        // This might be a bare expression, create an auto-named variable
-                        let value = self.parse_value()?;
-                        let auto_name = format!("$var_{}", self.var_counter);
-                        self.var_counter += 1;
-                        let var = Var {
-                            sym: Sym::String(auto_name.clone()),
-                            deep_set: None,
-                            deep_path: None,
-                            meta: None,
-                            type_annotation: None,
-                            src: None,
-                        };
-                        tracing::trace!(
-                            "Created auto-named variable '{}' for bare expression: {:?}",
-                            auto_name,
-                            value
-                        );
-                        (var, value)
+                        self.parse_unnamed_statement()?
                     }
                 }
             };
@@ -1130,65 +1005,16 @@ impl Parser {
             None => return Err(self.error("Expected identifier, got EOF")),
         };
 
-        // Check for metadata after variable name (e.g., var_name meta ["test"] or var_name #1)
+        // Metadata after the name: `name meta ["test"] …`
         let mut var_meta = None;
-
-        // Skip newlines before checking for metadata
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-                continue;
-            }
-            break;
+        while let Some(val) = self.parse_next_meta()? {
+            merge_meta(&mut var_meta, val);
         }
-
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-        {
-            // Check if next token after 'meta' is { or [ (metadata) vs ( (function call)
-            // meta {...} or meta [...] = metadata declaration
-            // meta(...) = function call to meta function
-            let is_metadata = self.peek_n(1).is_some_and(|t| {
-                matches!(
-                    t.token_type,
-                    TokenType::LeftBrace
-                        | TokenType::LeftBracket
-                        | TokenType::String(_)
-                        | TokenType::Int(_)
-                        | TokenType::Bool(_)
-                        | TokenType::Null
-                )
-            });
-
-            if is_metadata {
-                self.next(); // consume 'meta' token
-
-                // Parse the metadata value directly (map, vector, literal, etc.)
-                let meta_value = self.parse_primary_value()?;
-                if let Value::Val(val, _) = meta_value {
-                    var_meta = Some(Meta { val });
-                } else {
-                    return Err(self.error("Metadata must be a literal value"));
-                }
-            }
-        }
-
-        // After parsing metadata, check for function definition immediately
-        // Skip newlines before checking for 'fn'
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-                continue;
-            }
-            break;
-        }
+        self.skip_newlines();
 
         // Check for function definition: var #[metadata] fn ...
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn))
-        {
-            self.next(); // consume "fn"
-            let function = self.parse_function()?;
+        if self.at_keyword(KeywordKind::Fn) {
+            let function = self.parse_named_function(&mut var_meta)?;
             let var = Var {
                 sym: Sym::String(var_name),
                 deep_set: None,
@@ -1217,51 +1043,11 @@ impl Parser {
             var.deep_set = Some(DeepPath::from_vec(deep_path_parts));
         }
 
-        // Check for metadata: var #meta_value (can be on same line or next line)
-        // Skip newlines to check for metadata on next line
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-                continue;
-            }
-
-            if matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta") {
-                // Check if next token after 'meta' is { or [ (metadata) vs ( (function call)
-                let is_metadata = self.peek_n(1).is_some_and(|t| {
-                    matches!(
-                        t.token_type,
-                        TokenType::LeftBrace
-                            | TokenType::LeftBracket
-                            | TokenType::String(_)
-                            | TokenType::Int(_)
-                            | TokenType::Bool(_)
-                            | TokenType::Null
-                    )
-                });
-
-                if is_metadata {
-                    self.next(); // consume 'meta' token
-
-                    // Parse the metadata value directly (map, vector, literal, etc.)
-                    let meta_value = self.parse_primary_value()?;
-                    if let Value::Val(val, _) = meta_value {
-                        var.meta = Some(Meta { val });
-                    } else {
-                        return Err(self.error("Metadata must be a literal value"));
-                    }
-                }
-            }
-            break;
+        // Metadata after a deep path, on the same line or a later one
+        while let Some(val) = self.parse_next_meta()? {
+            merge_meta(&mut var.meta, val);
         }
-
-        // Skip newlines before checking for type annotation or function definition
-        while let Some(token) = self.peek() {
-            if matches!(token.token_type, TokenType::Newline) {
-                self.next(); // consume newline
-                continue;
-            }
-            break;
-        }
+        self.skip_newlines();
 
         // Check for type annotation: var : Type
         let type_annotation = if let Some(token) = self.peek()
@@ -1274,52 +1060,24 @@ impl Parser {
         };
         var.type_annotation = type_annotation.as_ref().map(ToString::to_string);
 
-        // Check for type definition: var type ...
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Type))
-        {
-            self.next(); // consume "type"
-            let type_def = self.parse_type_definition(var.sym.clone())?;
-
-            // Check for trailing meta after type definition (e.g., "Day type meta {...}")
-            // Trailing meta is merged onto var.meta so all type meta lives in one place.
-            self.skip_newlines();
-
-            if let Some(token) = self.peek()
-                && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                && self.is_meta_lookahead()
-            {
-                self.next(); // consume 'meta' token
-                let meta_value = self.parse_primary_value()?;
-                if let Value::Val(val, _) = meta_value {
-                    merge_trailing_meta(&mut var, val);
-                }
+        // Check for a type or enum definition: `var type …`, `var enum { … }`
+        let is_enum = self.at_keyword(KeywordKind::Enum);
+        if is_enum || self.at_keyword(KeywordKind::Type) {
+            self.next(); // consume "type" or "enum"
+            let mut type_def = if is_enum {
+                self.parse_enum_definition(var.sym.clone())?
+            } else {
+                self.parse_type_definition(var.sym.clone())?
+            };
+            // An enum's values are its variants: it has no constructors.
+            let has_constructors = type_def.variants.is_none() && !self.local_binding;
+            let more = self.parse_definition_tail(&mut var.meta, has_constructors)?;
+            if !more.is_empty() {
+                type_def
+                    .constructor_functions
+                    .get_or_insert_default()
+                    .extend(more);
             }
-
-            return Ok((var, Value::TypeDef(type_def)));
-        }
-
-        // Check for enum definition: var enum { ... }
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Enum))
-        {
-            self.next(); // consume "enum"
-            let type_def = self.parse_enum_definition(var.sym.clone())?;
-
-            // Check for trailing meta after enum definition
-            self.skip_newlines();
-
-            if let Some(token) = self.peek()
-                && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                && self.is_meta_lookahead()
-            {
-                self.next(); // consume 'meta' token
-                let meta_value = self.parse_primary_value()?;
-                if let Value::Val(val, _) = meta_value {
-                    merge_trailing_meta(&mut var, val);
-                }
-            }
-
             return Ok((var, Value::TypeDef(type_def)));
         }
 
@@ -1333,101 +1091,9 @@ impl Parser {
             // form (`Shape.Tri`), and namespaced (`::ns/Type[.Variant]`).
             let target_type = self.parse_arrow_target_type()?;
 
-            // Skip newlines before meta or fn
-            while let Some(token) = self.peek() {
-                if matches!(token.token_type, TokenType::Newline) {
-                    self.next();
-                } else {
-                    break;
-                }
-            }
-
-            // Check for optional meta before fn
-            if let Some(token) = self.peek()
-                && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-            {
-                let is_metadata = self.peek_n(1).is_some_and(|t| {
-                    matches!(
-                        t.token_type,
-                        TokenType::LeftBrace
-                            | TokenType::LeftBracket
-                            | TokenType::String(_)
-                            | TokenType::Int(_)
-                            | TokenType::Bool(_)
-                            | TokenType::Null
-                    )
-                });
-
-                if is_metadata {
-                    self.next(); // consume 'meta' token
-                    let meta_value = self.parse_primary_value()?;
-                    if let Value::Val(val, _) = meta_value {
-                        var.meta = Some(Meta { val });
-                    } else {
-                        return Err(self.error("Metadata must be a literal value"));
-                    }
-
-                    // Skip newlines before fn
-                    while let Some(token) = self.peek() {
-                        if matches!(token.token_type, TokenType::Newline) {
-                            self.next();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // `fn` is now optional. Bodyless form
-            // (`Source -> Enum.Variant` with no `fn`) synthesizes a
-            // trivial wrap function. With `fn`, the user-supplied body
-            // is parsed normally.
             let source_type_for_synth = var.sym.name().to_string();
-            let has_fn = matches!(
-                self.peek().map(|t| &t.token_type),
-                Some(TokenType::Keyword(KeywordKind::Fn))
-            );
-            let function = if has_fn {
-                self.next(); // consume "fn"
-                self.parse_function()?
-            } else {
-                Self::synthesize_wrap_function(&source_type_for_synth, &target_type)
-            };
-
-            // Check for trailing meta after fn (if meta wasn't before fn)
-            if var.meta.is_none() {
-                while let Some(token) = self.peek() {
-                    if matches!(token.token_type, TokenType::Newline) {
-                        self.next();
-                    } else {
-                        break;
-                    }
-                }
-
-                if let Some(token) = self.peek()
-                    && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                {
-                    let is_metadata = self.peek_n(1).is_some_and(|t| {
-                        matches!(
-                            t.token_type,
-                            TokenType::LeftBrace
-                                | TokenType::LeftBracket
-                                | TokenType::String(_)
-                                | TokenType::Int(_)
-                                | TokenType::Bool(_)
-                                | TokenType::Null
-                        )
-                    });
-
-                    if is_metadata {
-                        self.next(); // consume 'meta' token
-                        let meta_value = self.parse_primary_value()?;
-                        if let Value::Val(val, _) = meta_value {
-                            var.meta = Some(Meta { val });
-                        }
-                    }
-                }
-            }
+            let function =
+                self.parse_arrow_function(&source_type_for_synth, &target_type, &mut var.meta)?;
 
             // Apply type inference: fill in missing arg/return types from implementation declaration
             let source_type = var.sym.name().to_string();
@@ -1448,58 +1114,9 @@ impl Parser {
         }
 
         // Check for function definition: var fn ... or var >flow fn ...
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn))
-        {
-            self.next(); // consume "fn"
-            let function = self.parse_function()?;
+        if self.at_keyword(KeywordKind::Fn) {
+            let function = self.parse_named_function(&mut var.meta)?;
             return Ok((var, function));
-        }
-
-        // Check for type definition: var type ...
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Type))
-        {
-            self.next(); // consume "type"
-            let type_def = self.parse_type_definition(var.sym.clone())?;
-
-            self.skip_newlines();
-
-            if let Some(token) = self.peek()
-                && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                && self.is_meta_lookahead()
-            {
-                self.next(); // consume 'meta' token
-                let meta_value = self.parse_primary_value()?;
-                if let Value::Val(val, _) = meta_value {
-                    merge_trailing_meta(&mut var, val);
-                }
-            }
-
-            return Ok((var, Value::TypeDef(type_def)));
-        }
-
-        // Check for enum definition: var enum { ... }
-        if let Some(token) = self.peek()
-            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Enum))
-        {
-            self.next(); // consume "enum"
-            let type_def = self.parse_enum_definition(var.sym.clone())?;
-
-            self.skip_newlines();
-
-            if let Some(token) = self.peek()
-                && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                && self.is_meta_lookahead()
-            {
-                self.next(); // consume 'meta' token
-                let meta_value = self.parse_primary_value()?;
-                if let Value::Val(val, _) = meta_value {
-                    merge_trailing_meta(&mut var, val);
-                }
-            }
-
-            return Ok((var, Value::TypeDef(type_def)));
         }
 
         // Skip newlines before parsing the value
@@ -1542,24 +1159,11 @@ impl Parser {
             // before or after the value (matching the flexibility they
             // already enjoy on type/impl forms). Trailing entries merge
             // onto any leading meta with trailing keys winning, the
-            // same semantics used by `merge_trailing_meta` elsewhere.
-            let own_line = self.next_statement_token().1;
-            let may_trail = own_line || !self.local_binding;
-            if may_trail {
-                self.skip_newlines();
-            }
-            if may_trail
-                && let Some(token) = self.peek()
-                && matches!(token.token_type, TokenType::Identifier(ref s) if s == "meta")
-                && self.is_meta_lookahead()
+            // same semantics `merge_meta` has elsewhere.
+            while self.may_trail()
+                && let Some(val) = self.parse_next_meta()?
             {
-                self.next(); // consume 'meta'
-                let meta_value = self.parse_primary_value()?;
-                if let Value::Val(val, _) = meta_value {
-                    merge_trailing_meta(&mut var, val);
-                } else {
-                    return Err(self.error("Metadata must be a literal value"));
-                }
+                merge_meta(&mut var.meta, val);
             }
 
             Ok((var, value))
@@ -1580,6 +1184,132 @@ impl Parser {
 
     fn parse_function_at_depth(&mut self) -> ParseResult<Value> {
         Ok(Value::Fn(self.parse_function_definitions()?))
+    }
+
+    /// An expression that is a statement of its own at the top level. It is
+    /// bound to a name made for it, so that several don't replace each other.
+    fn parse_unnamed_statement(&mut self) -> ParseResult<(Var, Value)> {
+        // Where a function without a name is, for the warning about it.
+        let src = self
+            .peek()
+            .filter(|token| matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn)))
+            .map(|token| self.token_source(token));
+        let value = self.parse_value()?;
+        let name = format!("$var_{}", self.var_counter);
+        self.var_counter += 1;
+        let var = Var {
+            sym: Sym::String(name),
+            deep_set: None,
+            deep_path: None,
+            meta: None,
+            type_annotation: None,
+            src,
+        };
+        Ok((var, value))
+    }
+
+    /// The function a name is bound to, from its first `fn`, with the
+    /// metadata between and after its versions.
+    fn parse_named_function(&mut self, meta: &mut Option<Meta>) -> ParseResult<Value> {
+        self.next(); // consume "fn"
+        let mut function = self.parse_function()?;
+        // In a body, a `fn` of its own is a value: the function that a
+        // function returns.
+        if !self.local_binding {
+            let more = self.parse_definition_tail(meta, true)?;
+            if let Value::Fn(versions) = &mut function {
+                versions.extend(more);
+            }
+        }
+        Ok(function)
+    }
+
+    /// The function of `Source -> Target`, with its metadata before, between
+    /// or after its versions. Without a `fn`, as in `Source -> Enum.Variant`,
+    /// it wraps its argument.
+    fn parse_arrow_function(
+        &mut self,
+        source_type: &str,
+        target_type: &str,
+        meta: &mut Option<Meta>,
+    ) -> ParseResult<Value> {
+        while let Some(val) = self.parse_next_meta()? {
+            merge_meta(meta, val);
+        }
+        self.skip_newlines_before(|t| matches!(t, TokenType::Keyword(KeywordKind::Fn)));
+        if self.at_keyword(KeywordKind::Fn) {
+            return self.parse_named_function(meta);
+        }
+        Ok(Self::synthesize_wrap_function(source_type, target_type))
+    }
+
+    /// The rest of a definition: each further `fn` adds versions, and a
+    /// `meta` between or after them is the name's, as one before them is.
+    fn parse_definition_tail(
+        &mut self,
+        meta: &mut Option<Meta>,
+        has_versions: bool,
+    ) -> ParseResult<Vec<FnDef>> {
+        let mut versions = Vec::new();
+        // In a body, a type still takes one `meta` from a later line.
+        let mut is_first = true;
+        loop {
+            if (is_first || self.may_trail())
+                && let Some(val) = self.parse_next_meta()?
+            {
+                merge_meta(meta, val);
+                is_first = false;
+            } else if has_versions && let Some(more) = self.parse_next_fn()? {
+                versions.extend(more);
+            } else {
+                return Ok(versions);
+            }
+        }
+    }
+
+    /// Whether a `meta` that comes next can belong to the definition before
+    /// it. In a body, one on a later line is a local named `meta`.
+    fn may_trail(&self) -> bool {
+        !self.local_binding || self.next_statement_token().1
+    }
+
+    /// The value of the `meta` that comes next, on this line or a later one.
+    /// Otherwise nothing is consumed. `meta(…)` is a call.
+    fn parse_next_meta(&mut self) -> ParseResult<Option<Val>> {
+        let ahead = self.newlines_ahead();
+        let is_meta = self.peek_n(ahead).is_some_and(
+            |token| matches!(&token.token_type, TokenType::Identifier(name) if name == "meta"),
+        ) && self.peek_n(ahead + 1).is_some_and(|token| {
+            matches!(
+                token.token_type,
+                TokenType::LeftBrace
+                    | TokenType::LeftBracket
+                    | TokenType::String(_)
+                    | TokenType::Int(_)
+                    | TokenType::Bool(_)
+                    | TokenType::Null
+            )
+        });
+        if !is_meta {
+            return Ok(None);
+        }
+        self.token_index += ahead + 1; // the newlines and `meta`
+        match self.parse_primary_value()? {
+            Value::Val(val, _) => Ok(Some(val)),
+            _ => Err(self.error("Metadata must be a literal value")),
+        }
+    }
+
+    /// How many line ends come before the next token of a statement.
+    fn newlines_ahead(&self) -> usize {
+        let mut ahead = 0;
+        while self
+            .peek_n(ahead)
+            .is_some_and(|token| matches!(token.token_type, TokenType::Newline))
+        {
+            ahead += 1;
+        }
+        ahead
     }
 
     fn apply_all_annotation_to_value(
@@ -1895,6 +1625,7 @@ impl Parser {
             body,
             return_type,
             precondition,
+            src: None,
         })
     }
 
@@ -2575,6 +2306,7 @@ impl Parser {
             body,
             return_type,
             precondition,
+            src: None,
         })
     }
 
@@ -2605,29 +2337,29 @@ impl Parser {
             if !another {
                 break;
             }
-            definitions.push(self.parse_single_function_definition()?);
+            let src = next.map(|token| Box::new(self.token_source(token)));
+            let mut definition = self.parse_single_function_definition()?;
+            definition.src = src;
+            definitions.push(definition);
         }
         Ok(definitions)
     }
 
-    /// Constructor functions after a declaration, when the next line that
-    /// isn't blank starts with `fn`. Otherwise nothing is consumed.
-    fn parse_next_line_constructors(&mut self) -> ParseResult<Option<Vec<FnDef>>> {
-        let mut ahead = 0;
-        while self
+    /// The versions after a `fn` that comes next, on this line or a later
+    /// one. Otherwise nothing is consumed.
+    fn parse_next_fn(&mut self) -> ParseResult<Option<Vec<FnDef>>> {
+        let ahead = self.newlines_ahead();
+        let Some(src) = self
             .peek_n(ahead)
-            .is_some_and(|token| matches!(token.token_type, TokenType::Newline))
-        {
-            ahead += 1;
-        }
-        if !self
-            .peek_n(ahead)
-            .is_some_and(|token| matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn)))
-        {
+            .filter(|token| matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn)))
+            .map(|token| self.token_source(token))
+        else {
             return Ok(None);
-        }
+        };
         self.token_index += ahead + 1; // the newlines and `fn`
-        self.parse_function_definitions().map(Some)
+        let mut versions = self.parse_function_definitions()?;
+        versions[0].src = Some(Box::new(src));
+        Ok(Some(versions))
     }
 
     /// Parse a type definition.
@@ -2715,7 +2447,7 @@ impl Parser {
                     let refinement = self.parse_declaration_where()?;
                     // `Lbl type Str` with `fn (n: Int): Lbl { ... }` on the
                     // next line declares its constructors, as after a record.
-                    let constructor_functions = self.parse_next_line_constructors()?;
+                    let constructor_functions = self.parse_next_fn()?;
                     return Ok(TypeDef {
                         name,
                         fields: None,
@@ -2840,39 +2572,9 @@ impl Parser {
                         // Whole-record invariant: `} where lte(%.start, %.finish)`
                         let refinement = self.parse_declaration_where()?;
 
-                        // Skip newlines before checking for 'fn' keyword
-                        while let Some(token) = self.peek() {
-                            if matches!(token.token_type, TokenType::Newline) {
-                                self.next(); // consume newline
-                            } else {
-                                break;
-                            }
-                        }
+                        // A `fn` after the struct definition is a constructor.
+                        let constructor_functions = self.parse_next_fn()?;
 
-                        // Check if there's a 'fn' keyword after the struct definition for constructor functions
-                        if let Some(token) = self.peek()
-                            && matches!(token.token_type, TokenType::Keyword(KeywordKind::Fn))
-                        {
-                            self.next(); // consume "fn"
-                            let constructors = self.parse_function_definitions()?;
-
-                            return Ok(TypeDef {
-                                name,
-                                fields: if fields.is_empty() {
-                                    None
-                                } else {
-                                    Some(fields)
-                                },
-                                type_alias: None,
-                                variants: None,
-                                constructor_functions: Some(constructors),
-                                implementations: None,
-                                is_open: false,
-                                refinement,
-                            });
-                        }
-
-                        // No constructor functions, just a struct type
                         Ok(TypeDef {
                             name,
                             fields: if fields.is_empty() {
@@ -2882,7 +2584,7 @@ impl Parser {
                             },
                             type_alias: None,
                             variants: None,
-                            constructor_functions: None,
+                            constructor_functions,
                             implementations: None,
                             is_open: false,
                             refinement,
@@ -6291,6 +5993,12 @@ impl Parser {
         }
     }
 
+    /// Whether the next token is this keyword.
+    fn at_keyword(&self, keyword: KeywordKind) -> bool {
+        self.peek()
+            .is_some_and(|token| token.token_type == TokenType::Keyword(keyword))
+    }
+
     fn check(&self, token_type: &TokenType) -> bool {
         if let Some(current_token) = self.peek() {
             std::mem::discriminant(&current_token.token_type) == std::mem::discriminant(token_type)
@@ -6715,20 +6423,6 @@ impl Parser {
                 file: self.file_path.clone(),
             },
         }
-    }
-
-    fn is_meta_lookahead(&self) -> bool {
-        self.peek_n(1).is_some_and(|t| {
-            matches!(
-                t.token_type,
-                TokenType::LeftBrace
-                    | TokenType::LeftBracket
-                    | TokenType::String(_)
-                    | TokenType::Int(_)
-                    | TokenType::Bool(_)
-                    | TokenType::Null
-            )
-        })
     }
 
     fn expect_token(&mut self, expected: &TokenType) -> ParseResult<()> {

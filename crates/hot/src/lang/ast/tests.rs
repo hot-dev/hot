@@ -141,6 +141,7 @@ fn test_value_fn_roundtrip() {
         },
         return_type: Some("Int".to_string()),
         precondition: None,
+        src: None,
         body: Value::Val(Val::Int(0), None),
     };
     let fn_value = Value::Fn(vec![fn_def]);

@@ -699,6 +699,7 @@ mod tests {
             body,
             return_type: None,
             precondition: None,
+            src: None,
         }])
     }
 

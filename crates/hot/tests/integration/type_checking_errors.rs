@@ -2700,6 +2700,100 @@ mod integration_tests {
         );
     }
 
+    #[test]
+    fn test_a_function_without_a_name_warns() {
+        for source in [
+            "::unnamed ns\n\nfn (x: Int): Int { x }\n",
+            "::unnamed ns\n\nn 1\nfn (x: Int): Int { x }\n",
+            "::unnamed ns\n\nE enum { A, B }\nfn (s: Str): E { E.A }\n",
+        ] {
+            let warnings = compile_and_get_warnings(source);
+            // `hot check` prints a warning that has a place.
+            let placed = warnings.iter().any(|warning| {
+                constraint_code(warning) == Some("unnamed-function")
+                    && matches!(
+                        warning,
+                        CompilerError::Constraint {
+                            location: Some(_),
+                            ..
+                        }
+                    )
+            });
+            assert!(placed, "{source}{warnings:?}");
+        }
+        for source in [
+            "::named ns\n\nf fn (x: Int): Int { x }\nfn (s: Str): Str { s }\n",
+            "::named ns\n\nT type Int\nfn (s: Str): T { T(1) }\nfn (): T { T(2) }\n",
+            "::named ns\n\nf fn (n: Int): Fn {\n    fn (x: Int): Int { add(x, n) }\n}\n",
+        ] {
+            let warnings = compile_and_get_warnings(source);
+            assert!(warnings.is_empty(), "{source}{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn test_overloads_that_take_the_same_warn() {
+        let warned = |source: &str| {
+            let warnings = compile_and_get_warnings(&format!("::twice ns\n\n{source}\n"));
+            has_constraint_code(&warnings, "duplicate-overload")
+        };
+        // The name of the second one is missing.
+        assert!(warned(
+            "double fn (x: Int): Int { mul(x, 2) }\n\nfn (y: Int): Int { mul(y, 3) }"
+        ));
+        assert!(warned("f fn (x) { x }, (y: Any) { y }"));
+        assert!(warned("f fn (): Int { 1 }\nfn (): Int { 2 }"));
+        assert!(warned(
+            "T type { x: Int }\nfn (s: Str): T { T({x: 1}) }\nfn (t: Str): T { T({x: 2}) }"
+        ));
+        // The last one is called for every argument, `lazy` or not.
+        assert!(warned(
+            "f fn (x: Int): Int { 1 }\nfn (lazy x: Int): Int { 2 }"
+        ));
+
+        // Each repeat is reported where it is, under the name in the source.
+        let reported = |source: &str| {
+            let warnings = compile_and_get_warnings(&format!("::twice ns\n\n{source}\n"));
+            let repeats = warnings.into_iter().filter_map(|warning| match warning {
+                CompilerError::Constraint {
+                    code: "duplicate-overload",
+                    message,
+                    location: Some(location),
+                    ..
+                } => Some((message, location.line)),
+                _ => None,
+            });
+            repeats.collect::<Vec<_>>()
+        };
+        let already = |name: &str, types: &str| {
+            format!(
+                "`{name}` already has an overload that takes ({types}), and only the last one is called"
+            )
+        };
+        assert_eq!(
+            reported("f\nfn (x: Int): Int { 1 }\nfn (y: Int): Int { 2 }\nfn (z: Int): Int { 3 }"),
+            [(already("f", "Int"), 5), (already("f", "Int"), 6)]
+        );
+        assert_eq!(
+            reported("f fn\n(): Int { 1 },\n(): Int { 2 }"),
+            [(already("f", ""), 5)]
+        );
+        assert_eq!(
+            reported(
+                "P type { x: Int }\nP -> Str\nfn (p: P): Str { \"a\" }\nfn (p: P): Str { \"b\" }"
+            ),
+            [(already("P -> Str", "P"), 6)]
+        );
+
+        for apart in [
+            "f fn (x: Int): Int { x }\nfn (x: Str): Str { x }\nfn (x: Int, y: Int): Int { y }",
+            "f fn (x: Int): Int { x }\nfn (...x: Int): Vec { x }",
+            "f fn (x: Int): Int { x }\ng fn (x: Int): Int { x }",
+        ] {
+            assert!(!warned(apart), "{apart}");
+        }
+    }
+
     /// Every `where` form compiles cleanly when its predicates are pure,
     /// return a Bool, and no literal fails them.
     #[test]

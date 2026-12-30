@@ -58,11 +58,17 @@ process fn (data: Map, options): Map {
 // @end: param-types
 
 // @doc: overload-by-arity
-process-data fn
-(x: Int): Str { `Integer: ${x}` },
-(x: Str): Str { `String: ${x}` },
-(x: Vec): Str { `Vector with ${length(x)} items` }
+process-data
+fn (x: Int): Str { `Integer: ${x}` }
+fn (x: Str): Str { `String: ${x}` }
+fn (x: Vec): Str { `Vector with ${length(x)} items` }
 // @end: overload-by-arity
+
+// @doc: overload-with-commas
+process-pair fn
+(x: Int, y: Int): Str { `Integers: ${x}, ${y}` },
+(x: Str, y: Str): Str { `Strings: ${x}, ${y}` }
+// @end: overload-with-commas
 
 // @doc: lambda-as-var
 double-fn (x) { mul(x, 2) }
@@ -101,12 +107,11 @@ order-total reduce(
 // @end: multiline-lambda-params
 
 // @doc: function-overloading
-slice fn
-(coll: Vec, start: Int): Vec {
+slice fn (coll: Vec, start: Int): Vec {
   // slice from start to end (stub)
   coll
-},
-(coll: Vec, start: Int, end: Int): Vec {
+}
+fn (coll: Vec, start: Int, end: Int): Vec {
   // slice from start to end (stub)
   coll
 }

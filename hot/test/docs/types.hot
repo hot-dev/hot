@@ -89,9 +89,8 @@ Range type {
     start: Int,
     end: Int
 }
-fn
-(end: Int): Range { Range({start: 0, end: end}) },
-(start: Int, end: Int): Range { Range({start: start, end: end}) }
+fn (end: Int): Range { Range({start: 0, end: end}) }
+fn (start: Int, end: Int): Range { Range({start: start, end: end}) }
 // @end: type-custom-constructor-overloaded
 
 // @doc: type-coercion

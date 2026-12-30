@@ -26,6 +26,20 @@ Use `meta [...]` for simple tags:
 
 {{snippet:meta#meta-vector-form}}
 
+A tag stands for its name set to `true`, so `["test"]` is `{test: true}`.
+
+### Placement
+
+Metadata belongs to the name above it. It can come before the definition, after
+it, or between the versions of a function, and never describes one version
+alone. When a definition has several, their entries are combined, and the later
+one wins where both set a key:
+
+{{snippet:meta#meta-placement}}
+
+`::hot::meta/get(total-of)` returns both `doc` and `tool`. Inside a function
+body, a `meta` on the line after a binding is a local named `meta`.
+
 ### Names in Metadata
 
 A bare name in metadata refers to a definition, the same way it would in code

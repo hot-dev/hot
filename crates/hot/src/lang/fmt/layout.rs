@@ -85,7 +85,8 @@ fn declaration_layout(input: &str) -> String {
 /// - no blank line between a `}` line and a following `fn`, `type`, `enum`,
 ///   `ns` or `where` that continues the declaration;
 /// - at least one blank line between a `}` line and a following line that
-///   starts a new declaration.
+///   starts a new declaration. A top-level `meta` belongs to the name above
+///   it, so whether a blank line comes before it is left as it is.
 ///
 /// Only lines that consist of a single code token trigger a rule, so lines
 /// inside block strings and comments are never touched.
@@ -133,6 +134,11 @@ fn blank_lines(input: &str) -> String {
             }
             if j < lines.len() {
                 let next = text(lines[j]);
+                // In a body, `meta {…}` binds a local.
+                let is_meta = text(line).starts_with('}')
+                    && ["meta {", "meta [", "meta \""]
+                        .iter()
+                        .any(|start| next.starts_with(start));
                 let next = next.trim();
                 if continues_declaration(next) {
                     // Drop the blank lines between `}` and the keyword.
@@ -140,7 +146,8 @@ fn blank_lines(input: &str) -> String {
                     continue;
                 }
                 let first = next.chars().next().unwrap_or(' ');
-                if (first.is_alphabetic() || first == ':' || first == '_') && j == i + 1 {
+                if (first.is_alphabetic() || first == ':' || first == '_') && !is_meta && j == i + 1
+                {
                     out.push('\n');
                 }
             }
